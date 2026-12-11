@@ -69,18 +69,22 @@ class _MockEcommerceProvider(_MockWebProvider):
 class TestRegistryAndInterface(unittest.TestCase):
     def test_default_registry_activates_only_social_layer(self) -> None:
         reg = default_registry(api_key="")
-        self.assertEqual(reg.list_ids(), ["social_sba"])
+        self.assertEqual(reg.list_ids(), ["social_free", "social_official", "social_sba", "social_tiered"])
         self.assertEqual(reg.list_domains(), ["social"])
 
         by_domain = reg.get("social")
-        by_id = reg.get("social_sba")
-        self.assertIs(by_domain, by_id)
+        by_tiered = reg.get("social_tiered")
+        by_sba = reg.get("social_sba")
+        self.assertIs(by_domain, by_tiered)
+        self.assertEqual(by_sba.provider_id, "social_sba")
 
-        caps = reg.list_capabilities(refresh=False)
-        self.assertEqual(len(caps), 1)
-        self.assertEqual(caps[0].provider_id, "social_sba")
-        self.assertEqual(caps[0].domain, "social")
-        self.assertFalse(caps[0].configured)
+        caps = {c.provider_id: c for c in reg.list_capabilities(refresh=False)}
+        self.assertEqual(len(caps), 4)
+        self.assertTrue(caps["social_tiered"].configured)
+        self.assertTrue(caps["social_free"].configured)
+        self.assertEqual(len(caps["social_free"].platforms), 17)
+        self.assertEqual(caps["social_sba"].domain, "social")
+        self.assertFalse(caps["social_sba"].configured)
 
     def test_register_future_domains_without_touching_core(self) -> None:
         reg = default_registry(api_key="")

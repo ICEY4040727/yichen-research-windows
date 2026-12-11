@@ -1,7 +1,9 @@
 """Pluggable provider registry.
 
 Currently active domain:
-- ``social`` -> ``SocialBatchProvider`` (SocialBatchAPI)
+- ``social`` -> ``TieredSocialProvider`` (auto cost-saving ladder:
+  ``social_free`` Tier-1 zero-config 17 platforms -> ``social_official`` Tier-2
+  optional official free BYOK -> ``social_sba`` Tier-3 SocialBatchAPI).
 
 Planned future domains (drop adapters under ``providers/`` and register here):
 - ``web`` (public web search & article extraction)
@@ -66,9 +68,24 @@ class ProviderRegistry:
 
 
 def default_registry(api_key: Optional[str] = None, base_url: Optional[str] = None) -> ProviderRegistry:
-    """Build the default registry with currently active providers (social layer only)."""
+    """Build the default registry with the 3-tier social media layer activated."""
+    from ..providers.social_free.adapter import SocialFreeProvider
+    from ..providers.social_official.adapter import SocialOfficialProvider
     from ..providers.social_sba.adapter import SocialBatchProvider
+    from ..providers.social_tiered.router import TieredSocialProvider
+
+    free_p = SocialFreeProvider()
+    official_p = SocialOfficialProvider()
+    sba_p = SocialBatchProvider(api_key=api_key, base_url=base_url)
+    tiered_p = TieredSocialProvider(
+        free_provider=free_p,
+        official_provider=official_p,
+        sba_provider=sba_p,
+    )
 
     reg = ProviderRegistry()
-    reg.register(SocialBatchProvider(api_key=api_key, base_url=base_url), set_domain_default=True)
+    reg.register(tiered_p, set_domain_default=True)
+    reg.register(free_p, set_domain_default=False)
+    reg.register(official_p, set_domain_default=False)
+    reg.register(sba_p, set_domain_default=False)
     return reg

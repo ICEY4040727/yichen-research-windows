@@ -233,7 +233,9 @@ class TestCLI(unittest.TestCase):
             rc = cli_main(["providers", "--offline"])
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
-        self.assertEqual(data["active_providers"][0]["provider_id"], "social_sba")
+        ids = [p["provider_id"] for p in data["active_providers"]]
+        self.assertEqual(ids[0], "social_tiered")
+        self.assertEqual(set(ids), {"social_tiered", "social_free", "social_official", "social_sba"})
         self.assertTrue(len(data["planned_domains"]) >= 5)
 
         demo_path = Path(__file__).resolve().parent.parent / "examples" / "social_quote_and_clean_demo.json"

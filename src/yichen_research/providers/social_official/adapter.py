@@ -1,0 +1,679 @@
+"""Tier-2 Official Free BYOK Provider (5 official zero-cost, zero-ban-risk channels).
+
+Automatically activates individual channels ONLY when the user has configured the
+corresponding official free credential or CLI; silently skips unconfigured ones.
+
+Supported official free channels:
+1. THREADS_ACCESS_TOKEN -> Meta Threads API (2,200/day keyword search, hourly trending,
+   >=100-follower public profile lookup & posts).
+2. YOUTUBE_API_KEY -> Google YouTube Data API v3 (10,000 units/day free: mostPopular
+   hot chart 1u, channels+playlistItems+videos 2u/50 items, commentThreads 1u/100 items).
+3. META_GRAPH_ACCESS_TOKEN (+ optional META_IG_USER_ID) -> Instagram Business Discovery
+   & Meta Ad Library API (/ads_archive).
+4. zhihu-cli (local official runtime) -> Zhihu Open Platform search (5,000/day free).
+5. douyin-open-cli (local official runtime) -> ByteDance official video text/transcript.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.parse
+from typing import Any, Dict, List, Optional, Tuple
+
+from ...core.interface import (
+    NormalizedItem,
+    ProviderCapabilities,
+    ResearchEnvelope,
+    ResearchProvider,
+)
+from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
+from ..social_free.catalog import detect_platform_from_url, normalize_platform, parse_target_with_platform
+from ..social_free.http_utils import (
+    CmdRunner,
+    HttpTransport,
+    default_cmd_runner,
+    default_http_transport,
+    has_binary,
+)
+
+
+class SocialOfficialProvider(ResearchProvider):
+    """Tier-2 official free BYOK provider (strictly compliant, zero ban risk)."""
+
+    provider_id = "social_official"
+    domain = "social"
+    display_name = "Official Free BYOK Layer (Threads / YouTube / Meta / Zhihu / Douyin)"
+
+    def __init__(
+        self,
+        *,
+        threads_token: Optional[str] = None,
+        youtube_api_key: Optional[str] = None,
+        meta_graph_token: Optional[str] = None,
+        meta_ig_user_id: Optional[str] = None,
+        zhihu_cli_bin: Optional[str] = None,
+        douyin_cli_bin: Optional[str] = None,
+        transport: HttpTransport = default_http_transport,
+        cmd_runner: CmdRunner = default_cmd_runner,
+    ) -> None:
+        self._threads_token = (threads_token if threads_token is not None else os.environ.get("THREADS_ACCESS_TOKEN", "")).strip()
+        self._youtube_key = (youtube_api_key if youtube_api_key is not None else os.environ.get("YOUTUBE_API_KEY", "")).strip()
+        self._meta_token = (meta_graph_token if meta_graph_token is not None else os.environ.get("META_GRAPH_ACCESS_TOKEN", "")).strip()
+        self._meta_ig_uid = (meta_ig_user_id if meta_ig_user_id is not None else os.environ.get("META_IG_USER_ID", "")).strip()
+        self._zhihu_bin = (zhihu_cli_bin if zhihu_cli_bin is not None else os.environ.get("ZHIHU_CLI", "")).strip()
+        self._douyin_bin = (douyin_cli_bin if douyin_cli_bin is not None else os.environ.get("DOUYIN_OPEN_CLI", "")).strip()
+        self.transport = transport
+        self.cmd_runner = cmd_runner
+
+    def _has_zhihu_cli(self) -> bool:
+        return bool(self._zhihu_bin) or has_binary("zhihu-cli")
+
+    def _has_douyin_cli(self) -> bool:
+        return bool(self._douyin_bin) or has_binary("douyin-open-cli")
+
+    def configured_channels(self) -> Dict[str, bool]:
+        return {
+            "threads_api": bool(self._threads_token),
+            "youtube_data_api_v3": bool(self._youtube_key),
+            "meta_graph_and_ads": bool(self._meta_token),
+            "zhihu_open_cli": self._has_zhihu_cli(),
+            "douyin_open_cli": self._has_douyin_cli(),
+        }
+
+    def can_handle(self, platform: str, action: str) -> bool:
+        plat = normalize_platform(platform)
+        act = action.strip().lower()
+        if act in {"posts", "preview"}:
+            act = "post"
+        elif act == "profiles":
+            act = "profile"
+        elif act == "comment":
+            act = "comments"
+
+        if plat == "threads" and self._threads_token and act in {"search", "hot", "profile"}:
+            return True
+        if plat == "youtube" and self._youtube_key and act in {"search", "hot", "profile", "comments"}:
+            return True
+        if plat == "instagram" and self._meta_token:
+            if act == "search":
+                return True
+            if act == "profile" and self._meta_ig_uid:
+                return True
+        if plat == "facebook" and self._meta_token and act in {"search"}:
+            return True
+        if plat == "zhihu" and self._has_zhihu_cli() and act in {"search"}:
+            return True
+        if plat == "douyin" and self._has_douyin_cli() and act in {"post"}:
+            return True
+        return False
+
+    def capabilities(self, refresh: bool = False) -> ProviderCapabilities:
+        ch = self.configured_channels()
+        active_platforms: List[str] = []
+        if ch["threads_api"]:
+            active_platforms.append("threads")
+        if ch["youtube_data_api_v3"]:
+            active_platforms.append("youtube")
+        if ch["meta_graph_and_ads"]:
+            active_platforms.extend(["instagram", "facebook"])
+        if ch["zhihu_open_cli"]:
+            active_platforms.append("zhihu")
+        if ch["douyin_open_cli"]:
+            active_platforms.append("douyin")
+        return ProviderCapabilities(
+            provider_id=self.provider_id,
+            domain=self.domain,
+            display_name=self.display_name,
+            actions=["search", "hot", "profile", "comments", "post"],
+            supports_quote=False,
+            supports_batch=False,
+            supports_zero_key_preview=False,
+            requires_api_key=False,
+            configured=any(ch.values()),
+            platforms=active_platforms,
+            paused_actions=[],
+        )
+
+    def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
+        default_platform = normalize_platform(options.get("platform"))
+        limit = int(options.get("limit", 20))
+        all_items: List[NormalizedItem] = []
+        raw_blobs: List[Any] = []
+        errors: List[Dict[str, Any]] = []
+        backends: List[str] = []
+
+        for raw_q in queries:
+            if isinstance(raw_q, dict):
+                plat = normalize_platform(raw_q.get("platform") or default_platform)
+                qtext = str(raw_q.get("query") or "").strip()
+            else:
+                plat, qtext = parse_target_with_platform(str(raw_q), default_platform=default_platform)
+            try:
+                if plat == "threads" and self._threads_token:
+                    items, raw, meta = self._threads_search(qtext, limit=limit)
+                elif plat == "youtube" and self._youtube_key:
+                    items, raw, meta = self._youtube_search(qtext, limit=limit)
+                elif plat in {"facebook", "instagram"} and self._meta_token:
+                    items, raw, meta = self._meta_ads_search(plat, qtext, limit=limit, country=str(options.get("region", "EU")))
+                elif plat == "zhihu" and self._has_zhihu_cli():
+                    items, raw, meta = self._zhihu_cli_search(qtext, limit=limit)
+                else:
+                    raise RuntimeError(f"No configured Tier-2 official free search channel for platform '{plat}'.")
+                all_items.extend(items)
+                raw_blobs.append(raw)
+                backends.append(f"{plat}:{meta.get('backend')}")
+            except Exception as exc:
+                errors.append({"platform": plat, "query": qtext, "code": "tier2_official_failed", "message": str(exc)})
+
+        status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
+        return ResearchEnvelope(
+            provider_id=self.provider_id,
+            domain=self.domain,
+            action="search",
+            status=status,
+            items=all_items,
+            coverage={"tier": "tier2_official_free", "returned_items": len(all_items), "backends": backends},
+            billing={"charged_credits": 0, "charged_usd": 0.0},
+            hygiene=compute_hygiene_stats(raw_blobs, all_items),
+            errors=errors,
+        )
+
+    def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
+        act = action.strip().lower()
+        if act in {"posts", "preview"}:
+            act = "post"
+        elif act == "profiles":
+            act = "profile"
+        elif act == "comment":
+            act = "comments"
+
+        default_platform = normalize_platform(options.get("platform"))
+        limit = int(options.get("limit", 20))
+        region = str(options.get("region", "US")).upper()
+        all_items: List[NormalizedItem] = []
+        raw_blobs: List[Any] = []
+        errors: List[Dict[str, Any]] = []
+        backends: List[str] = []
+
+        for target in targets:
+            if act == "hot":
+                plat = normalize_platform(target)
+                val = target
+            else:
+                plat, val = parse_target_with_platform(target, default_platform=default_platform)
+                if not plat and val.startswith(("http://", "https://")):
+                    plat = detect_platform_from_url(val)
+            try:
+                if act == "hot" and plat == "threads" and self._threads_token:
+                    items, raw, meta = self._threads_trending(limit=limit)
+                elif act == "hot" and plat == "youtube" and self._youtube_key:
+                    items, raw, meta = self._youtube_most_popular(region=region, limit=limit)
+                elif act == "profile" and plat == "threads" and self._threads_token:
+                    items, raw, meta = self._threads_profile_lookup(val, limit=limit)
+                elif act == "profile" and plat == "youtube" and self._youtube_key:
+                    items, raw, meta = self._youtube_profile_efficient(val, limit=limit)
+                elif act == "profile" and plat == "instagram" and self._meta_token and self._meta_ig_uid:
+                    items, raw, meta = self._ig_business_discovery(val, limit=limit)
+                elif act == "comments" and plat == "youtube" and self._youtube_key:
+                    items, raw, meta = self._youtube_comments(val, limit=limit)
+                elif act == "post" and plat == "douyin" and self._has_douyin_cli():
+                    items, raw, meta = self._douyin_open_cli_text(val)
+                else:
+                    raise RuntimeError(f"No configured Tier-2 official channel for ({plat}, {act}).")
+                all_items.extend(items)
+                raw_blobs.append(raw)
+                backends.append(f"{plat}:{meta.get('backend')}")
+            except Exception as exc:
+                errors.append({"platform": plat, "target": target, "code": "tier2_official_failed", "message": str(exc)})
+
+        status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
+        return ResearchEnvelope(
+            provider_id=self.provider_id,
+            domain=self.domain,
+            action=act,
+            status=status,
+            items=all_items,
+            coverage={"tier": "tier2_official_free", "returned_items": len(all_items), "backends": backends},
+            billing={"charged_credits": 0, "charged_usd": 0.0},
+            hygiene=compute_hygiene_stats(raw_blobs, all_items),
+            errors=errors,
+        )
+
+    # ---------- Official Channel Implementations ----------
+
+    def _threads_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        params = urllib.parse.urlencode(
+            {
+                "q": query,
+                "search_type": "TOP",
+                "fields": "id,text,username,permalink,timestamp,media_type",
+                "limit": min(limit, 100),
+                "access_token": self._threads_token,
+            }
+        )
+        resp = self.transport("GET", f"https://graph.threads.com/v1.0/keyword_search?{params}", {"Accept": "application/json"}, None, 15.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"Threads keyword_search returned HTTP {resp.status}")
+        payload = resp.json()
+        items: List[NormalizedItem] = []
+        for row in (payload.get("data") or [])[:limit]:
+            metrics, approx, missing = extract_metrics({})
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="threads",
+                    item_type="search_hit",
+                    canonical_url=clean_text(row.get("permalink")),
+                    item_id=str(row.get("id") or ""),
+                    text=clean_text(row.get("text")),
+                    author_handle=clean_text(row.get("username")),
+                    published_at=normalize_timestamp(row.get("timestamp")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            )
+        return items, payload, {"backend": "threads_official_keyword_search"}
+
+    def _threads_trending(self, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        params = urllib.parse.urlencode({"access_token": self._threads_token})
+        resp = self.transport("GET", f"https://graph.threads.com/v1.0/trending_topics?{params}", {"Accept": "application/json"}, None, 15.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"Threads trending_topics returned HTTP {resp.status}")
+        payload = resp.json()
+        items: List[NormalizedItem] = []
+        for idx, row in enumerate((payload.get("data") or [])[:limit], 1):
+            topic = clean_text(row.get("name") or row.get("topic") or row.get("title"))
+            metrics, approx, missing = extract_metrics({})
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="threads",
+                    item_type="hot_topic",
+                    canonical_url=f"https://www.threads.com/search?q={urllib.parse.quote(topic or '')}",
+                    item_id=str(row.get("id") or idx),
+                    title=topic,
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                    extra={"hot_rank": idx},
+                )
+            )
+        return items, payload, {"backend": "threads_official_trending"}
+
+    def _threads_profile_lookup(self, target: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        handle = re.sub(r"^https?://(?:www\.)?threads\.(?:com|net)/@", "", target.strip()).strip("/").lstrip("@")
+        params = urllib.parse.urlencode(
+            {
+                "username": handle,
+                "fields": "username,name,biography,follower_count,is_verified",
+                "access_token": self._threads_token,
+            }
+        )
+        resp = self.transport("GET", f"https://graph.threads.com/v1.0/profile_lookup?{params}", {"Accept": "application/json"}, None, 15.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"Threads profile_lookup returned HTTP {resp.status}")
+        prof = resp.json()
+        metrics, approx, missing = extract_metrics({"followers": prof.get("follower_count")})
+        return (
+            [
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="threads",
+                    item_type="profile",
+                    canonical_url=f"https://www.threads.com/@{handle}",
+                    title=clean_text(prof.get("name") or handle),
+                    text=clean_text(prof.get("biography")),
+                    author_name=clean_text(prof.get("name")),
+                    author_handle=clean_text(prof.get("username") or handle),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                    extra={"verified": prof.get("is_verified")},
+                )
+            ],
+            prof,
+            {"backend": "threads_official_profile_lookup"},
+        )
+
+    def _youtube_most_popular(self, *, region: str, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        params = urllib.parse.urlencode(
+            {
+                "part": "snippet,statistics",
+                "chart": "mostPopular",
+                "regionCode": region,
+                "maxResults": min(limit, 50),
+                "key": self._youtube_key,
+            }
+        )
+        resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/videos?{params}", {"Accept": "application/json"}, None, 15.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"YouTube Data API mostPopular returned HTTP {resp.status}")
+        payload = resp.json()
+        items: List[NormalizedItem] = []
+        for idx, row in enumerate((payload.get("items") or [])[:limit], 1):
+            sn = row.get("snippet") or {}
+            st = row.get("statistics") or {}
+            vid = str(row.get("id") or "")
+            metrics, approx, missing = extract_metrics(
+                {"views": st.get("viewCount"), "likes": st.get("likeCount"), "comments": st.get("commentCount")}
+            )
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="youtube",
+                    item_type="post",
+                    canonical_url=f"https://www.youtube.com/watch?v={vid}" if vid else None,
+                    item_id=vid or str(idx),
+                    title=clean_text(sn.get("title")),
+                    text=clean_text(sn.get("description"), max_chars=400),
+                    author_name=clean_text(sn.get("channelTitle")),
+                    author_id=sn.get("channelId"),
+                    published_at=normalize_timestamp(sn.get("publishedAt")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                    extra={"hot_rank": idx, "region": region, "quota_units": 1},
+                )
+            )
+        return items, payload, {"backend": "youtube_data_api_v3_mostPopular"}
+
+    def _youtube_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        params = urllib.parse.urlencode(
+            {"part": "snippet", "type": "video", "q": query, "maxResults": min(limit, 50), "key": self._youtube_key}
+        )
+        resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/search?{params}", {"Accept": "application/json"}, None, 15.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"YouTube Data API search returned HTTP {resp.status}")
+        payload = resp.json()
+        items: List[NormalizedItem] = []
+        for row in (payload.get("items") or [])[:limit]:
+            vid = str(((row.get("id") or {}).get("videoId")) or "")
+            sn = row.get("snippet") or {}
+            metrics, approx, missing = extract_metrics({})
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="youtube",
+                    item_type="search_hit",
+                    canonical_url=f"https://www.youtube.com/watch?v={vid}" if vid else None,
+                    item_id=vid or None,
+                    title=clean_text(sn.get("title")),
+                    text=clean_text(sn.get("description")),
+                    author_name=clean_text(sn.get("channelTitle")),
+                    author_id=sn.get("channelId"),
+                    published_at=normalize_timestamp(sn.get("publishedAt")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            )
+        return items, payload, {"backend": "youtube_data_api_v3_search"}
+
+    def _youtube_profile_efficient(self, target: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        """Quota-optimized channel fetch: channels.list (1u) + uploads playlistItems (1u) = 2 units for 50 items."""
+        raw = target.strip().rstrip("/")
+        m_uc = re.search(r"(UC[A-Za-z0-9_-]{22})", raw)
+        qs: Dict[str, Any] = {"part": "snippet,statistics,contentDetails", "key": self._youtube_key}
+        if m_uc:
+            qs["id"] = m_uc.group(1)
+        else:
+            handle = re.sub(r"^https?://(?:www\.)?youtube\.com/", "", raw).lstrip("@")
+            qs["forHandle"] = f"@{handle}"
+        ch_resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/channels?{urllib.parse.urlencode(qs)}", {}, None, 15.0, True)
+        if ch_resp.status != 200:
+            raise RuntimeError(f"YouTube channels.list returned HTTP {ch_resp.status}")
+        ch_data = ch_resp.json()
+        ch_items = ch_data.get("items") or []
+        if not ch_items:
+            raise RuntimeError(f"YouTube channel not found for {target!r}")
+        ch = ch_items[0]
+        sn = ch.get("snippet") or {}
+        st = ch.get("statistics") or {}
+        cid = str(ch.get("id") or "")
+        uploads_pl = (((ch.get("contentDetails") or {}).get("relatedPlaylists")) or {}).get("uploads") or (f"UU{cid[2:]}" if cid.startswith("UC") else "")
+        metrics, approx, missing = extract_metrics(
+            {"followers": st.get("subscriberCount"), "views": st.get("viewCount"), "posts": st.get("videoCount")}
+        )
+        out: List[NormalizedItem] = [
+            NormalizedItem(
+                source_domain="social",
+                provider_id=self.provider_id,
+                platform="youtube",
+                item_type="profile",
+                canonical_url=f"https://www.youtube.com/channel/{cid}" if cid else target,
+                item_id=cid or None,
+                title=clean_text(sn.get("title")),
+                text=clean_text(sn.get("description")),
+                author_name=clean_text(sn.get("title")),
+                author_handle=clean_text(sn.get("customUrl")),
+                metrics=metrics,
+                approx_metrics=approx,
+                missing_fields=missing,
+            )
+        ]
+        if uploads_pl:
+            pl_qs = urllib.parse.urlencode(
+                {"part": "snippet", "playlistId": uploads_pl, "maxResults": min(limit, 50), "key": self._youtube_key}
+            )
+            pl_resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/playlistItems?{pl_qs}", {}, None, 15.0, True)
+            if pl_resp.status == 200:
+                for row in (pl_resp.json().get("items") or [])[:limit]:
+                    psn = row.get("snippet") or {}
+                    vid = ((psn.get("resourceId") or {}).get("videoId")) or ""
+                    pm, pa, pmiss = extract_metrics({})
+                    out.append(
+                        NormalizedItem(
+                            source_domain="social",
+                            provider_id=self.provider_id,
+                            platform="youtube",
+                            item_type="post",
+                            canonical_url=f"https://www.youtube.com/watch?v={vid}" if vid else None,
+                            item_id=vid or None,
+                            title=clean_text(psn.get("title")),
+                            text=clean_text(psn.get("description"), max_chars=300),
+                            author_name=clean_text(sn.get("title")),
+                            author_id=cid or None,
+                            published_at=normalize_timestamp(psn.get("publishedAt")),
+                            metrics=pm,
+                            approx_metrics=pa,
+                            missing_fields=pmiss,
+                        )
+                    )
+        return out, ch_data, {"backend": "youtube_data_api_v3_efficient_channel", "quota_units": 2}
+
+    def _youtube_comments(self, url_or_id: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url_or_id)
+        vid = m.group(1) if m else url_or_id.strip()
+        qs = urllib.parse.urlencode(
+            {"part": "snippet", "videoId": vid, "maxResults": min(limit, 100), "order": "relevance", "key": self._youtube_key}
+        )
+        resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/commentThreads?{qs}", {}, None, 15.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"YouTube commentThreads returned HTTP {resp.status}")
+        payload = resp.json()
+        items: List[NormalizedItem] = []
+        for row in (payload.get("items") or [])[:limit]:
+            top = (((row.get("snippet") or {}).get("topLevelComment")) or {}).get("snippet") or {}
+            metrics, approx, missing = extract_metrics(
+                {"likes": top.get("likeCount"), "comments": (row.get("snippet") or {}).get("totalReplyCount")}
+            )
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="youtube",
+                    item_type="comment",
+                    canonical_url=f"https://www.youtube.com/watch?v={vid}",
+                    item_id=str(row.get("id") or ""),
+                    text=clean_text(top.get("textOriginal") or top.get("textDisplay")),
+                    author_name=clean_text(top.get("authorDisplayName")),
+                    published_at=normalize_timestamp(top.get("publishedAt")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            )
+        return items, payload, {"backend": "youtube_data_api_v3_comments", "quota_units": 1}
+
+    def _ig_business_discovery(self, target: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        handle = re.sub(r"^https?://(?:www\.)?instagram\.com/", "", target.strip()).strip("/").lstrip("@")
+        fields = (
+            f"business_discovery.username({handle})"
+            f"{{id,username,name,biography,followers_count,follows_count,media_count,"
+            f"media.limit({min(limit, 25)}){{id,caption,like_count,comments_count,timestamp,permalink,media_type}}}}"
+        )
+        qs = urllib.parse.urlencode({"fields": fields, "access_token": self._meta_token})
+        url = f"https://graph.facebook.com/v25.0/{urllib.parse.quote(self._meta_ig_uid)}?{qs}"
+        resp = self.transport("GET", url, {"Accept": "application/json"}, None, 15.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"Instagram Business Discovery returned HTTP {resp.status}")
+        payload = resp.json()
+        bd = payload.get("business_discovery") or {}
+        metrics, approx, missing = extract_metrics(
+            {
+                "followers": bd.get("followers_count"),
+                "following": bd.get("follows_count"),
+                "posts": bd.get("media_count"),
+            }
+        )
+        items: List[NormalizedItem] = [
+            NormalizedItem(
+                source_domain="social",
+                provider_id=self.provider_id,
+                platform="instagram",
+                item_type="profile",
+                canonical_url=f"https://www.instagram.com/{handle}/",
+                item_id=str(bd.get("id") or ""),
+                title=clean_text(bd.get("name") or handle),
+                text=clean_text(bd.get("biography")),
+                author_name=clean_text(bd.get("name")),
+                author_handle=clean_text(bd.get("username") or handle),
+                metrics=metrics,
+                approx_metrics=approx,
+                missing_fields=missing,
+            )
+        ]
+        for media in ((bd.get("media") or {}).get("data") or [])[:limit]:
+            mm, ma, mmiss = extract_metrics({"likes": media.get("like_count"), "comments": media.get("comments_count")})
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="instagram",
+                    item_type="post",
+                    canonical_url=clean_text(media.get("permalink")),
+                    item_id=str(media.get("id") or ""),
+                    text=clean_text(media.get("caption")),
+                    author_handle=handle,
+                    published_at=normalize_timestamp(media.get("timestamp")),
+                    metrics=mm,
+                    approx_metrics=ma,
+                    missing_fields=mmiss,
+                )
+            )
+        return items, payload, {"backend": "meta_ig_business_discovery"}
+
+    def _meta_ads_search(self, platform: str, query: str, *, limit: int, country: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        qs = urllib.parse.urlencode(
+            {
+                "ad_reached_countries": json.dumps([country if len(country) == 2 else "DE"]),
+                "search_terms": query,
+                "ad_active_status": "ALL",
+                "fields": "id,page_name,ad_snapshot_url,ad_creative_bodies,ad_delivery_start_time,eu_total_reach",
+                "limit": min(limit, 50),
+                "access_token": self._meta_token,
+            }
+        )
+        resp = self.transport("GET", f"https://graph.facebook.com/v25.0/ads_archive?{qs}", {}, None, 15.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"Meta Ad Library API returned HTTP {resp.status}")
+        payload = resp.json()
+        items: List[NormalizedItem] = []
+        for row in (payload.get("data") or [])[:limit]:
+            bodies = row.get("ad_creative_bodies") or []
+            metrics, approx, missing = extract_metrics({"views": row.get("eu_total_reach")})
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform=platform,
+                    item_type="ad_creative",
+                    canonical_url=clean_text(row.get("ad_snapshot_url")),
+                    item_id=str(row.get("id") or ""),
+                    text=clean_text(bodies[0] if bodies else None),
+                    author_name=clean_text(row.get("page_name")),
+                    published_at=normalize_timestamp(row.get("ad_delivery_start_time")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            )
+        return items, payload, {"backend": "meta_ad_library_api"}
+
+    def _zhihu_cli_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        binary = self._zhihu_bin or "zhihu-cli"
+        rc, stdout, stderr = self.cmd_runner([binary, "search", "zhihu", query, "--limit", str(min(limit, 10)), "--json"], 20.0)
+        if rc != 0 or not stdout.strip():
+            raise RuntimeError(f"zhihu-cli search failed: {stderr.strip()[:200]}")
+        payload = json.loads(stdout)
+        rows = payload.get("items") or payload.get("data") or (payload if isinstance(payload, list) else [])
+        items: List[NormalizedItem] = []
+        for row in rows[:limit]:
+            if not isinstance(row, dict):
+                continue
+            metrics, approx, missing = extract_metrics(
+                {"likes": row.get("voteup_count"), "comments": row.get("comment_count")}
+            )
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="zhihu",
+                    item_type="search_hit",
+                    canonical_url=clean_text(row.get("url")),
+                    item_id=str(row.get("content_id") or row.get("id") or ""),
+                    title=clean_text(row.get("title")),
+                    text=clean_text(row.get("snippet") or row.get("excerpt")),
+                    author_name=clean_text(row.get("author")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            )
+        return items, payload, {"backend": "zhihu_open_platform_cli"}
+
+    def _douyin_open_cli_text(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        binary = self._douyin_bin or "douyin-open-cli"
+        rc, stdout, stderr = self.cmd_runner([binary, "video", "text", target, "--json"], 25.0)
+        if rc != 0 or not stdout.strip():
+            raise RuntimeError(f"douyin-open-cli video text failed: {stderr.strip()[:200]}")
+        payload = json.loads(stdout)
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        metrics, approx, missing = extract_metrics({})
+        return (
+            [
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="douyin",
+                    item_type="post",
+                    canonical_url=target if target.startswith("http") else None,
+                    item_id=str(data.get("item_id") or target),
+                    title=clean_text(data.get("title")),
+                    transcript=clean_text(data.get("high_quality_text") or data.get("text")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            ],
+            payload,
+            {"backend": "douyin_open_cli_video_text"},
+        )
