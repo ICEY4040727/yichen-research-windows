@@ -1,0 +1,448 @@
+"""Personal Full-Power Local Extension Bridge (`social_local`).
+
+Enables public lead-gen edition and personal full-power edition to share 100% of the
+same codebase without ever committing personal cookies, tokens, or private scripts:
+- Public users (default): zero local private env vars needed; silently inactive in `auto`
+  mode so public behavior is 100% deterministic and zero-config.
+- Personal full-power mode (`YICHEN_ENABLE_LOCAL_EXT=1` or explicit `--tier local`):
+  bridges already-installed local private tools:
+  1. `xreach` CLI (`XREACH_BIN` or `xreach` in PATH / `~/.npm-global/bin`) -> X full search & timelines.
+  2. `WeWe-RSS` (`WEWE_RSS_BASE_URL`, e.g. `http://127.0.0.1:4000`) -> WeChat OA RSS/JSON feeds.
+  3. `YICHEN_SPH_EXTRACTOR_CMD` -> WeChat Channels 1080p MP4 web extractor (pure HTTP/Yuanbao
+     web channel; NEVER launches or touches macOS WeChat App UI).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ...core.interface import (
+    NormalizedItem,
+    ProviderCapabilities,
+    ResearchEnvelope,
+    ResearchProvider,
+)
+from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
+from ..social_free.catalog import detect_platform_from_url, normalize_platform, parse_target_with_platform
+from ..social_free.http_utils import CmdRunner, HttpResponse, default_cmd_runner
+
+LocalHttpFetcher = Callable[[str, float], HttpResponse]
+
+
+def _default_local_http_fetcher(url: str, timeout: float = 12.0) -> HttpResponse:
+    req = urllib.request.Request(url, headers={"Accept": "application/json, application/rss+xml, text/xml, */*"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(4 * 1024 * 1024)
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        return HttpResponse(status=int(resp.status), headers=hdrs, body=raw, url=resp.geturl())
+
+
+def _discover_binary(explicit: str, name: str) -> str:
+    if explicit:
+        return explicit
+    found = shutil.which(name)
+    if found:
+        return found
+    home = Path.home()
+    for candidate in (
+        home / ".npm-global" / "bin" / name,
+        home / ".local" / "bin" / name,
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return ""
+
+
+class SocialLocalExtProvider(ResearchProvider):
+    """Optional bridge to local private CLI/services on the user's machine."""
+
+    provider_id = "social_local"
+    domain = "social"
+    display_name = "Local Private Extensions Bridge (Personal Full-Power Add-on)"
+
+    def __init__(
+        self,
+        *,
+        auto_enabled: Optional[bool] = None,
+        disabled: Optional[bool] = None,
+        xreach_bin: Optional[str] = None,
+        wewe_rss_base_url: Optional[str] = None,
+        sph_extractor_cmd: Optional[str] = None,
+        cmd_runner: CmdRunner = default_cmd_runner,
+        local_fetcher: LocalHttpFetcher = _default_local_http_fetcher,
+    ) -> None:
+        env_disabled = os.environ.get("YICHEN_DISABLE_LOCAL_EXT", "").strip() == "1"
+        self.disabled = env_disabled if disabled is None else bool(disabled)
+
+        env_auto = os.environ.get("YICHEN_ENABLE_LOCAL_EXT", "").strip() == "1"
+        self.auto_enabled = (env_auto if auto_enabled is None else bool(auto_enabled)) and not self.disabled
+
+        raw_xreach = (xreach_bin if xreach_bin is not None else os.environ.get("XREACH_BIN", "")).strip()
+        self._xreach_explicit = xreach_bin is not None
+        self._xreach_raw = raw_xreach
+        self._wewe_base = (
+            wewe_rss_base_url if wewe_rss_base_url is not None else os.environ.get("WEWE_RSS_BASE_URL", "")
+        ).strip().rstrip("/")
+        self._sph_cmd = (
+            sph_extractor_cmd if sph_extractor_cmd is not None else os.environ.get("YICHEN_SPH_EXTRACTOR_CMD", "")
+        ).strip()
+        self.cmd_runner = cmd_runner
+        self.local_fetcher = local_fetcher
+
+    def resolve_xreach_bin(self) -> str:
+        if self.disabled:
+            return ""
+        if self._xreach_explicit:
+            return self._xreach_raw
+        return _discover_binary(self._xreach_raw, "xreach")
+
+    def detected_extensions(self) -> Dict[str, Dict[str, Any]]:
+        xreach_path = self.resolve_xreach_bin()
+        return {
+            "xreach_cli": {
+                "detected": bool(xreach_path),
+                "location": xreach_path or None,
+                "platform": "x",
+                "actions": ["search", "profile", "post"],
+            },
+            "wewe_rss": {
+                "detected": bool(self._wewe_base) and not self.disabled,
+                "location": self._wewe_base or None,
+                "platform": "wechat",
+                "actions": ["collection", "profile"],
+            },
+            "sph_yuanbao_extractor": {
+                "detected": bool(self._sph_cmd) and not self.disabled,
+                "location": self._sph_cmd or None,
+                "platform": "wechat_channels",
+                "actions": ["post"],
+            },
+        }
+
+    def can_handle(self, platform: str, action: str, *, require_auto: bool = False) -> bool:
+        if self.disabled:
+            return False
+        if require_auto and not self.auto_enabled:
+            return False
+        plat = normalize_platform(platform)
+        act = action.strip().lower()
+        if act in {"posts", "preview"}:
+            act = "post"
+        elif act == "profiles":
+            act = "profile"
+        elif act == "collections":
+            act = "collection"
+
+        ext = self.detected_extensions()
+        if plat == "x" and ext["xreach_cli"]["detected"] and act in {"search", "profile", "post"}:
+            return True
+        if plat == "wechat" and ext["wewe_rss"]["detected"] and act in {"collection", "profile"}:
+            return True
+        if plat == "wechat_channels" and ext["sph_yuanbao_extractor"]["detected"] and act == "post":
+            return True
+        return False
+
+    def capabilities(self, refresh: bool = False) -> ProviderCapabilities:
+        ext = self.detected_extensions()
+        platforms: List[str] = []
+        if ext["xreach_cli"]["detected"]:
+            platforms.append("x")
+        if ext["wewe_rss"]["detected"]:
+            platforms.append("wechat")
+        if ext["sph_yuanbao_extractor"]["detected"]:
+            platforms.append("wechat_channels")
+        return ProviderCapabilities(
+            provider_id=self.provider_id,
+            domain=self.domain,
+            display_name=self.display_name,
+            actions=["search", "profile", "collection", "post"],
+            supports_quote=False,
+            supports_batch=False,
+            supports_zero_key_preview=False,
+            requires_api_key=False,
+            configured=bool(platforms) and not self.disabled,
+            platforms=platforms,
+            paused_actions=[],
+        )
+
+    def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
+        default_platform = normalize_platform(options.get("platform"))
+        limit = int(options.get("limit", 20))
+        all_items: List[NormalizedItem] = []
+        raw_blobs: List[Any] = []
+        errors: List[Dict[str, Any]] = []
+        backends: List[str] = []
+
+        for raw_q in queries:
+            if isinstance(raw_q, dict):
+                plat = normalize_platform(raw_q.get("platform") or default_platform)
+                qtext = str(raw_q.get("query") or "").strip()
+            else:
+                plat, qtext = parse_target_with_platform(str(raw_q), default_platform=default_platform)
+            try:
+                if self.disabled:
+                    raise RuntimeError("Local extensions are disabled via YICHEN_DISABLE_LOCAL_EXT=1.")
+                if plat == "x" and self.resolve_xreach_bin():
+                    items, raw, meta = self._xreach_search(qtext, limit=limit)
+                else:
+                    raise RuntimeError(f"No local extension configured for search on platform '{plat}'.")
+                all_items.extend(items)
+                raw_blobs.append(raw)
+                backends.append(f"{plat}:{meta['backend']}")
+            except Exception as exc:
+                errors.append({"platform": plat, "query": qtext, "code": "local_ext_failed", "message": str(exc)})
+
+        status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
+        return ResearchEnvelope(
+            provider_id=self.provider_id,
+            domain=self.domain,
+            action="search",
+            status=status,
+            items=all_items,
+            coverage={"tier": "tier2_5_local_ext", "returned_items": len(all_items), "backends": backends},
+            billing={"charged_credits": 0, "charged_usd": 0.0},
+            hygiene=compute_hygiene_stats(raw_blobs, all_items),
+            errors=errors,
+        )
+
+    def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
+        act = action.strip().lower()
+        if act in {"posts", "preview"}:
+            act = "post"
+        elif act == "profiles":
+            act = "profile"
+        elif act == "collections":
+            act = "collection"
+
+        default_platform = normalize_platform(options.get("platform"))
+        limit = int(options.get("limit", 20))
+        all_items: List[NormalizedItem] = []
+        raw_blobs: List[Any] = []
+        errors: List[Dict[str, Any]] = []
+        backends: List[str] = []
+
+        for tgt in targets:
+            plat, val = parse_target_with_platform(tgt, default_platform=default_platform)
+            if not plat and val.startswith(("http://", "https://")):
+                plat = detect_platform_from_url(val)
+            try:
+                if self.disabled:
+                    raise RuntimeError("Local extensions are disabled via YICHEN_DISABLE_LOCAL_EXT=1.")
+                if plat == "x" and self.resolve_xreach_bin() and act in {"profile", "post"}:
+                    items, raw, meta = (
+                        self._xreach_profile(val, limit=limit) if act == "profile" else self._xreach_tweet(val)
+                    )
+                elif plat == "wechat" and self._wewe_base and act in {"collection", "profile"}:
+                    items, raw, meta = self._wewe_rss_feed(val, limit=limit)
+                elif plat == "wechat_channels" and self._sph_cmd and act == "post":
+                    items, raw, meta = self._sph_extract(val)
+                else:
+                    raise RuntimeError(f"No local extension configured for ({plat}, {act}).")
+                all_items.extend(items)
+                raw_blobs.append(raw)
+                backends.append(f"{plat}:{meta['backend']}")
+            except Exception as exc:
+                errors.append({"platform": plat, "target": tgt, "code": "local_ext_failed", "message": str(exc)})
+
+        status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
+        return ResearchEnvelope(
+            provider_id=self.provider_id,
+            domain=self.domain,
+            action=act,
+            status=status,
+            items=all_items,
+            coverage={"tier": "tier2_5_local_ext", "returned_items": len(all_items), "backends": backends},
+            billing={"charged_credits": 0, "charged_usd": 0.0},
+            hygiene=compute_hygiene_stats(raw_blobs, all_items),
+            errors=errors,
+        )
+
+    # ---------- Concrete Local Bridges ----------
+
+    def _parse_xreach_tweet(self, row: Dict[str, Any], *, item_type: str = "post") -> NormalizedItem:
+        tid = str(row.get("id") or row.get("rest_id") or row.get("tweetId") or "")
+        user = row.get("user") or row.get("author") or {}
+        if isinstance(user, str):
+            handle, name = user.lstrip("@"), user
+        else:
+            handle = str(user.get("username") or user.get("screen_name") or user.get("handle") or row.get("username") or "").lstrip("@")
+            name = str(user.get("name") or handle)
+        url = clean_text(row.get("url")) or (f"https://x.com/{handle or 'i'}/status/{tid}" if tid else None)
+        stats = row.get("metrics") or row.get("stats") or row
+        metrics, approx, missing = extract_metrics(
+            {
+                "likes": stats.get("likeCount") if stats.get("likeCount") is not None else stats.get("likes"),
+                "comments": stats.get("replyCount") if stats.get("replyCount") is not None else stats.get("replies"),
+                "shares": stats.get("retweetCount") if stats.get("retweetCount") is not None else stats.get("retweets"),
+                "views": stats.get("viewCount") if stats.get("viewCount") is not None else stats.get("views"),
+                "bookmarks": stats.get("bookmarkCount") if stats.get("bookmarkCount") is not None else stats.get("bookmarks"),
+            }
+        )
+        return NormalizedItem(
+            source_domain="social",
+            provider_id=self.provider_id,
+            platform="x",
+            item_type=item_type,
+            canonical_url=url,
+            item_id=tid or None,
+            text=clean_text(row.get("text") or row.get("full_text")),
+            author_name=clean_text(name) or None,
+            author_handle=clean_text(handle) or None,
+            published_at=normalize_timestamp(row.get("createdAt") or row.get("created_at")),
+            metrics=metrics,
+            approx_metrics=approx,
+            missing_fields=missing,
+        )
+
+    def _xreach_rows(self, payload: Any) -> List[Dict[str, Any]]:
+        if isinstance(payload, list):
+            return [r for r in payload if isinstance(r, dict)]
+        if isinstance(payload, dict):
+            for key in ("items", "tweets", "data", "results"):
+                val = payload.get(key)
+                if isinstance(val, list):
+                    return [r for r in val if isinstance(r, dict)]
+            if payload.get("id") or payload.get("text"):
+                return [payload]
+        return []
+
+    def _xreach_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        binary = self.resolve_xreach_bin()
+        rc, stdout, stderr = self.cmd_runner([binary, "search", "-n", str(min(limit, 50)), "--json", query], 25.0)
+        if rc != 0 or not stdout.strip():
+            raise RuntimeError(f"xreach search failed: {(stderr or stdout).strip()[:200]}")
+        payload = json.loads(stdout)
+        items = [self._parse_xreach_tweet(r, item_type="search_hit") for r in self._xreach_rows(payload)[:limit]]
+        return items, payload, {"backend": "local_xreach_search"}
+
+    def _xreach_profile(self, target: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        handle = re.sub(r"^https?://(?:www\.)?(?:x|twitter)\.com/", "", target.strip()).strip("/").lstrip("@")
+        binary = self.resolve_xreach_bin()
+        rc, stdout, stderr = self.cmd_runner([binary, "tweets", "-n", str(min(limit, 50)), "--json", handle], 25.0)
+        if rc != 0 or not stdout.strip():
+            raise RuntimeError(f"xreach tweets failed: {(stderr or stdout).strip()[:200]}")
+        payload = json.loads(stdout)
+        items = [self._parse_xreach_tweet(r, item_type="post") for r in self._xreach_rows(payload)[:limit]]
+        return items, payload, {"backend": "local_xreach_tweets"}
+
+    def _xreach_tweet(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        binary = self.resolve_xreach_bin()
+        rc, stdout, stderr = self.cmd_runner([binary, "tweet", "--json", target.strip()], 20.0)
+        if rc != 0 or not stdout.strip():
+            raise RuntimeError(f"xreach tweet failed: {(stderr or stdout).strip()[:200]}")
+        payload = json.loads(stdout)
+        items = [self._parse_xreach_tweet(r, item_type="post") for r in self._xreach_rows(payload)[:1]]
+        return items, payload, {"backend": "local_xreach_tweet"}
+
+    def _wewe_rss_feed(self, target: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        feed_id = re.sub(r"[^A-Za-z0-9_.-]", "", (target or "all").strip()) or "all"
+        if not feed_id.endswith((".json", ".rss", ".atom")):
+            json_url = f"{self._wewe_base}/feeds/{feed_id}.json"
+        else:
+            json_url = f"{self._wewe_base}/feeds/{feed_id}"
+        resp = self.local_fetcher(json_url, 12.0)
+        if resp.status != 200:
+            raise RuntimeError(f"WeWe-RSS returned HTTP {resp.status} for {json_url}")
+        raw_txt = resp.text().strip()
+        items: List[NormalizedItem] = []
+        if raw_txt.startswith("{"):
+            payload = json.loads(raw_txt)
+            feed_title = clean_text(payload.get("title"))
+            for row in (payload.get("items") or [])[:limit]:
+                if not isinstance(row, dict):
+                    continue
+                metrics, approx, missing = extract_metrics({})
+                body = re.sub(r"<[^>]+>", " ", str(row.get("content_html") or row.get("content_text") or row.get("summary") or ""))
+                items.append(
+                    NormalizedItem(
+                        source_domain="social",
+                        provider_id=self.provider_id,
+                        platform="wechat",
+                        item_type="post",
+                        canonical_url=clean_text(row.get("url")),
+                        item_id=str(row.get("id") or ""),
+                        title=clean_text(row.get("title")),
+                        text=clean_text(body, max_chars=2000),
+                        author_name=clean_text(((row.get("author") or {}).get("name")) if isinstance(row.get("author"), dict) else feed_title),
+                        published_at=normalize_timestamp(row.get("date_published")),
+                        metrics=metrics,
+                        approx_metrics=approx,
+                        missing_fields=missing,
+                    )
+                )
+            return items, payload, {"backend": "local_wewe_rss_json"}
+
+        root = ET.fromstring(raw_txt)
+        channel_title = clean_text(root.findtext("./channel/title"))
+        for entry in root.findall(".//item")[:limit]:
+            metrics, approx, missing = extract_metrics({})
+            desc = re.sub(r"<[^>]+>", " ", entry.findtext("description") or "")
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="wechat",
+                    item_type="post",
+                    canonical_url=clean_text(entry.findtext("link")),
+                    item_id=clean_text(entry.findtext("guid")),
+                    title=clean_text(entry.findtext("title")),
+                    text=clean_text(desc, max_chars=2000),
+                    author_name=channel_title,
+                    published_at=normalize_timestamp(entry.findtext("pubDate")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            )
+        return items, {"rss_items": len(items)}, {"backend": "local_wewe_rss_xml"}
+
+    def _sph_extract(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        argv = shlex.split(self._sph_cmd) + [target.strip()]
+        rc, stdout, stderr = self.cmd_runner(argv, 30.0)
+        if rc != 0 or not stdout.strip():
+            raise RuntimeError(f"WeChat Channels web extractor failed: {(stderr or stdout).strip()[:200]}")
+        payload = json.loads(stdout)
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        metrics, approx, missing = extract_metrics(
+            {
+                "likes": data.get("likes") or data.get("likeCount"),
+                "comments": data.get("comments") or data.get("commentCount"),
+                "shares": data.get("shares") or data.get("forwardCount"),
+                "bookmarks": data.get("bookmarks") or data.get("favCount"),
+            }
+        )
+        extra: Dict[str, Any] = {}
+        if data.get("video_url") or data.get("mp4_url"):
+            extra["video_url"] = data.get("video_url") or data.get("mp4_url")
+        if data.get("audio_url"):
+            extra["audio_url"] = data.get("audio_url")
+        return (
+            [
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id=self.provider_id,
+                    platform="wechat_channels",
+                    item_type="post",
+                    canonical_url=clean_text(data.get("url")) or target,
+                    item_id=str(data.get("id") or data.get("export_id") or ""),
+                    title=clean_text(data.get("title")),
+                    text=clean_text(data.get("text") or data.get("description")),
+                    author_name=clean_text(data.get("author") or data.get("nickname")),
+                    transcript=clean_text(data.get("transcript")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                    extra=extra,
+                )
+            ],
+            payload,
+            {"backend": "local_sph_yuanbao_web_extractor"},
+        )

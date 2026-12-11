@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
+from .discovery import GLOBAL_MIRROR_POOL, GLOBAL_PACER, MirrorHealthPool
 from .http_utils import (
     DEFAULT_UA,
     CmdRunner,
@@ -140,6 +141,37 @@ def _yt_fetch_ios_transcript(video_id: str, html_text: str, transport: HttpTrans
         return clean_text(strip_html(t_resp.text()))
 
 
+def _yt_extract_heatmap_peaks(html_text: str, top_k: int = 3) -> List[Dict[str, Any]]:
+    """Extract top most-replayed segments (100-point heatmap) from ytInitialData when available."""
+    init_data = extract_assigned_json(html_text, "var ytInitialData =")
+    if not isinstance(init_data, dict):
+        return []
+    markers = deep_find_dicts(
+        init_data,
+        lambda d: "heatMarkerRenderer" in d and isinstance(d["heatMarkerRenderer"], dict),
+        max_hits=120,
+    )
+    parsed: List[Tuple[float, int, int]] = []
+    for m in markers:
+        hm = m["heatMarkerRenderer"]
+        score = float(hm.get("heatMarkerIntensityScoreNormalized") or 0.0)
+        start_ms = int(hm.get("timeRangeStartMillis") or 0)
+        dur_ms = int(hm.get("markerDurationMillis") or 0)
+        if score > 0:
+            parsed.append((score, start_ms, dur_ms))
+    if not parsed:
+        return []
+    parsed.sort(key=lambda x: x[0], reverse=True)
+    return [
+        {
+            "start_sec": round(st / 1000.0, 1),
+            "end_sec": round((st + dur) / 1000.0, 1),
+            "intensity": round(sc, 3),
+        }
+        for sc, st, dur in parsed[:top_k]
+    ]
+
+
 def youtube_post(
     url_or_id: str,
     *,
@@ -191,6 +223,14 @@ def youtube_post(
             metrics, approx, missing = extract_metrics(
                 {"views": vd.get("viewCount"), "likes": ryd_likes}
             )
+            heatmap_peaks = _yt_extract_heatmap_peaks(html_text)
+            yt_extra: Dict[str, Any] = {
+                "length_seconds": vd.get("lengthSeconds"),
+                "estimated_dislikes": dislikes,
+                "is_live": vd.get("isLiveContent"),
+            }
+            if heatmap_peaks:
+                yt_extra["most_replayed_peaks"] = heatmap_peaks
             item = NormalizedItem(
                 source_domain="social",
                 provider_id="social_free",
@@ -207,11 +247,7 @@ def youtube_post(
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,
-                extra={
-                    "length_seconds": vd.get("lengthSeconds"),
-                    "estimated_dislikes": dislikes,
-                    "is_live": vd.get("isLiveContent"),
-                },
+                extra=yt_extra,
             )
             return [item], vd, {"backend": "youtube_watch_and_innertube_ios"}
 
@@ -299,9 +335,70 @@ def youtube_profile_or_collection(
             # Resolve @handle page to UC channel ID
             handle_url = raw if raw.startswith("http") else f"https://www.youtube.com/{raw if raw.startswith('@') else '@' + raw}"
             page = transport("GET", handle_url, {"User-Agent": DEFAULT_UA}, None, 15.0, True)
-            m_uc2 = re.search(r'"channelId"\s*:\s*"(UC[A-Za-z0-9_-]{22})"', page.text())
+            m_uc2 = re.search(r'"(?:channelId|externalId)"\s*:\s*"(UC[A-Za-z0-9_-]{22})"', page.text())
             if m_uc2:
                 channel_id = m_uc2.group(1)
+
+    if channel_id and feed_kind in {"posts", "community"}:
+        # Step-2 Upgrade: Zero-login InnerTube /browse for Channel Community Posts tab
+        browse_body = json.dumps(
+            {
+                "browseId": channel_id,
+                "params": "EgVwb3N0c_IGBAoCSgA%3D",
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20261206.00.00",
+                        "hl": "en",
+                        "gl": "US",
+                    }
+                },
+            }
+        ).encode("utf-8")
+        b_resp = transport(
+            "POST",
+            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+            {"Content-Type": "application/json", "User-Agent": DEFAULT_UA},
+            browse_body,
+            15.0,
+            True,
+        )
+        if b_resp.status != 200:
+            raise RuntimeError(f"YouTube community posts browse returned HTTP {b_resp.status}")
+        b_data = b_resp.json()
+        post_nodes = deep_find_dicts(
+            b_data,
+            lambda d: "backstagePostRenderer" in d and isinstance(d["backstagePostRenderer"], dict),
+            max_hits=max(limit, 20),
+        )
+        c_items: List[NormalizedItem] = []
+        for node in post_nodes[:limit]:
+            bp = node["backstagePostRenderer"]
+            pid = str(bp.get("postId") or "")
+            runs = ((bp.get("contentText") or {}).get("runs")) or []
+            txt = clean_text("".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)))
+            author_runs = ((bp.get("authorText") or {}).get("runs")) or []
+            author_n = clean_text(author_runs[0].get("text")) if author_runs and isinstance(author_runs[0], dict) else None
+            vote_txt = ((bp.get("voteCount") or {}).get("simpleText"))
+            cm, ca, cmiss = extract_metrics({"likes": vote_txt})
+            c_items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id="social_free",
+                    platform="youtube",
+                    item_type="post",
+                    canonical_url=f"https://www.youtube.com/post/{pid}" if pid else None,
+                    item_id=pid or None,
+                    text=txt,
+                    author_name=author_n,
+                    author_id=channel_id,
+                    metrics=cm,
+                    approx_metrics=ca,
+                    missing_fields=cmiss,
+                    extra={"feed_kind": "community_posts"},
+                )
+            )
+        return c_items, {"channel_id": channel_id, "count": len(c_items)}, {"backend": "youtube_innertube_community_posts"}
 
     if channel_id and not playlist_id:
         prefix_map = {"long": "UULF", "shorts": "UUSH", "live": "UULV", "popular": "UULP"}
@@ -404,6 +501,30 @@ def _reddit_norm_post(row: Dict[str, Any], backend: str) -> NormalizedItem:
     metrics, approx, missing = extract_metrics(
         {"likes": row.get("score") or row.get("ups"), "comments": row.get("num_comments")}
     )
+    # Step-2 Upgrade: extract direct Reddit image / gallery / video URLs
+    rd_extra: Dict[str, Any] = {
+        "subreddit": row.get("subreddit"),
+        "external_url": row.get("url") if row.get("url") != canonical else None,
+        "non_commercial_only": True,
+        "score_note": "Arctic Shift backfills final scores ~36h after posting" if "arctic" in backend else None,
+    }
+    ext_u = str(row.get("url") or "")
+    if "i.redd.it/" in ext_u:
+        rd_extra["image_urls"] = [ext_u]
+    rv = (((row.get("secure_media") or row.get("media") or {}).get("reddit_video")) or {})
+    if isinstance(rv, dict) and rv.get("fallback_url"):
+        rd_extra["video_url"] = rv["fallback_url"]
+    meta_media = row.get("media_metadata")
+    if isinstance(meta_media, dict):
+        gal_urls = []
+        for mval in meta_media.values():
+            if isinstance(mval, dict):
+                su = ((mval.get("s") or {}).get("u"))
+                if su:
+                    gal_urls.append(str(su).replace("&amp;", "&"))
+        if gal_urls:
+            rd_extra["image_urls"] = gal_urls
+
     return NormalizedItem(
         source_domain="social",
         provider_id="social_free",
@@ -418,12 +539,7 @@ def _reddit_norm_post(row: Dict[str, Any], backend: str) -> NormalizedItem:
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
-        extra={
-            "subreddit": row.get("subreddit"),
-            "external_url": row.get("url") if row.get("url") != canonical else None,
-            "non_commercial_only": True,
-            "score_note": "Arctic Shift backfills final scores ~36h after posting" if "arctic" in backend else None,
-        },
+        extra=rd_extra,
     )
 
 
@@ -599,6 +715,18 @@ def _fx_tweet_to_item(tweet: Dict[str, Any], fallback_url: Optional[str] = None)
             "bookmarks": tweet.get("bookmarks"),
         }
     )
+    fx_extra: Dict[str, Any] = {
+        "quotes": tweet.get("quotes"),
+        "is_article": isinstance(article, dict),
+    }
+    media = tweet.get("media") or {}
+    if isinstance(media, dict):
+        photos = [p.get("url") for p in (media.get("photos") or []) if isinstance(p, dict) and p.get("url")]
+        videos = [v.get("url") for v in (media.get("videos") or []) if isinstance(v, dict) and v.get("url")]
+        if photos:
+            fx_extra["image_urls"] = photos
+        if videos:
+            fx_extra["video_url"] = videos[0]
     return NormalizedItem(
         source_domain="social",
         provider_id="social_free",
@@ -615,10 +743,7 @@ def _fx_tweet_to_item(tweet: Dict[str, Any], fallback_url: Optional[str] = None)
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
-        extra={
-            "quotes": tweet.get("quotes"),
-            "is_article": isinstance(article, dict),
-        },
+        extra=fx_extra,
     )
 
 
@@ -818,16 +943,19 @@ def x_search_nitter_rss(
     *,
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
+    mirror_pool: MirrorHealthPool = GLOBAL_MIRROR_POOL,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     last_err = "no nitter instance responded"
-    for base in _NITTER_SEARCH_INSTANCES:
+    for base in mirror_pool.ordered(_NITTER_SEARCH_INSTANCES):
         url = f"{base}/search/rss?f=tweets&q={urllib.parse.quote(query)}"
         try:
             resp = transport("GET", url, {"Accept": "application/rss+xml, application/xml"}, None, 15.0, True)
             if resp.status != 200 or "<rss" not in resp.text()[:500].lower():
+                mirror_pool.mark_failed(base)
                 last_err = f"{base} HTTP {resp.status}"
                 continue
             root = ET.fromstring(resp.text())
+            mirror_pool.mark_ok(base)
             items: List[NormalizedItem] = []
             for node in root.findall("./channel/item")[:limit]:
                 link = (node.findtext("link") or "").strip()
@@ -856,6 +984,7 @@ def x_search_nitter_rss(
                 )
             return items, {"instance": base, "count": len(items)}, {"backend": "x_nitter_search_rss", "instance": base}
         except Exception as exc:
+            mirror_pool.mark_failed(base)
             last_err = f"{base}: {exc}"
             continue
     raise RuntimeError(f"All surviving Nitter RSS search mirrors failed: {last_err}")
@@ -913,6 +1042,14 @@ def tiktok_post(
             ]
             handle = clean_text(author.get("uniqueId"))
             vid = str(item_struct["id"])
+            tk_extra: Dict[str, Any] = {
+                "duration": video.get("duration"),
+                "is_aigc": item_struct.get("isAigc"),
+                "image_urls": [u for u in images if u],
+            }
+            play_addr = video.get("playAddr") or video.get("downloadAddr")
+            if isinstance(play_addr, str) and play_addr:
+                tk_extra["video_url"] = play_addr
             return (
                 [
                     NormalizedItem(
@@ -931,11 +1068,7 @@ def tiktok_post(
                         metrics=metrics,
                         approx_metrics=approx,
                         missing_fields=missing,
-                        extra={
-                            "duration": video.get("duration"),
-                            "is_aigc": item_struct.get("isAigc"),
-                            "image_urls": [u for u in images if u],
-                        },
+                        extra=tk_extra,
                     )
                 ],
                 item_struct,
@@ -1057,7 +1190,10 @@ def tiktok_comments(
 def tiktok_profile(
     target: str,
     *,
+    include_posts: bool = True,
+    limit: int = 20,
     transport: HttpTransport = default_http_transport,
+    cmd_runner: CmdRunner = default_cmd_runner,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     handle = target.strip().rstrip("/")
     m = re.search(r"tiktok\.com/@([^/?#]+)", handle)
@@ -1080,28 +1216,68 @@ def tiktok_profile(
             "posts": stats.get("videoCount"),
         }
     )
+    items: List[NormalizedItem] = [
+        NormalizedItem(
+            source_domain="social",
+            provider_id="social_free",
+            platform="tiktok",
+            item_type="profile",
+            canonical_url=f"https://www.tiktok.com/@{handle}",
+            item_id=str(user.get("id") or ""),
+            title=clean_text(user.get("nickname")),
+            text=clean_text(user.get("signature")),
+            author_name=clean_text(user.get("nickname")),
+            author_handle=clean_text(user.get("uniqueId") or handle),
+            author_id=str(user.get("id")) if user.get("id") else None,
+            metrics=metrics,
+            approx_metrics=approx,
+            missing_fields=missing,
+            extra={"is_live": bool((data.get("liveRoom") or {}).get("status") == 2)},
+        )
+    ]
+    # Step-2 Upgrade: cookie-free creator portfolio enumeration via yt-dlp unsigned creator/item_list
+    if include_posts:
+        ytd = run_ytdlp_json(
+            f"https://www.tiktok.com/@{handle}",
+            cmd_runner=cmd_runner,
+            extra_args=["--flat-playlist", "--playlist-end", str(min(limit, 30))],
+            timeout=25.0,
+        )
+        if ytd and isinstance(ytd.get("entries"), list):
+            for entry in ytd["entries"][:limit]:
+                if not isinstance(entry, dict):
+                    continue
+                vid = str(entry.get("id") or "")
+                em, ea, emiss = extract_metrics(
+                    {
+                        "views": entry.get("view_count"),
+                        "likes": entry.get("like_count"),
+                        "comments": entry.get("comment_count"),
+                        "shares": entry.get("repost_count"),
+                    }
+                )
+                items.append(
+                    NormalizedItem(
+                        source_domain="social",
+                        provider_id="social_free",
+                        platform="tiktok",
+                        item_type="post",
+                        canonical_url=clean_text(entry.get("url") or entry.get("webpage_url")) or (f"https://www.tiktok.com/@{handle}/video/{vid}" if vid else None),
+                        item_id=vid or None,
+                        title=clean_text(entry.get("title"), max_chars=140),
+                        text=clean_text(entry.get("description") or entry.get("title")),
+                        author_handle=handle,
+                        published_at=normalize_timestamp(entry.get("timestamp")),
+                        metrics=em,
+                        approx_metrics=ea,
+                        missing_fields=emiss,
+                        extra={"duration": entry.get("duration")},
+                    )
+                )
     return (
-        [
-            NormalizedItem(
-                source_domain="social",
-                provider_id="social_free",
-                platform="tiktok",
-                item_type="profile",
-                canonical_url=f"https://www.tiktok.com/@{handle}",
-                item_id=str(user.get("id") or ""),
-                title=clean_text(user.get("nickname")),
-                text=clean_text(user.get("signature")),
-                author_name=clean_text(user.get("nickname")),
-                author_handle=clean_text(user.get("uniqueId") or handle),
-                author_id=str(user.get("id")) if user.get("id") else None,
-                metrics=metrics,
-                approx_metrics=approx,
-                missing_fields=missing,
-                extra={"is_live": bool((data.get("liveRoom") or {}).get("status") == 2)},
-            )
-        ],
+        items,
         payload,
-        {"backend": "tiktok_official_live_user_room"},
+        {"backend": "tiktok_official_live_user_room_and_ytdlp" if len(items) > 1 else "tiktok_official_live_user_room"},
     )
 
 
@@ -1173,6 +1349,49 @@ def tiktok_search_user_or_topic(
 # =====================================================================
 
 
+def linkedin_typeahead_companies(
+    query: str,
+    *,
+    limit: int = 10,
+    transport: HttpTransport = default_http_transport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    """Zero-login LinkedIn official company name -> standard numeric ID lookup via jobs-guest typeaheadHits."""
+    GLOBAL_PACER.wait("linkedin", enabled=(transport is default_http_transport))
+    url = (
+        "https://www.linkedin.com/jobs-guest/api/typeaheadHits?"
+        + urllib.parse.urlencode({"typeaheadType": "COMPANY", "query": query})
+    )
+    resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept": "application/json"}, None, 12.0, True)
+    if resp.status != 200:
+        raise RuntimeError(f"LinkedIn typeaheadHits returned HTTP {resp.status}")
+    rows = resp.json()
+    items: List[NormalizedItem] = []
+    for row in (rows if isinstance(rows, list) else [])[:limit]:
+        if not isinstance(row, dict):
+            continue
+        cid = str(row.get("id") or "")
+        name = clean_text(row.get("displayName"))
+        metrics, approx, missing = extract_metrics({})
+        canonical = clean_text(row.get("url")) or (f"https://www.linkedin.com/company/{cid}/" if cid else None)
+        items.append(
+            NormalizedItem(
+                source_domain="social",
+                provider_id="social_free",
+                platform="linkedin",
+                item_type="profile",
+                canonical_url=canonical,
+                item_id=cid or None,
+                title=name,
+                author_name=name,
+                metrics=metrics,
+                approx_metrics=approx,
+                missing_fields=missing,
+                extra={"company_numeric_id": cid, "subtext": clean_text(row.get("subtext") or row.get("subline"))},
+            )
+        )
+    return items, rows, {"backend": "linkedin_jobs_guest_typeahead"}
+
+
 def linkedin_search_jobs(
     query: str,
     *,
@@ -1180,6 +1399,7 @@ def linkedin_search_jobs(
     limit: int = 10,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    GLOBAL_PACER.wait("linkedin", enabled=(transport is default_http_transport))
     params = {"keywords": query, "start": "0"}
     if location:
         params["location"] = location
@@ -1230,6 +1450,7 @@ def linkedin_post_or_profile(
     action: str = "post",
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    GLOBAL_PACER.wait("linkedin", enabled=(transport is default_http_transport))
     raw = url.strip()
     # Job posting detail via jobs-guest
     m_job = re.search(r"linkedin\.com/jobs/view/[^/?#]*?(\d{7,})", raw)
@@ -1394,7 +1615,9 @@ def instagram_ssr(
     *,
     action: str = "post",
     limit: int = 12,
+    include_media: bool = False,
     transport: HttpTransport = default_http_transport,
+    cmd_runner: CmdRunner = default_cmd_runner,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     raw = url_or_handle.strip()
     if action == "profile" and not raw.startswith("http"):
@@ -1504,6 +1727,19 @@ def instagram_ssr(
                 "views": m.get("play_count") or m.get("view_count"),
             }
         )
+        ig_extra: Dict[str, Any] = {}
+        v_vers = m.get("video_versions") or []
+        if isinstance(v_vers, list) and v_vers and isinstance(v_vers[0], dict) and v_vers[0].get("url"):
+            ig_extra["video_url"] = v_vers[0]["url"]
+        elif m.get("video_url"):
+            ig_extra["video_url"] = m["video_url"]
+        elif include_media and ("/reel/" in raw or "/p/" in raw):
+            ytd = run_ytdlp_json(raw, cmd_runner=cmd_runner)
+            if ytd and ytd.get("url"):
+                ig_extra["video_url"] = ytd["url"]
+        disp = m.get("display_url") or (((m.get("image_versions2") or {}).get("candidates") or [{}])[0].get("url") if isinstance((m.get("image_versions2") or {}).get("candidates"), list) and (m.get("image_versions2") or {}).get("candidates") else None)
+        if disp:
+            ig_extra["image_urls"] = [disp]
         return (
             [
                 NormalizedItem(
@@ -1520,6 +1756,7 @@ def instagram_ssr(
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
+                    extra=ig_extra,
                 )
             ],
             m,
@@ -1551,9 +1788,38 @@ def facebook_ssr(
     *,
     action: str = "post",
     limit: int = 20,
+    include_media: bool = False,
     transport: HttpTransport = default_http_transport,
+    cmd_runner: CmdRunner = default_cmd_runner,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     raw = url.strip()
+    # Step-2 Upgrade: Cookie-free extraction of Meta Ad Library video creatives (`facebook:ads`) via yt-dlp
+    if "facebook.com/ads/library" in raw.lower() and (include_media or cmd_runner is not default_cmd_runner):
+        ytd = run_ytdlp_json(raw, cmd_runner=cmd_runner)
+        if ytd:
+            metrics, approx, missing = extract_metrics({"views": ytd.get("view_count"), "likes": ytd.get("like_count")})
+            return (
+                [
+                    NormalizedItem(
+                        source_domain="social",
+                        provider_id="social_free",
+                        platform="facebook",
+                        item_type="ad_creative",
+                        canonical_url=raw,
+                        item_id=str(ytd.get("id") or ""),
+                        title=clean_text(ytd.get("title")),
+                        text=clean_text(ytd.get("description")),
+                        author_name=clean_text(ytd.get("uploader")),
+                        published_at=normalize_timestamp(ytd.get("timestamp")),
+                        metrics=metrics,
+                        approx_metrics=approx,
+                        missing_fields=missing,
+                        extra={"video_url": ytd.get("url"), "duration": ytd.get("duration")},
+                    )
+                ],
+                ytd,
+                {"backend": "facebook_ads_ytdlp"},
+            )
     if action == "profile" and not raw.startswith("http"):
         raw = f"https://www.facebook.com/{raw.lstrip('@')}"
     resp = transport("GET", raw, _META_NAV_HEADERS, None, 15.0, True)
@@ -1614,11 +1880,58 @@ def facebook_ssr(
             {"backend": "facebook_page_ssr"},
         )
 
-    # Single post via SSR + optional plugins/post.php clean text fallback
+    # Step-2 Upgrade: Public Facebook Event page SSR (`/events/<id>`)
+    if "/events/" in raw.lower():
+        ev_ld: Dict[str, Any] = {}
+        for ld in extract_json_ld(html_text):
+            if isinstance(ld, dict) and ld.get("@type") == "Event":
+                ev_ld = ld
+                break
+        ev_hits = deep_find_dicts(
+            blocks,
+            lambda d: ("day_time_sentence" in d or "start_timestamp" in d) and ("name" in d or "event_place" in d),
+            max_hits=2,
+        )
+        ev = ev_hits[0] if ev_hits else {}
+        place = (
+            (ev.get("event_place") or {}).get("name")
+            if isinstance(ev.get("event_place"), dict)
+            else ((ev_ld.get("location") or {}).get("name") if isinstance(ev_ld.get("location"), dict) else None)
+        )
+        organizer = (ev_ld.get("organizer") or {}).get("name") if isinstance(ev_ld.get("organizer"), dict) else None
+        metrics, approx, missing = extract_metrics({})
+        return (
+            [
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id="social_free",
+                    platform="facebook",
+                    item_type="event",
+                    canonical_url=clean_text(metas.get("og:url") or raw),
+                    title=clean_text(ev.get("name") or ev_ld.get("name") or metas.get("og:title")),
+                    text=clean_text(ev_ld.get("description") or metas.get("og:description") or metas.get("description")),
+                    author_name=clean_text(organizer),
+                    published_at=normalize_timestamp(ev.get("start_timestamp") or ev_ld.get("startDate")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                    extra={"event_time_text": ev.get("day_time_sentence") or ev_ld.get("startDate"), "event_place": clean_text(place)},
+                )
+            ],
+            ev or ev_ld or metas,
+            {"backend": "facebook_event_ssr"},
+        )
+
+    # Single post via SSR + optional plugins/post.php clean text fallback & yt-dlp HD video
     msg_dicts = deep_find_dicts(blocks, lambda d: isinstance(d.get("message"), dict) and isinstance((d.get("message") or {}).get("text"), str), max_hits=3)
     text = clean_text((msg_dicts[0].get("message") or {}).get("text")) if msg_dicts else clean_text(metas.get("og:description"))
     react_dicts = deep_find_dicts(blocks, lambda d: "reaction_count" in d and isinstance(d["reaction_count"], dict), max_hits=1)
     likes = (react_dicts[0].get("reaction_count") or {}).get("count") if react_dicts else None
+    fb_extra: Dict[str, Any] = {}
+    if include_media:
+        ytd = run_ytdlp_json(raw, cmd_runner=cmd_runner)
+        if ytd and ytd.get("url"):
+            fb_extra["video_url"] = ytd["url"]
     metrics, approx, missing = extract_metrics({"likes": likes})
     return (
         [
@@ -1633,6 +1946,7 @@ def facebook_ssr(
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,
+                extra=fb_extra,
             )
         ],
         metas,
@@ -1742,7 +2056,7 @@ def threads_free(
     metas = extract_meta_tags(html_text)
     posts = deep_find_dicts(
         blocks,
-        lambda d: "code" in d and "text_post_app_info" in d and "caption" in d,
+        lambda d: "code" in d and isinstance(d.get("user"), dict) and ("text_post_app_info" in d or "caption" in d or "audio" in d),
         max_hits=max(limit, 10),
     )
     if action == "comments":
@@ -1788,6 +2102,22 @@ def threads_free(
             )
             handle = clean_text(user.get("username"))
             code = str(p.get("code") or "")
+            # Step-2 Upgrade: extract native Threads voice-post transcript & media direct URLs
+            audio = p.get("audio") if isinstance(p.get("audio"), dict) else {}
+            voice_tx = None
+            if isinstance(audio.get("transcription"), dict):
+                voice_tx = clean_text(audio["transcription"].get("text"))
+            elif isinstance(audio.get("transcription_text"), str):
+                voice_tx = clean_text(audio.get("transcription_text"))
+            th_extra: Dict[str, Any] = {"quote_count": tpa.get("quote_count")}
+            if audio.get("audio_src"):
+                th_extra["audio_url"] = audio["audio_src"]
+            v_vers = p.get("video_versions") or []
+            if isinstance(v_vers, list) and v_vers and isinstance(v_vers[0], dict) and v_vers[0].get("url"):
+                th_extra["video_url"] = v_vers[0]["url"]
+            cands = ((p.get("image_versions2") or {}).get("candidates")) or []
+            if isinstance(cands, list) and cands and isinstance(cands[0], dict) and cands[0].get("url"):
+                th_extra["image_urls"] = [cands[0]["url"]]
             items.append(
                 NormalizedItem(
                     source_domain="social",
@@ -1797,12 +2127,13 @@ def threads_free(
                     canonical_url=f"https://www.threads.com/@{handle}/post/{code}" if handle and code else raw,
                     item_id=code or str(p.get("pk") or ""),
                     text=clean_text(cap.get("text") if isinstance(cap, dict) else cap),
+                    transcript=voice_tx,
                     author_handle=handle,
                     published_at=normalize_timestamp(p.get("taken_at")),
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
-                    extra={"quote_count": tpa.get("quote_count")},
+                    extra=th_extra,
                 )
             )
         return items, posts[0], {"backend": "threads_ssr_data_sjs"}

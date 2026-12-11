@@ -20,9 +20,16 @@ from yichen_research.providers.social_free.catalog import (
     normalize_platform,
     parse_target_with_platform,
 )
+from yichen_research.providers.social_free.discovery import (
+    MirrorHealthPool,
+    PlatformPacer,
+    discover_platform_links,
+    is_deep_platform_content_url,
+)
 from yichen_research.providers.social_free.hot import HOT_SUPPORTED_PLATFORMS, fetch_hot
 from yichen_research.providers.social_free.http_utils import HttpResponse, validate_public_url
 from yichen_research.providers.social_free.platforms_cn import weibo_bid_to_mid
+from yichen_research.providers.social_local_ext.adapter import SocialLocalExtProvider
 from yichen_research.providers.social_official.adapter import SocialOfficialProvider
 from yichen_research.providers.social_sba.adapter import SocialBatchProvider
 from yichen_research.providers.social_tiered.router import TieredSocialProvider
@@ -834,6 +841,428 @@ class TestUpgradedCLI(unittest.TestCase):
         a3 = parser.parse_args(["collection", "reddit:r/MachineLearning", "--tier", "free", "--limit", "3"])
         self.assertEqual(a3.command, "collection")
         self.assertEqual(a3.tier, "free")
+
+
+class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
+    def test_mirror_pool_and_pacer_and_deep_url_filter(self) -> None:
+        now = [100.0]
+        slept: List[float] = []
+        pool = MirrorHealthPool(cooldown_sec=60.0, clock=lambda: now[0])
+        self.assertEqual(pool.ordered(["m1", "m2"]), ["m1", "m2"])
+        pool.mark_failed("m1")
+        self.assertFalse(pool.is_healthy("m1"))
+        self.assertEqual(pool.ordered(["m1", "m2"]), ["m2", "m1"])
+        now[0] = 161.0
+        self.assertTrue(pool.is_healthy("m1"))
+
+        def fake_sleep(sec: float) -> None:
+            slept.append(round(sec, 2))
+            now[0] += sec
+
+        pacer = PlatformPacer(intervals={"linkedin": 5.0}, clock=lambda: now[0], sleeper=fake_sleep)
+        self.assertEqual(pacer.wait("linkedin", enabled=False), 0.0)
+        self.assertEqual(pacer.wait("linkedin", enabled=True), 0.0)
+        now[0] += 1.5
+        waited = pacer.wait("linkedin", enabled=True)
+        self.assertAlmostEqual(waited, 3.5, places=2)
+        self.assertEqual(slept, [3.5])
+
+        # Strict deep URL filter blocks login stubs, homepages, creator subdomains, and cross-domain noise
+        self.assertFalse(is_deep_platform_content_url("https://www.xiaohongshu.com/login", "xiaohongshu"))
+        self.assertFalse(is_deep_platform_content_url("https://creator.douyin.com/creator-micro/home", "douyin"))
+        self.assertFalse(is_deep_platform_content_url("https://www.zhihu.com/question/123", "douyin"))
+        self.assertTrue(is_deep_platform_content_url("https://www.rednote.com/discovery/item/6789abcd", "xiaohongshu"))
+        self.assertTrue(is_deep_platform_content_url("https://zhuanlan.zhihu.com/p/123456", "zhihu"))
+        self.assertTrue(is_deep_platform_content_url("https://mp.weixin.qq.com/s/AbCdEf123", "wechat"))
+
+    def test_keyless_discovery_exa_and_you_307_failover_and_hot_fallbacks(self) -> None:
+        pool = MirrorHealthPool(cooldown_sec=60.0)
+
+        def handler(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], follow: bool) -> HttpResponse:
+            if "mcp.exa.ai/mcp" in url:
+                # Fail Exa on first call when searching wechat to test seamless failover to You.com (with 307 relative redirect!)
+                payload_txt = body.decode("utf-8") if body else ""
+                if "mp.weixin.qq.com" in payload_txt:
+                    return _text_resp("overloaded", status=503)
+                sse = (
+                    'event: message\n'
+                    'data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":'
+                    '"Title: 东京五天四晚攻略\\nURL: https://www.rednote.com/discovery/item/67890abc\\nPublished: 2026-11-01\\nAuthor: 旅人\\nHighlights:\\n超详细路线\\n---\\n'
+                    'Title: 登录页噪音\\nURL: https://www.xiaohongshu.com/login\\nHighlights:\\nskip"}]}}\n'
+                )
+                return _text_resp(sse)
+            if url == "https://api.you.com/mcp/free":
+                return _text_resp("", status=307, headers={"location": "/mcp/free-v2"})
+            if url == "https://api.you.com/mcp/free-v2":
+                inner = json.dumps(
+                    {
+                        "results": {
+                            "web": [
+                                {"url": "https://mp.weixin.qq.com/s/WxDeepArticle1", "title": "大模型Agent架构深析", "snippets": ["第一性原理拆解"]},
+                                {"url": "https://www.tianyancha.com/noise", "title": "无关域名", "snippets": ["noise"]},
+                            ]
+                        }
+                    }
+                )
+                sse = f'data: {json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": inner}]}})}\n'
+                return _text_resp(sse)
+            # Hot fallbacks
+            if "douyin.com/aweme/v1/web/hot/search/list" in url:
+                return _text_resp("", status=403)
+            if "newsnow.busiyi.world/api/s?id=douyin" in url:
+                return _json_resp({"items": [{"id": "d1", "title": "抖音热榜镜像兜底", "url": "https://www.douyin.com/hot/1"}]})
+            if "s.weibo.com/top/summary?cate=socialevent" in url:
+                return _text_resp('<a href="/weibo?q=%23%E7%A4%BE%E4%BC%9A%E8%A6%81%E9%97%BB1%23">社会要闻1</a>')
+            if "qnmlgb.tech" in url:
+                return _text_resp("", status=502)
+            if "tophub.today/n/WnBe01o371" in url:
+                return _text_resp('<table><tr><td class="al"><a href="https://mp.weixin.qq.com/s/TopWx1">公众号24h热文第1篇</a></td></tr></table>')
+            raise AssertionError(f"Unhandled Step1 URL: {url}")
+
+        tr = _RouteTransport(handler)
+        items_xhs, _, meta_xhs = discover_platform_links("xiaohongshu", "东京攻略", limit=5, transport=tr, mirror_pool=pool)
+        self.assertEqual(len(items_xhs), 1)
+        self.assertEqual(items_xhs[0].canonical_url, "https://www.rednote.com/discovery/item/67890abc")
+        self.assertIn("exa_free_mcp", meta_xhs["backend"])
+
+        prov = SocialFreeProvider(transport=tr)
+        wx_srch = prov.search(["wechat:Agent架构"])
+        self.assertEqual(wx_srch.status, "completed")
+        self.assertEqual(wx_srch.items[0].canonical_url, "https://mp.weixin.qq.com/s/WxDeepArticle1")
+
+        dy_hot = fetch_hot("douyin", limit=3, transport=tr)
+        self.assertEqual(dy_hot.items[0].title, "抖音热榜镜像兜底")
+        wb_soc = fetch_hot("weibo", board="social", limit=3, transport=tr)
+        self.assertEqual(wb_soc.items[0].title, "社会要闻1")
+        wx_hot = fetch_hot("wechat", limit=3, transport=tr)
+        self.assertEqual(wx_hot.items[0].title, "公众号24h热文第1篇")
+
+
+class TestV2Step2DeepMediaTranscriptsAndFeeds(unittest.TestCase):
+    def test_step2_deep_extractions_across_cn_and_global(self) -> None:
+        def handler(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], follow: bool) -> HttpResponse:
+            # Bilibili CC subtitle + DASH non-PCDN audio/video
+            if "view/detail" in url:
+                return _json_resp(
+                    {
+                        "code": 0,
+                        "data": {
+                            "View": {
+                                "bvid": "BV1deep00123",
+                                "aid": 11,
+                                "cid": 222,
+                                "title": "带字幕与纯音轨视频",
+                                "desc": "简介",
+                                "owner": {"name": "UP", "mid": 9},
+                                "stat": {"view": 1000},
+                                "subtitle": {"list": [{"lan": "zh-CN", "subtitle_url": "//i0.hdslb.com/bfs/subtitle/sub1.json"}]},
+                            }
+                        },
+                    }
+                )
+            if "hdslb.com/bfs/subtitle/sub1.json" in url:
+                return _json_resp({"body": [{"content": "第一句字幕"}, {"content": "第二句字幕"}]})
+            if "player/playurl" in url:
+                return _json_resp(
+                    {
+                        "code": 0,
+                        "data": {
+                            "dash": {
+                                "audio": [
+                                    {"bandwidth": 192000, "baseUrl": "https://xy1.mcdn.bilivideo.cn/pcdn_bad.m4s", "backupUrl": ["https://upos-sz-mirrorcos.bilivideo.com/clean_audio.m4s"]}
+                                ],
+                                "video": [{"bandwidth": 800000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/clean_video.m4s"}],
+                            }
+                        },
+                    }
+                )
+            # Weibo video + LivePhoto
+            if "genvisitor2" in url:
+                return _text_resp('visitor_gray_callback({"data":{"tid":"MOCK_TID"}})')
+            if "visitor?a=incarnate" in url:
+                return _text_resp('cross_domain({"data":{"sub":"MOCK_SUB","subp":"MOCK_SUBP"}})')
+            if "weibo.com/ajax/statuses/show" in url:
+                return _json_resp(
+                    {
+                        "ok": 1,
+                        "idstr": "9001",
+                        "text_raw": "微博实况与视频",
+                        "user": {"screen_name": "博主", "id": 1},
+                        "page_info": {"media_info": {"mp4_720p_mp4": "https://f.video.weibocdn.com/hd720.mp4"}},
+                        "pic_ids": ["p1"],
+                        "pic_infos": {"p1": {"largest": {"url": "https://wx1.sinaimg.cn/large/p1.jpg"}, "video": "https://video.weibo.com/livephoto1.mov"}},
+                    }
+                )
+            # WeChat OA voice MP3 + embedded video/Channels card
+            if "mp.weixin.qq.com/s/VoiceArticle" in url:
+                return _text_resp(
+                    '<html><script>var msg_title="带语音公众号";var nickname="电台";</script>'
+                    '<div id="js_content"><p>听音频</p><mpvoice voice_encode_fileid="VOICE_ID_123"></mpvoice>'
+                    '<img data-src="https://mmbiz.qpic.cn/img1.png"/>'
+                    '<mp-common-videosnap data-nickname="视频号号主" data-desc="内嵌视频号" data-finder-export-id="EXP_99"></mp-common-videosnap>'
+                    '<span>wxv_1234567890abcdef</span></div></html>'
+                )
+            # Zhihu Daily + Daily comments + Suggest
+            if "daily.zhihu.com/api/4/news/latest" in url:
+                return _json_resp({"date": "20261211", "stories": [{"id": 97701, "title": "知乎日报头条", "hint": "作者 · 3 分钟阅读"}]})
+            if "daily.zhihu.com/api/4/story/97701/long-comments" in url:
+                return _json_resp({"comments": [{"id": 1, "author": "长评读者", "content": "深度长评", "likes": 42, "time": 1700000000}]})
+            if "daily.zhihu.com/api/4/story/97701/short-comments" in url:
+                return _json_resp({"comments": [{"id": 2, "author": "短评读者", "content": "精辟短评", "likes": 5, "time": 1700000100}]})
+            if "api.zhihu.com/search/suggest" in url:
+                return _json_resp({"suggest": [{"query": "AI Agent 落地"}]})
+            # Xiaohongshu LivePhoto + H264 video + embedded SRT subtitle
+            if "xiaohongshu.com/discovery/item/65f0aaaa1111222233334444" in url:
+                state = {
+                    "noteData": {
+                        "data": {
+                            "noteData": {
+                                "noteId": "65f0aaaa1111222233334444",
+                                "title": "实况与视频笔记",
+                                "desc": "正文",
+                                "imageList": [{"urlDefault": "https://sns-img.xhscdn.com/pic1.webp", "stream": {"h264": [{"masterUrl": "https://sns-video.xhscdn.com/live1.mp4"}]}}],
+                                "video": {"media": {"stream": {"h264": [{"masterUrl": "https://sns-video.xhscdn.com/main.mp4"}]}, "subtitleUrl": "https://sns-video.xhscdn.com/sub.srt"}},
+                            }
+                        }
+                    }
+                }
+                return _text_resp(f"<script>window.__INITIAL_STATE__={json.dumps(state)}</script>", url=url)
+            if "sns-video.xhscdn.com/sub.srt" in url:
+                return _text_resp("1\n00:00:00,000 --> 00:00:02,000\n小红书原生字幕\n")
+            # Kuaishou 4-tier live streams
+            if "live.kuaishou.com/u/kslive1" in url:
+                st = {
+                    "liveroom": {
+                        "liveStream": {
+                            "caption": "快手蓝光直播间",
+                            "user": {"name": "主播A"},
+                            "playUrls": {"h264": {"adaptationSet": {"representation": [{"name": "蓝光 8M", "qualityType": "BLUE_RAY", "bitrate": 8000, "url": "https://pull.yximgs.com/live8m.flv"}]}}},
+                        }
+                    }
+                }
+                return _text_resp(f"<script>window.__INITIAL_STATE__={json.dumps(st)}</script>")
+            # YouTube Most Replayed Heatmap + Community Posts tab
+            if "youtube.com/watch?v=HEATMAP0001" in url:
+                player = {"videoDetails": {"videoId": "HEATMAP0001", "title": "Heatmap Video", "author": "Chan", "channelId": "UC0000000000000000000001", "viewCount": "500"}}
+                init_data = {"heatMarkers": [{"heatMarkerRenderer": {"timeRangeStartMillis": 60000, "markerDurationMillis": 5000, "heatMarkerIntensityScoreNormalized": 0.98}}]}
+                return _text_resp(f"<script>var ytInitialPlayerResponse = {json.dumps(player)};var ytInitialData = {json.dumps(init_data)};</script>")
+            if "returnyoutubedislikeapi.com" in url:
+                return _json_resp({"likes": 50, "dislikes": 1})
+            if "youtube.com/@commchan" in url:
+                return _text_resp('"INNERTUBE_API_KEY":"IT_BROWSE_KEY","externalId":"UC9999999999999999999999"')
+            if "youtubei/v1/browse" in url:
+                return _json_resp(
+                    {
+                        "contents": [
+                            {
+                                "backstagePostRenderer": {
+                                    "postId": "UgxPost123",
+                                    "contentText": {"runs": [{"text": "频道社区图文动态！"}]},
+                                    "authorText": {"simpleText": "CommChan"},
+                                    "voteCount": {"simpleText": "1.2K"},
+                                }
+                            }
+                        ]
+                    }
+                )
+            # LinkedIn zero-login company typeahead
+            if "linkedin.com/jobs-guest/api/typeaheadHits" in url:
+                return _json_resp([{"id": "c1", "displayName": "OpenAI", "subline": "Research · San Francisco", "url": "https://www.linkedin.com/company/openai"}])
+            # Facebook Public Event JSON-LD
+            if "facebook.com/events/555666" in url:
+                ld = {"@type": "Event", "name": "AI Dev Summit", "description": "Hands-on agents", "startDate": "2026-12-20T18:00:00Z", "location": {"name": "SF"}, "organizer": {"name": "DevGroup"}}
+                return _text_resp(f'<script type="application/ld+json">{json.dumps(ld)}</script>')
+            # Threads voice post transcript + audio_url
+            if "threads.com/@voice/post/CVoice1" in url:
+                sjs = {"thread_items": [{"post": {"code": "CVoice1", "like_count": 30, "caption": {"text": "Voice intro"}, "user": {"username": "voice"}, "audio": {"audio_src": "https://cdn.threads.net/voice1.mp4", "transcription_text": "这是Threads语音帖原生转写"}}}]}
+                return _text_resp(f'<script type="application/json" data-sjs>{json.dumps(sjs)}</script>')
+            # TikTok profile room API
+            if "tiktok.com/api-live/user/room/" in url:
+                return _json_resp({"data": {"user": {"id": "u1", "uniqueId": "ttstar", "nickname": "TTStar"}, "stats": {"followerCount": 1000}}})
+            raise AssertionError(f"Unhandled Step2 URL: {url}")
+
+        def cmd_runner(argv: List[str], timeout: float) -> Tuple[int, str, str]:
+            target = argv[-1]
+            if "tiktok.com/@ttstar" in target:
+                return 0, json.dumps({"entries": [{"id": "7300001", "title": "TikTok作品1", "view_count": 9900, "like_count": 500, "timestamp": 1700000000}]}), ""
+            if "facebook.com/ads/library" in target:
+                return 0, json.dumps({"id": "ad_99", "title": "品牌投放视频广告", "description": "立即体验", "uploader": "BrandAI", "url": "https://video.fbcdn.net/ad99.mp4"}), ""
+            return 1, "", "skip"
+
+        prov = SocialFreeProvider(transport=_RouteTransport(handler), cmd_runner=cmd_runner)
+
+        bili = prov.fetch("post", ["https://www.bilibili.com/video/BV1deep00123"], include_transcript=True, include_media=True)
+        self.assertEqual(bili.items[0].transcript, "第一句字幕 第二句字幕")
+        self.assertIn("upos-sz-mirrorcos.bilivideo.com/clean_audio.m4s", bili.items[0].extra["audio_url"])
+        self.assertNotIn("mcdn", bili.items[0].extra["audio_url"])
+
+        wb = prov.fetch("post", ["https://m.weibo.cn/detail/9001"])
+        self.assertEqual(wb.items[0].extra["video_url"], "https://f.video.weibocdn.com/hd720.mp4")
+        self.assertEqual(wb.items[0].extra["live_photo_urls"], ["https://video.weibo.com/livephoto1.mov"])
+
+        wx = prov.fetch("post", ["https://mp.weixin.qq.com/s/VoiceArticle"])
+        self.assertEqual(wx.items[0].extra["audio_urls"], ["https://res.wx.qq.com/voice/getvoice?mediaid=VOICE_ID_123"])
+        self.assertEqual(wx.items[0].extra["embedded_video_ids"], ["wxv_1234567890abcdef"])
+        self.assertEqual(wx.items[0].extra["embedded_channels_cards"][0]["export_id"], "EXP_99")
+
+        zd = prov.fetch("collection", ["zhihu:daily"])
+        self.assertEqual(zd.items[0].title, "知乎日报头条")
+        zdc = prov.fetch("comments", ["https://daily.zhihu.com/story/97701"])
+        self.assertEqual(len(zdc.items), 2)
+        zs = prov.search(["zhihu:AI"], search_type="topic")
+        self.assertEqual(zs.items[0].title, "AI Agent 落地")
+
+        xhs = prov.fetch("post", ["https://www.xiaohongshu.com/explore/65f0aaaa1111222233334444?xsec_token=OK"], include_transcript=True)
+        self.assertEqual(xhs.items[0].extra["live_photo_urls"], ["https://sns-video.xhscdn.com/live1.mp4"])
+        self.assertEqual(xhs.items[0].extra["video_url"], "https://sns-video.xhscdn.com/main.mp4")
+        self.assertEqual(xhs.items[0].transcript, "小红书原生字幕")
+
+        ks_live = prov.fetch("profile", ["https://live.kuaishou.com/u/kslive1"])
+        self.assertEqual(ks_live.items[0].extra["live_streams"][0]["url"], "https://pull.yximgs.com/live8m.flv")
+
+        yt_hm = prov.fetch("post", ["https://www.youtube.com/watch?v=HEATMAP0001"])
+        self.assertEqual(yt_hm.items[0].extra["most_replayed_peaks"][0]["start_sec"], 60.0)
+        yt_cp = prov.fetch("collection", ["https://www.youtube.com/@commchan"], feed_kind="posts")
+        self.assertEqual(yt_cp.items[0].text, "频道社区图文动态！")
+
+        tt_full = prov.fetch("profile", ["tiktok:@ttstar"], include_posts=True)
+        self.assertEqual(len(tt_full.items), 2)
+        self.assertEqual(tt_full.items[1].title, "TikTok作品1")
+
+        li_co = prov.search(["linkedin:OpenAI"], search_type="company")
+        self.assertEqual(li_co.items[0].canonical_url, "https://www.linkedin.com/company/openai")
+
+        fb_ev = prov.fetch("post", ["https://www.facebook.com/events/555666"])
+        self.assertEqual(fb_ev.items[0].item_type, "event")
+        self.assertEqual(fb_ev.items[0].title, "AI Dev Summit")
+        fb_ad = prov.fetch("post", ["https://www.facebook.com/ads/library/?id=99"], include_media=True)
+        self.assertEqual(fb_ad.items[0].item_type, "ad_creative")
+        self.assertEqual(fb_ad.items[0].extra["video_url"], "https://video.fbcdn.net/ad99.mp4")
+
+        th_v = prov.fetch("post", ["https://www.threads.com/@voice/post/CVoice1"])
+        self.assertEqual(th_v.items[0].transcript, "这是Threads语音帖原生转写")
+        self.assertEqual(th_v.items[0].extra["audio_url"], "https://cdn.threads.net/voice1.mp4")
+
+
+class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
+    def test_reddit_official_oauth_channel_and_doctor_cli(self) -> None:
+        token_calls = [0]
+
+        def handler(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], follow: bool) -> HttpResponse:
+            if "reddit.com/api/v1/access_token" in url:
+                token_calls[0] += 1
+                self.assertTrue(headers.get("Authorization", "").startswith("Basic "))
+                return _json_resp({"access_token": "RD_BEARER_TOK", "expires_in": 3600})
+            self.assertEqual(headers.get("Authorization"), "Bearer RD_BEARER_TOK")
+            if "oauth.reddit.com/search.json" in url:
+                return _json_resp({"data": {"children": [{"kind": "t3", "data": {"id": "rs1", "title": "Official Reddit Hit", "selftext": "Body", "author": "dev", "subreddit": "LocalLLaMA", "permalink": "/r/LocalLLaMA/comments/rs1/hit/", "score": 120, "num_comments": 18}}]}})
+            if "oauth.reddit.com/r/popular/hot.json" in url:
+                return _json_resp({"data": {"children": [{"kind": "t3", "data": {"id": "rh1", "title": "Popular #1", "subreddit": "popular", "permalink": "/r/popular/comments/rh1/top/", "score": 5000}}]}})
+            if "oauth.reddit.com/user/spez/about.json" in url:
+                return _json_resp({"data": {"id": "u_spez", "link_karma": 1000, "comment_karma": 500, "subreddit": {"title": "Spez", "subscribers": 200}}})
+            if "oauth.reddit.com/user/spez/submitted.json" in url:
+                return _json_resp({"data": {"children": [{"kind": "t3", "data": {"id": "rp1", "title": "Announcement", "permalink": "/r/announcements/comments/rp1/a/", "score": 900}}]}})
+            if "oauth.reddit.com/comments/rs1.json" in url:
+                return _json_resp([{}, {"data": {"children": [{"kind": "t1", "data": {"id": "rc1", "author": "bob", "body": "OAuth comment", "score": 33, "replies": ""}}]}}])
+            raise AssertionError(f"Unhandled Reddit OAuth URL: {url}")
+
+        off = SocialOfficialProvider(
+            threads_token="",
+            youtube_api_key="",
+            reddit_client_id="cid_123",
+            reddit_client_secret="sec_456",
+            meta_graph_token="",
+            zhihu_cli_bin="",
+            douyin_cli_bin="",
+            transport=_RouteTransport(handler),
+        )
+        self.assertTrue(off.configured_channels()["reddit_official_oauth"])
+        self.assertEqual(off.search(["reddit:MCP agent"]).items[0].title, "Official Reddit Hit")
+        self.assertEqual(off.fetch("hot", ["reddit"]).items[0].title, "Popular #1")
+        self.assertEqual(len(off.fetch("profile", ["reddit:u/spez"]).items), 2)
+        self.assertEqual(off.fetch("comments", ["https://www.reddit.com/r/LocalLLaMA/comments/rs1/hit/"]).items[0].text, "OAuth comment")
+        self.assertEqual(token_calls[0], 1)  # Cached across all 4 calls!
+
+        # CLI doctor in JSON and plain-language Chinese Markdown
+        buf_j = io.StringIO()
+        with redirect_stdout(buf_j):
+            rc = cli_main(["doctor"])
+        self.assertEqual(rc, 0)
+        doc = json.loads(buf_j.getvalue())
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["tier1_zero_config"]["platform_count"], 16)
+        self.assertEqual(doc["tier2_official_free_keys"]["total_count"], 6)
+
+        buf_m = io.StringIO()
+        with redirect_stdout(buf_m):
+            rc2 = cli_main(["doctor", "--format", "markdown"])
+        self.assertEqual(rc2, 0)
+        self.assertIn("一键体检报告", buf_m.getvalue())
+        self.assertIn("Reddit 官方免费钥匙", buf_m.getvalue())
+
+    def test_step4_local_ext_dual_edition_coexistence_and_graceful_fallback(self) -> None:
+        def cmd_runner(argv: List[str], timeout: float) -> Tuple[int, str, str]:
+            if argv[0] == "/mock/xreach" and argv[1] == "search":
+                if "FAIL_COOKIE" in argv[-1]:
+                    return 1, "", "cookie expired"
+                return 0, json.dumps([{"id": "9901", "text": "xreach full search hit", "user": {"username": "karpathy", "name": "Andrej"}, "likeCount": 420}]), ""
+            if argv[0] == "/mock/sph-yuanbao":
+                return 0, json.dumps({"id": "sph_1080", "title": "视频号高清", "text": "元宝网页直链", "author": "逸尘", "video_url": "https://finder.video.qq.com/1080p.mp4", "likes": 88}), ""
+            return 1, "", "err"
+
+        def local_fetcher(url: str, timeout: float) -> HttpResponse:
+            self.assertEqual(url, "http://127.0.0.1:4000/feeds/all.json")
+            return _json_resp({"title": "我的公众号订阅", "items": [{"id": "w1", "url": "https://mp.weixin.qq.com/s/Wewe1", "title": "WeWe订阅新文", "content_html": "<p>干净正文</p>", "date_published": "2026-12-11T08:00:00Z"}]})
+
+        # 1. Public mode (auto_enabled=False): silent in --tier auto, usable on explicit --tier local
+        loc_pub = SocialLocalExtProvider(
+            auto_enabled=False,
+            xreach_bin="/mock/xreach",
+            wewe_rss_base_url="http://127.0.0.1:4000",
+            sph_extractor_cmd="/mock/sph-yuanbao",
+            cmd_runner=cmd_runner,
+            local_fetcher=local_fetcher,
+        )
+        self.assertFalse(loc_pub.can_handle("x", "search", require_auto=True))
+        self.assertTrue(loc_pub.can_handle("x", "search", require_auto=False))
+
+        # 2. Personal full-power mode (auto_enabled=True): auto-routes xreach, WeWe-RSS, and SPH 1080p,
+        #    and falls back to Tier-1 Nitter/Exa cleanly if xreach fails!
+        loc_personal = SocialLocalExtProvider(
+            auto_enabled=True,
+            xreach_bin="/mock/xreach",
+            wewe_rss_base_url="http://127.0.0.1:4000",
+            sph_extractor_cmd="/mock/sph-yuanbao",
+            cmd_runner=cmd_runner,
+            local_fetcher=local_fetcher,
+        )
+        free_fallback = SocialFreeProvider(
+            transport=_RouteTransport(
+                lambda m, u, h, b, f: _text_resp(
+                    '<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><item><link>https://nitter.mie.foundation/alice/status/777#m</link><dc:creator>@alice</dc:creator><description>Fallback Nitter hit</description></item></channel></rss>'
+                )
+            )
+        )
+        router = TieredSocialProvider(
+            free_provider=free_fallback,
+            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+            local_provider=loc_personal,
+            sba_provider=SocialBatchProvider(api_key="", transport=_MockSbaTransport([])),
+        )
+        x_ok = router.search(["x:AI Agent"])
+        self.assertEqual(x_ok.items[0].text, "xreach full search hit")
+        self.assertEqual(x_ok.coverage["tier_items"]["tier2_5_local"], 1)
+
+        # Cookie failure on xreach -> seamless zero-crash fallback to Tier-1 Free!
+        x_fb = router.search(["x:FAIL_COOKIE"])
+        self.assertEqual(x_fb.status, "completed")
+        self.assertEqual(x_fb.items[0].text, "Fallback Nitter hit")
+
+        wx_rss = router.fetch("collection", ["wechat:all"])
+        self.assertEqual(wx_rss.items[0].title, "WeWe订阅新文")
+
+        sph_mp4 = router.fetch("post", ["https://weixin.qq.com/sph/AbCdEf"])
+        self.assertEqual(sph_mp4.items[0].extra["video_url"], "https://finder.video.qq.com/1080p.mp4")
 
 
 if __name__ == "__main__":

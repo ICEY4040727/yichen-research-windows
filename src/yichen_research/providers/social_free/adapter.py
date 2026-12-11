@@ -19,6 +19,7 @@ from .catalog import (
     normalize_platform,
     parse_target_with_platform,
 )
+from .discovery import discover_platform_links
 from .hot import HOT_SUPPORTED_PLATFORMS, fetch_hot
 from .http_utils import CmdRunner, HttpTransport, default_cmd_runner, default_http_transport
 from .platforms_cn import (
@@ -28,6 +29,7 @@ from .platforms_cn import (
     bilibili_search,
     douyin_post,
     kuaishou_collection,
+    kuaishou_live,
     kuaishou_post,
     wechat_channels_post,
     wechat_collection,
@@ -40,13 +42,16 @@ from .platforms_cn import (
     xiaohongshu_post,
     xiaohongshu_profile,
     zhihu_collection_or_post,
+    zhihu_daily_comments,
     zhihu_profile,
+    zhihu_suggest,
 )
 from .platforms_global import (
     facebook_ssr,
     instagram_ssr,
     linkedin_post_or_profile,
     linkedin_search_jobs,
+    linkedin_typeahead_companies,
     reddit_comments,
     reddit_post,
     reddit_search_or_collection,
@@ -231,21 +236,53 @@ class SocialFreeProvider(ResearchProvider):
             st = "bili_user" if search_type in {"user", "account"} else "video"
             return bilibili_search(query, search_type=st, limit=limit, transport=self.transport)
         if platform == "weibo":
-            return weibo_search(query, limit=limit, transport=self.transport)
+            try:
+                return weibo_search(query, limit=limit, transport=self.transport)
+            except Exception:
+                return discover_platform_links("weibo", query, search_type=search_type, limit=limit, transport=self.transport)
         if platform == "youtube":
-            return youtube_search(query, limit=limit, cmd_runner=self.cmd_runner)
+            try:
+                return youtube_search(query, limit=limit, cmd_runner=self.cmd_runner)
+            except Exception:
+                return discover_platform_links("youtube", query, search_type=search_type, limit=limit, transport=self.transport)
         if platform == "reddit":
-            return reddit_search_or_collection(query, limit=limit, transport=self.transport)
+            try:
+                return reddit_search_or_collection(query, limit=limit, transport=self.transport)
+            except Exception:
+                return discover_platform_links("reddit", query, search_type=search_type, limit=limit, transport=self.transport)
         if platform == "x":
-            return x_search_nitter_rss(query, limit=limit, transport=self.transport)
+            try:
+                return x_search_nitter_rss(query, limit=limit, transport=self.transport)
+            except Exception:
+                return discover_platform_links("x", query, search_type=search_type, limit=limit, transport=self.transport)
         if platform == "linkedin":
-            return linkedin_search_jobs(query, location=str(options.get("location", "")), limit=limit, transport=self.transport)
+            if search_type == "company":
+                try:
+                    return linkedin_typeahead_companies(query, limit=limit, transport=self.transport)
+                except Exception:
+                    return discover_platform_links("linkedin", query, search_type="company", limit=limit, transport=self.transport)
+            if search_type in {"user", "account", "profile", "posts", "article"}:
+                return discover_platform_links("linkedin", query, search_type=search_type, limit=limit, transport=self.transport)
+            try:
+                return linkedin_search_jobs(query, location=str(options.get("location", "")), limit=limit, transport=self.transport)
+            except Exception:
+                return discover_platform_links("linkedin", query, search_type="jobs", limit=limit, transport=self.transport)
         if platform == "tiktok":
-            mode = "topic" if search_type in {"topic", "tag", "hashtag"} else "user"
-            return tiktok_search_user_or_topic(query, mode=mode, limit=limit, transport=self.transport)
+            if search_type in {"user", "account", "topic", "tag", "hashtag"}:
+                mode = "topic" if search_type in {"topic", "tag", "hashtag"} else "user"
+                return tiktok_search_user_or_topic(query, mode=mode, limit=limit, transport=self.transport)
+            try:
+                return discover_platform_links("tiktok", query, search_type=search_type, limit=limit, transport=self.transport)
+            except Exception:
+                return tiktok_search_user_or_topic(query, mode="user", limit=limit, transport=self.transport)
+        if platform == "zhihu":
+            if search_type in {"topic", "suggest"}:
+                return zhihu_suggest(query, limit=limit, transport=self.transport)
+            return discover_platform_links("zhihu", query, search_type=search_type, limit=limit, transport=self.transport)
+        if platform in {"xiaohongshu", "wechat", "douyin", "kuaishou", "instagram", "facebook", "threads", "wechat_channels"}:
+            return discover_platform_links(platform, query, search_type=search_type, limit=limit, transport=self.transport)
         raise RuntimeError(
-            f"Platform '{platform}' has no anonymous native in-app keyword search in Tier-1. "
-            "Configure Tier-2 official free credentials (where available) or SOCIALBATCH_API_KEY (Tier-3)."
+            f"Platform '{platform}' is not supported for search in Tier-1."
         )
 
     def _fetch_one(
@@ -258,12 +295,18 @@ class SocialFreeProvider(ResearchProvider):
     ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         limit = int(options.get("limit", 20))
         include_transcript = bool(options.get("include_transcript", False))
+        include_media = bool(options.get("include_media", False))
         include_posts = bool(options.get("include_posts", True))
         sort = str(options.get("sort", "popular"))
 
         if action == "post":
             if platform == "bilibili":
-                return bilibili_post(value, transport=self.transport)
+                return bilibili_post(
+                    value,
+                    include_transcript=include_transcript,
+                    include_media=include_media,
+                    transport=self.transport,
+                )
             if platform == "weibo":
                 return weibo_post(value, transport=self.transport)
             if platform == "wechat":
@@ -273,7 +316,7 @@ class SocialFreeProvider(ResearchProvider):
             if platform == "douyin":
                 return douyin_post(value, transport=self.transport, cmd_runner=self.cmd_runner)
             if platform == "xiaohongshu":
-                return xiaohongshu_post(value, transport=self.transport)
+                return xiaohongshu_post(value, include_transcript=include_transcript, transport=self.transport)
             if platform == "wechat_channels":
                 return wechat_channels_post(value, transport=self.transport)
             if platform == "kuaishou":
@@ -289,9 +332,21 @@ class SocialFreeProvider(ResearchProvider):
             if platform == "linkedin":
                 return linkedin_post_or_profile(value, action="post", transport=self.transport)
             if platform == "instagram":
-                return instagram_ssr(value, action="post", transport=self.transport)
+                return instagram_ssr(
+                    value,
+                    action="post",
+                    include_media=include_media,
+                    transport=self.transport,
+                    cmd_runner=self.cmd_runner,
+                )
             if platform == "facebook":
-                return facebook_ssr(value, action="post", transport=self.transport)
+                return facebook_ssr(
+                    value,
+                    action="post",
+                    include_media=include_media,
+                    transport=self.transport,
+                    cmd_runner=self.cmd_runner,
+                )
             if platform == "threads":
                 return threads_free(value, action="post", transport=self.transport)
 
@@ -304,6 +359,8 @@ class SocialFreeProvider(ResearchProvider):
                 return zhihu_profile(value, limit=limit, transport=self.transport)
             if platform == "xiaohongshu":
                 return xiaohongshu_profile(value, limit=limit, transport=self.transport)
+            if platform == "kuaishou":
+                return kuaishou_live(value, transport=self.transport)
             if platform == "youtube":
                 return youtube_profile_or_collection(value, limit=limit, feed_kind=str(options.get("feed_kind", "all")), transport=self.transport)
             if platform == "reddit":
@@ -311,13 +368,19 @@ class SocialFreeProvider(ResearchProvider):
             if platform == "x":
                 return x_profile(value, include_posts=include_posts, limit=limit, transport=self.transport)
             if platform == "tiktok":
-                return tiktok_profile(value, transport=self.transport)
+                return tiktok_profile(
+                    value,
+                    include_posts=include_posts,
+                    limit=limit,
+                    transport=self.transport,
+                    cmd_runner=self.cmd_runner,
+                )
             if platform == "linkedin":
                 return linkedin_post_or_profile(value, action="profile", transport=self.transport)
             if platform == "instagram":
-                return instagram_ssr(value, action="profile", transport=self.transport)
+                return instagram_ssr(value, action="profile", transport=self.transport, cmd_runner=self.cmd_runner)
             if platform == "facebook":
-                return facebook_ssr(value, action="profile", transport=self.transport)
+                return facebook_ssr(value, action="profile", transport=self.transport, cmd_runner=self.cmd_runner)
             if platform == "threads":
                 return threads_free(value, action="profile", limit=limit, transport=self.transport)
 
@@ -326,6 +389,8 @@ class SocialFreeProvider(ResearchProvider):
                 return bilibili_comments(value, limit=limit, sort=sort, transport=self.transport)
             if platform == "weibo":
                 return weibo_comments(value, limit=limit, transport=self.transport)
+            if platform == "zhihu":
+                return zhihu_daily_comments(value, limit=limit, transport=self.transport)
             if platform == "reddit":
                 return reddit_comments(value, limit=limit, transport=self.transport)
             if platform == "x":
@@ -335,9 +400,9 @@ class SocialFreeProvider(ResearchProvider):
             if platform == "linkedin":
                 return linkedin_post_or_profile(value, action="comments", transport=self.transport)
             if platform == "instagram":
-                return instagram_ssr(value, action="comments", limit=limit, transport=self.transport)
+                return instagram_ssr(value, action="comments", limit=limit, transport=self.transport, cmd_runner=self.cmd_runner)
             if platform == "facebook":
-                return facebook_ssr(value, action="comments", limit=limit, transport=self.transport)
+                return facebook_ssr(value, action="comments", limit=limit, transport=self.transport, cmd_runner=self.cmd_runner)
             if platform == "threads":
                 return threads_free(value, action="comments", limit=limit, transport=self.transport)
 

@@ -8,14 +8,15 @@ description: Pluggable multi-source research skill for AI Agents. Active for 16 
 Run structured, token-efficient research across pluggable data sources and return Agent-ready normalized envelopes (`ResearchEnvelope`).
 
 - **Active domain**: `social` -> `social_tiered` (free-first ladder across **16 closed social platforms**, unifying Xiaohongshu & RedNote under `xiaohongshu`, plus `threads`)
-  - **Tier-1 (`social_free`)**: `$0`, zero login, zero API key — 9 live hot lists (`hot`), single-item full reads & transcripts (`posts`/`preview`), comments (`comments`), profiles (`profiles`), collections/lists/albums (`collection`), and anonymous search (`search`).
-  - **Tier-2 (`social_official`)**: `$0`, optional official free BYOK (auto-enabled when `THREADS_ACCESS_TOKEN`, `YOUTUBE_API_KEY`, `META_GRAPH_ACCESS_TOKEN`, `zhihu-cli`, or `douyin-open-cli` is present).
+  - **Tier-1 (`social_free`)**: `$0`, zero login, zero API key — 9 live hot lists (`hot` with automatic mirror failover), keyless dual-engine deep link discovery (`Exa Free MCP` + `You.com Free MCP`) across all 16 platforms (`search`), single-item full reads, watermark-free media/LivePhoto/audio (`--include-media`) & native transcripts (`posts`/`preview`), YouTube Most Replayed peaks & Community Posts (`--feed-kind posts`), Zhihu Daily (`zhihu:daily`), comments (`comments`), profiles (`profiles`), and collections (`collection`).
+  - **Tier-2 (`social_official`)**: `$0`, 6 optional official free BYOK channels (`THREADS_ACCESS_TOKEN`, `YOUTUBE_API_KEY`, `REDDIT_CLIENT_ID`+`REDDIT_CLIENT_SECRET`, `META_GRAPH_ACCESS_TOKEN`, `zhihu-cli`, `douyin-open-cli`).
+  - **Optional Local Bridge (`social_local`)**: Silent in public builds; when `YICHEN_ENABLE_LOCAL_EXT=1` or `--tier local` is passed, bridges local `xreach`, `WEWE_RSS_BASE_URL`, and `YICHEN_SPH_EXTRACTOR_CMD` (pure web channel, never touches WeChat desktop UI) with graceful fallback to Tier-1.
   - **Tier-3 (`social_sba`)**: One key (`SOCIALBATCH_API_KEY`, [SocialBatchAPI](https://socialbatchapi.com/pricing)) for bulk batches, heavy anti-bot platforms, and deep pagination.
 - **Planned domains**: `web`, `ecommerce`, `seo`, `ad_library`, `academic` (pluggable via `providers/`)
 
 ## Core Rules
 
-1. **Inspect capabilities first**: Run `yichen-research matrix --format markdown` or `yichen-research providers --offline` to check exact Tier-1/2/3 coverage across all 16 platforms.
+1. **Inspect capabilities & health first**: Run `yichen-research doctor --format markdown` or `yichen-research matrix --format markdown` to check exact Tier-1/2/Local/3 readiness across all 16 platforms.
 2. **Free-first by default (`--tier auto`)**: Native Tier-1 free endpoints always run first at `$0` even when `SOCIALBATCH_API_KEY` is configured, never wasting credits on free-capable requests. Pass `--tier free` to strictly disallow credit spend, or `--tier sba` to force batch acceleration.
 3. **Quote before spending**: Before running any paid batch via Tier-3 (`--tier sba` or large batches > 5 targets), run zero-cost `yichen-research quote` to validate targets and inspect exact credit cost.
 4. **Platform normalization & safety**:

@@ -26,11 +26,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
+from .discovery import GLOBAL_PACER
 from .http_utils import (
     DEFAULT_UA,
     MOBILE_UA,
     CmdRunner,
     HttpTransport,
+    deep_find_dicts,
     default_cmd_runner,
     default_http_transport,
     extract_assigned_json,
@@ -222,9 +224,33 @@ def bilibili_search(
     return items, payload, {"backend": backend, "search_type": search_type}
 
 
+def _bili_pick_stable_media_url(streams: List[Dict[str, Any]]) -> Optional[str]:
+    """Pick highest-bandwidth stream while filtering out unstable PCDN hosts when possible."""
+    candidates: List[Tuple[int, int, str]] = []
+    for st in streams:
+        if not isinstance(st, dict):
+            continue
+        urls = [st.get("baseUrl") or st.get("base_url") or st.get("url")]
+        bks = st.get("backupUrl") or st.get("backup_url") or []
+        if isinstance(bks, list):
+            urls.extend(bks)
+        bw = int(st.get("bandwidth") or 0)
+        for u in urls:
+            if not u or not isinstance(u, str):
+                continue
+            is_pcdn = 1 if any(h in u for h in ("mcdn.bilivideo", "szbdyd.com", ".pcdn.")) else 0
+            candidates.append((is_pcdn, -bw, u))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][2]
+
+
 def bilibili_post(
     url_or_id: str,
     *,
+    include_transcript: bool = False,
+    include_media: bool = False,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     bvid, aid = _bili_extract_bvid_or_aid(url_or_id, transport)
@@ -252,30 +278,103 @@ def bilibili_post(
         }
     )
     resolved_bv = str(view.get("bvid") or bvid or "")
+    resolved_aid = view.get("aid") or aid
+    cid = view.get("cid")
+
+    transcript: Optional[str] = None
+    subtitle_langs: List[str] = []
+    # Inline CC subtitle metadata from View.subtitle.list or /x/player/v2
+    sub_list = ((view.get("subtitle") or {}).get("list")) or []
+    if include_transcript and resolved_aid and cid:
+        if not sub_list:
+            p2 = transport(
+                "GET",
+                f"https://api.bilibili.com/x/player/v2?aid={resolved_aid}&cid={cid}",
+                _BILI_HEADERS,
+                None,
+                10.0,
+                True,
+            )
+            if p2.status == 200:
+                try:
+                    sub_list = (((p2.json().get("data") or {}).get("subtitle")) or {}).get("subtitles") or []
+                except ValueError:
+                    sub_list = []
+        for sub in sub_list:
+            if not isinstance(sub, dict):
+                continue
+            if sub.get("lan_doc") or sub.get("lan"):
+                subtitle_langs.append(str(sub.get("lan_doc") or sub.get("lan")))
+            s_url = str(sub.get("subtitle_url") or "")
+            if s_url and not transcript:
+                if s_url.startswith("//"):
+                    s_url = "https:" + s_url
+                sr = transport("GET", s_url, _BILI_HEADERS, None, 10.0, True)
+                if sr.status == 200:
+                    try:
+                        body_rows = sr.json().get("body") or []
+                        lines = [str(r.get("content") or "").strip() for r in body_rows if isinstance(r, dict) and r.get("content")]
+                        transcript = clean_text(" ".join(lines))
+                    except ValueError:
+                        pass
+
+    audio_url: Optional[str] = None
+    video_url: Optional[str] = None
+    if (include_media or include_transcript) and resolved_bv and cid:
+        pu = transport(
+            "GET",
+            f"https://api.bilibili.com/x/player/playurl?bvid={resolved_bv}&cid={cid}&fnval=16",
+            _BILI_HEADERS,
+            None,
+            10.0,
+            True,
+        )
+        if pu.status == 200:
+            try:
+                pdata = pu.json().get("data") or {}
+                dash = pdata.get("dash") or {}
+                audio_url = _bili_pick_stable_media_url(dash.get("audio") or [])
+                video_url = _bili_pick_stable_media_url(dash.get("video") or [])
+                if not video_url:
+                    durl = pdata.get("durl") or []
+                    if durl and isinstance(durl[0], dict):
+                        video_url = durl[0].get("url")
+            except ValueError:
+                pass
+
+    extra_info: Dict[str, Any] = {
+        "aid": resolved_aid,
+        "cid": cid,
+        "duration": view.get("duration"),
+        "danmaku": stat.get("danmaku"),
+        "coin": stat.get("coin"),
+        "tags": tags[:15],
+        "related_count": len(data.get("Related") or []),
+    }
+    if audio_url:
+        extra_info["audio_url"] = audio_url
+    if video_url:
+        extra_info["video_url"] = video_url
+    if subtitle_langs:
+        extra_info["subtitle_tracks"] = subtitle_langs
+
     item = NormalizedItem(
         source_domain="social",
         provider_id="social_free",
         platform="bilibili",
         item_type="post",
         canonical_url=f"https://www.bilibili.com/video/{resolved_bv}/" if resolved_bv else url_or_id,
-        item_id=resolved_bv or str(view.get("aid") or ""),
+        item_id=resolved_bv or str(resolved_aid or ""),
         title=clean_text(view.get("title")),
         text=clean_text(view.get("desc")),
+        transcript=transcript,
         author_name=clean_text(owner.get("name")),
         author_id=str(owner.get("mid")) if owner.get("mid") is not None else None,
         published_at=normalize_timestamp(view.get("pubdate")),
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
-        extra={
-            "aid": view.get("aid"),
-            "cid": view.get("cid"),
-            "duration": view.get("duration"),
-            "danmaku": stat.get("danmaku"),
-            "coin": stat.get("coin"),
-            "tags": tags[:15],
-            "related_count": len(data.get("Related") or []),
-        },
+        extra=extra_info,
     )
     return [item], payload, {"backend": "bilibili_view_detail"}
 
@@ -388,37 +487,84 @@ def bilibili_profile(
             extra={"official_title": clean_text((card.get("Official") or {}).get("title"))},
         )
     ]
-    # Also try anonymous seasons/series list (0 risk, no -352)
-    s_url = f"https://api.bilibili.com/x/polymer/web-space/seasons_series_list?mid={mid}&page_num=1&page_size=5"
-    s_resp = transport("GET", s_url, _BILI_HEADERS, None, 10.0, True)
-    if s_resp.status == 200:
+    # Step-2 Upgrade: Try anonymous w_webid + WBI space/wbi/arc/search for full creator uploads first;
+    # seamlessly fall back to seasons_series_list when space page withholds w_webid or returns -352.
+    added_posts = 0
+    if transport is default_http_transport:
         try:
-            s_data = ((s_resp.json().get("data") or {}).get("items_lists")) or {}
-            for season in (s_data.get("seasons_list") or [])[:3]:
-                for arc in (season.get("archives") or [])[:limit]:
-                    bvid = str(arc.get("bvid") or "")
-                    st = arc.get("stat") or {}
-                    am, aa, amiss = extract_metrics({"views": st.get("view")})
-                    items.append(
-                        NormalizedItem(
-                            source_domain="social",
-                            provider_id="social_free",
-                            platform="bilibili",
-                            item_type="post",
-                            canonical_url=f"https://www.bilibili.com/video/{bvid}/" if bvid else None,
-                            item_id=bvid or str(arc.get("aid") or ""),
-                            title=clean_text(arc.get("title")),
-                            author_name=clean_text(card.get("name")),
-                            author_id=mid,
-                            published_at=normalize_timestamp(arc.get("pubdate")),
-                            metrics=am,
-                            approx_metrics=aa,
-                            missing_fields=amiss,
+            buvid3, buvid4, img_key, sub_key = _bili_anon_ctx(transport)
+            sp_headers = {"User-Agent": DEFAULT_UA, "Referer": f"https://space.bilibili.com/{mid}"}
+            ck = "; ".join([p for p in (f"buvid3={buvid3}" if buvid3 else "", f"buvid4={buvid4}" if buvid4 else "") if p])
+            if ck:
+                sp_headers["Cookie"] = ck
+            sp_page = transport("GET", f"https://space.bilibili.com/{mid}", sp_headers, None, 10.0, True)
+            m_webid = re.search(r'"access_id"\s*:\s*"([^"]+)"', urllib.parse.unquote(sp_page.text()))
+            if img_key and sub_key:
+                arc_params: Dict[str, Any] = {"mid": mid, "ps": min(limit, 30), "pn": 1, "order": "pubdate"}
+                if m_webid:
+                    arc_params["w_webid"] = m_webid.group(1)
+                signed_arc = _bili_wbi_sign(arc_params, img_key, sub_key)
+                arc_url = "https://api.bilibili.com/x/space/wbi/arc/search?" + urllib.parse.urlencode(signed_arc)
+                arc_resp = transport("GET", arc_url, {**sp_headers, "Accept": "application/json"}, None, 10.0, True)
+                if arc_resp.status == 200 and arc_resp.json().get("code") == 0:
+                    vlist = (((arc_resp.json().get("data") or {}).get("list")) or {}).get("vlist") or []
+                    for v in vlist[:limit]:
+                        bvid = str(v.get("bvid") or "")
+                        vm, va, vmiss = extract_metrics({"views": v.get("play"), "comments": v.get("comment")})
+                        items.append(
+                            NormalizedItem(
+                                source_domain="social",
+                                provider_id="social_free",
+                                platform="bilibili",
+                                item_type="post",
+                                canonical_url=f"https://www.bilibili.com/video/{bvid}/" if bvid else None,
+                                item_id=bvid or str(v.get("aid") or ""),
+                                title=clean_text(v.get("title")),
+                                text=clean_text(v.get("description"), max_chars=300),
+                                author_name=clean_text(card.get("name")),
+                                author_id=mid,
+                                published_at=normalize_timestamp(v.get("created")),
+                                metrics=vm,
+                                approx_metrics=va,
+                                missing_fields=vmiss,
+                                extra={"length": v.get("length")},
+                            )
                         )
-                    )
-        except ValueError:
+                        added_posts += 1
+        except Exception:
             pass
-    return items, payload, {"backend": "bilibili_card_and_seasons"}
+
+    if added_posts == 0:
+        s_url = f"https://api.bilibili.com/x/polymer/web-space/seasons_series_list?mid={mid}&page_num=1&page_size=5"
+        s_resp = transport("GET", s_url, _BILI_HEADERS, None, 10.0, True)
+        if s_resp.status == 200:
+            try:
+                s_data = ((s_resp.json().get("data") or {}).get("items_lists")) or {}
+                for season in (s_data.get("seasons_list") or [])[:3]:
+                    for arc in (season.get("archives") or [])[:limit]:
+                        bvid = str(arc.get("bvid") or "")
+                        st = arc.get("stat") or {}
+                        am, aa, amiss = extract_metrics({"views": st.get("view")})
+                        items.append(
+                            NormalizedItem(
+                                source_domain="social",
+                                provider_id="social_free",
+                                platform="bilibili",
+                                item_type="post",
+                                canonical_url=f"https://www.bilibili.com/video/{bvid}/" if bvid else None,
+                                item_id=bvid or str(arc.get("aid") or ""),
+                                title=clean_text(arc.get("title")),
+                                author_name=clean_text(card.get("name")),
+                                author_id=mid,
+                                published_at=normalize_timestamp(arc.get("pubdate")),
+                                metrics=am,
+                                approx_metrics=aa,
+                                missing_fields=amiss,
+                            )
+                        )
+            except ValueError:
+                pass
+    return items, payload, {"backend": "bilibili_card_and_space_uploads" if added_posts else "bilibili_card_and_seasons"}
 
 
 # =====================================================================
@@ -598,6 +744,35 @@ def weibo_post(
             "shares": payload.get("reposts_count"),
         }
     )
+    # Step-2 Upgrade: extract HD watermark-free video URL, original 9-grid images, and LivePhoto .mov clips
+    media_info = ((payload.get("page_info") or {}).get("media_info")) or {}
+    video_url = (
+        media_info.get("mp4_720p_mp4")
+        or media_info.get("mp4_hd_url")
+        or media_info.get("stream_url_hd")
+        or media_info.get("stream_url")
+    )
+    pic_infos = payload.get("pic_infos") or {}
+    image_urls: List[str] = []
+    live_photo_urls: List[str] = []
+    if isinstance(pic_infos, dict):
+        for pinfo in pic_infos.values():
+            if not isinstance(pinfo, dict):
+                continue
+            orig = ((pinfo.get("largest") or pinfo.get("original") or pinfo.get("mw2000")) or {}).get("url")
+            if orig:
+                image_urls.append(str(orig))
+            if pinfo.get("video"):
+                live_photo_urls.append(str(pinfo["video"]))
+
+    extra_wb: Dict[str, Any] = {"region_name": payload.get("region_name"), "mblogid": payload.get("mblogid")}
+    if video_url:
+        extra_wb["video_url"] = video_url
+    if image_urls:
+        extra_wb["image_urls"] = image_urls
+    if live_photo_urls:
+        extra_wb["live_photo_urls"] = live_photo_urls
+
     item = NormalizedItem(
         source_domain="social",
         provider_id="social_free",
@@ -612,7 +787,7 @@ def weibo_post(
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
-        extra={"region_name": payload.get("region_name"), "mblogid": payload.get("mblogid")},
+        extra=extra_wb,
     )
     return [item], payload, {"backend": "weibo_ajax_statuses_show"}
 
@@ -759,6 +934,38 @@ def wechat_post(
         m_desc = re.search(r'msg_desc\s*=\s*["\']([^"\']+)["\']', html_text)
         body_text = clean_text(m_desc.group(1)) if m_desc else None
     m_album = re.search(r'album_id\s*[:=]\s*["\'](\d+)["\']', html_text)
+    # Step-2 Upgrade: extract embedded HD images, voice MP3 clips (getvoice), wxv_ videos, and embedded WeChat Channels cards
+    img_urls = list(dict.fromkeys(re.findall(r'data-src=["\'](https?://mmbiz\.qpic\.cn/[^"\']+)["\']', html_text)))
+    voice_ids = list(dict.fromkeys(re.findall(r'voice_encode_fileid=["\']([A-Za-z0-9_-]+)["\']', html_text)))
+    audio_urls = [f"https://res.wx.qq.com/voice/getvoice?mediaid={vid}" for vid in voice_ids]
+    wxv_ids = list(dict.fromkeys(re.findall(r'\b(wxv_[A-Za-z0-9]{10,})\b', html_text)))
+    channels_cards: List[Dict[str, str]] = []
+    for snap_tag in re.findall(r"<mp-common-videosnap\b([^>]+)>", html_text, re.IGNORECASE):
+        nick = re.search(r'data-nickname=["\']([^"\']+)["\']', snap_tag)
+        desc = re.search(r'data-desc=["\']([^"\']+)["\']', snap_tag)
+        nid = re.search(r'(?:data-id|data-finder-export-id)=["\']([^"\']+)["\']', snap_tag)
+        if nick or desc or nid:
+            channels_cards.append(
+                {
+                    "export_id": nid.group(1) if nid else "",
+                    "author": clean_text(nick.group(1)) or "" if nick else "",
+                    "description": clean_text(desc.group(1)) or "" if desc else "",
+                }
+            )
+
+    wx_extra: Dict[str, Any] = {
+        "album_id": m_album.group(1) if m_album else None,
+        "has_chksm": "chksm=" in url,
+    }
+    if img_urls:
+        wx_extra["image_urls"] = img_urls[:25]
+    if audio_urls:
+        wx_extra["audio_urls"] = audio_urls
+    if wxv_ids:
+        wx_extra["embedded_video_ids"] = wxv_ids
+    if channels_cards:
+        wx_extra["embedded_channels_cards"] = channels_cards
+
     metrics, approx, missing = extract_metrics({})
     item = NormalizedItem(
         source_domain="social",
@@ -773,10 +980,7 @@ def wechat_post(
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
-        extra={
-            "album_id": m_album.group(1) if m_album else None,
-            "has_chksm": "chksm=" in url,
-        },
+        extra=wx_extra,
     )
     return [item], {"url": url, "html_bytes": len(resp.body)}, {"backend": "wechat_public_article_direct"}
 
@@ -847,6 +1051,7 @@ def zhihu_profile(
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    GLOBAL_PACER.wait("zhihu", enabled=(transport is default_http_transport))
     token = target.strip().rstrip("/")
     m = re.search(r"zhihu\.com/people/([^/?#]+)", token)
     if m:
@@ -928,13 +1133,158 @@ def zhihu_profile(
     return items, member, {"backend": "zhihu_v4_members_and_pins"}
 
 
+def zhihu_suggest(
+    query: str,
+    *,
+    limit: int = 15,
+    transport: HttpTransport = default_http_transport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    """Zero-login Zhihu autocomplete topic/question suggestions for topic research."""
+    GLOBAL_PACER.wait("zhihu", enabled=(transport is default_http_transport))
+    url = f"https://api.zhihu.com/search/suggest?q={urllib.parse.quote(query)}"
+    resp = transport("GET", url, {"Accept": "application/json"}, None, 10.0, True)
+    if resp.status != 200:
+        raise RuntimeError(f"Zhihu search/suggest returned HTTP {resp.status}")
+    payload = resp.json()
+    rows = payload.get("suggest") or []
+    items: List[NormalizedItem] = []
+    for idx, row in enumerate(rows[:limit], 1):
+        kw = clean_text(row.get("query")) if isinstance(row, dict) else clean_text(str(row))
+        if not kw:
+            continue
+        metrics, approx, missing = extract_metrics({})
+        items.append(
+            NormalizedItem(
+                source_domain="social",
+                provider_id="social_free",
+                platform="zhihu",
+                item_type="topic",
+                canonical_url=f"https://www.zhihu.com/search?type=content&q={urllib.parse.quote(kw)}",
+                item_id=str(idx),
+                title=kw,
+                metrics=metrics,
+                approx_metrics=approx,
+                missing_fields=missing,
+            )
+        )
+    return items, payload, {"backend": "zhihu_open_search_suggest"}
+
+
+def zhihu_daily_comments(
+    url_or_id: str,
+    *,
+    limit: int = 30,
+    transport: HttpTransport = default_http_transport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    """Zero-login Zhihu Daily long + short comments (main site comments return 40353 without login)."""
+    m = re.search(r"daily\.zhihu\.com/story/(\d+)", url_or_id)
+    sid = m.group(1) if m else (url_or_id.strip() if url_or_id.strip().isdigit() else "")
+    if not sid:
+        raise RuntimeError("Zhihu main-site comments require login (40353); Tier-1 supports Zhihu Daily story comments (daily.zhihu.com/story/<id>).")
+    items: List[NormalizedItem] = []
+    raw_all: Dict[str, Any] = {}
+    for kind in ("long-comments", "short-comments"):
+        resp = transport("GET", f"https://daily.zhihu.com/api/4/story/{sid}/{kind}", {"Accept": "application/json"}, None, 10.0, True)
+        if resp.status != 200:
+            continue
+        payload = resp.json()
+        raw_all[kind] = payload
+        for cm in payload.get("comments") or []:
+            if len(items) >= limit:
+                break
+            metrics, approx, missing = extract_metrics({"likes": cm.get("likes")})
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id="social_free",
+                    platform="zhihu",
+                    item_type="comment",
+                    canonical_url=f"https://daily.zhihu.com/story/{sid}",
+                    item_id=str(cm.get("id") or ""),
+                    text=clean_text(cm.get("content")),
+                    author_name=clean_text(cm.get("author")),
+                    published_at=normalize_timestamp(cm.get("time")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                    extra={"comment_kind": kind},
+                )
+            )
+    return items, raw_all, {"backend": "zhihu_daily_open_comments"}
+
+
 def zhihu_collection_or_post(
     url_or_slug: str,
     *,
     limit: int = 10,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    GLOBAL_PACER.wait("zhihu", enabled=(transport is default_http_transport))
     raw = url_or_slug.strip()
+
+    # Zhihu Daily latest feed or single story (zero anti-bot, full HTML + extra counts)
+    if raw.lower() in {"daily", "zhihu_daily"} or "daily.zhihu.com" in raw.lower():
+        m_story = re.search(r"daily\.zhihu\.com/story/(\d+)", raw)
+        if m_story:
+            sid = m_story.group(1)
+            resp = transport("GET", f"https://daily.zhihu.com/api/4/news/{sid}", {"Accept": "application/json"}, None, 12.0, True)
+            if resp.status != 200:
+                raise RuntimeError(f"Zhihu Daily story returned HTTP {resp.status}")
+            st = resp.json()
+            ex_resp = transport("GET", f"https://daily.zhihu.com/api/4/story-extra/{sid}", {"Accept": "application/json"}, None, 8.0, True)
+            ex = ex_resp.json() if ex_resp.status == 200 else {}
+            metrics, approx, missing = extract_metrics({"likes": ex.get("popularity"), "comments": ex.get("comments")})
+            return (
+                [
+                    NormalizedItem(
+                        source_domain="social",
+                        provider_id="social_free",
+                        platform="zhihu",
+                        item_type="post",
+                        canonical_url=clean_text(st.get("share_url")) or f"https://daily.zhihu.com/story/{sid}",
+                        item_id=sid,
+                        title=clean_text(st.get("title")),
+                        text=clean_text(strip_html(st.get("body"))),
+                        metrics=metrics,
+                        approx_metrics=approx,
+                        missing_fields=missing,
+                        extra={"image": st.get("image")},
+                    )
+                ],
+                st,
+                {"backend": "zhihu_daily_story_full"},
+            )
+        resp = transport("GET", "https://daily.zhihu.com/api/4/news/latest", {"Accept": "application/json"}, None, 12.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"Zhihu Daily latest returned HTTP {resp.status}")
+        payload = resp.json()
+        stories = (payload.get("stories") or []) + (payload.get("top_stories") or [])
+        d_items: List[NormalizedItem] = []
+        seen_ids = set()
+        for s in stories:
+            sid = str(s.get("id") or "")
+            if not sid or sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            metrics, approx, missing = extract_metrics({})
+            d_items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id="social_free",
+                    platform="zhihu",
+                    item_type="post",
+                    canonical_url=clean_text(s.get("url")) or f"https://daily.zhihu.com/story/{sid}",
+                    item_id=sid,
+                    title=clean_text(s.get("title")),
+                    author_name=clean_text(s.get("hint")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            )
+            if len(d_items) >= limit:
+                break
+        return d_items, payload, {"backend": "zhihu_daily_latest"}
     # Pin detail
     m_pin = re.search(r"zhihu\.com/pin/(\d+)", raw)
     if m_pin:
@@ -1073,6 +1423,7 @@ def douyin_post(
 def xiaohongshu_post(
     url: str,
     *,
+    include_transcript: bool = False,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     resolved = url.strip()
@@ -1125,11 +1476,56 @@ def xiaohongshu_post(
         }
     )
     tags = [t.get("name") for t in (note.get("tagList") or []) if isinstance(t, dict) and t.get("name")]
-    images = [
-        img.get("urlDefault") or img.get("url")
-        for img in (note.get("imageList") or [])
-        if isinstance(img, dict) and (img.get("urlDefault") or img.get("url"))
-    ]
+    images: List[str] = []
+    live_photo_urls: List[str] = []
+    for img in note.get("imageList") or []:
+        if not isinstance(img, dict):
+            continue
+        u = img.get("urlDefault") or img.get("url")
+        if u:
+            images.append(str(u))
+        # Extract LivePhoto dynamic video stream when present
+        lp_streams = ((img.get("stream") or {}).get("h264")) or []
+        if isinstance(lp_streams, list) and lp_streams and isinstance(lp_streams[0], dict):
+            mu = lp_streams[0].get("masterUrl")
+            if mu:
+                live_photo_urls.append(str(mu))
+
+    # Extract watermark-free video stream and embedded SRT/captions when present
+    video_obj = note.get("video") or {}
+    v_streams = (((video_obj.get("media") or {}).get("stream")) or {}).get("h264") or []
+    video_url = v_streams[0].get("masterUrl") if (isinstance(v_streams, list) and v_streams and isinstance(v_streams[0], dict)) else None
+
+    subtitle_url: Optional[str] = None
+    transcript: Optional[str] = None
+    cap_hits = deep_find_dicts(video_obj, lambda d: any(k in d for k in ("srtUrl", "subtitleUrl", "captionUrl")), max_hits=2)
+    if cap_hits:
+        subtitle_url = str(cap_hits[0].get("srtUrl") or cap_hits[0].get("subtitleUrl") or cap_hits[0].get("captionUrl") or "") or None
+    if include_transcript and subtitle_url:
+        sr = transport("GET", subtitle_url, {"User-Agent": MOBILE_UA}, None, 10.0, True)
+        if sr.status == 200 and sr.body:
+            lines = [
+                ln.strip()
+                for ln in sr.text().splitlines()
+                if ln.strip() and "-->" not in ln and not ln.strip().isdigit() and not ln.strip().startswith("WEBVTT")
+            ]
+            transcript = clean_text(" ".join(lines))
+
+    xhs_extra: Dict[str, Any] = {
+        "type": note.get("type"),
+        "ip_location": note.get("ipLocation"),
+        "tags": tags[:15],
+        "image_count": len(images),
+    }
+    if images:
+        xhs_extra["image_urls"] = images
+    if live_photo_urls:
+        xhs_extra["live_photo_urls"] = live_photo_urls
+    if video_url:
+        xhs_extra["video_url"] = video_url
+    if subtitle_url:
+        xhs_extra["subtitle_url"] = subtitle_url
+
     item = NormalizedItem(
         source_domain="social",
         provider_id="social_free",
@@ -1139,18 +1535,14 @@ def xiaohongshu_post(
         item_id=str(note.get("noteId") or note_id),
         title=clean_text(note.get("title")),
         text=clean_text(note.get("desc")),
+        transcript=transcript,
         author_name=clean_text(user.get("nickname") or user.get("nickName")),
         author_id=str(user.get("userId")) if user.get("userId") else None,
         published_at=normalize_timestamp(note.get("time")),
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
-        extra={
-            "type": note.get("type"),
-            "ip_location": note.get("ipLocation"),
-            "tags": tags[:15],
-            "image_count": len(images),
-        },
+        extra=xhs_extra,
     )
     return [item], note, {"backend": "xiaohongshu_mobile_ssr"}
 
@@ -1359,12 +1751,57 @@ def wechat_channels_post(
 # =====================================================================
 
 
+def kuaishou_live(
+    url_or_uid: str,
+    *,
+    transport: HttpTransport = default_http_transport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    """Zero-login Kuaishou live room SSR extraction yielding up to 4 Blu-ray FLV/HLS stream tiers."""
+    raw = url_or_uid.strip()
+    m_u = re.search(r"live\.kuaishou\.com/u/([^/?#]+)", raw)
+    uid = m_u.group(1) if m_u else raw.lstrip("@")
+    live_url = raw if raw.startswith("http") else f"https://live.kuaishou.com/u/{urllib.parse.quote(uid)}"
+    resp = transport("GET", live_url, {"User-Agent": DEFAULT_UA, "Accept-Language": "zh-CN,zh;q=0.9"}, None, 15.0, True)
+    if resp.status != 200:
+        raise RuntimeError(f"Kuaishou live room returned HTTP {resp.status}")
+    state = extract_assigned_json(resp.text(), "window.__INITIAL_STATE__=") or {}
+    reps = deep_find_dicts(state, lambda d: "url" in d and ("qualityType" in d or "bitrate" in d), max_hits=8)
+    streams = [
+        {"quality": r.get("name") or r.get("qualityType"), "bitrate": r.get("bitrate"), "url": r.get("url")}
+        for r in reps
+        if r.get("url")
+    ]
+    user_hits = deep_find_dicts(state, lambda d: "user_name" in d or ("name" in d and "fansCount" in d), max_hits=2)
+    u = user_hits[0] if user_hits else {}
+    caption_hits = deep_find_dicts(state, lambda d: "caption" in d and isinstance(d.get("caption"), str), max_hits=1)
+    title = clean_text((caption_hits[0].get("caption") if caption_hits else None) or u.get("user_name") or u.get("name") or uid)
+    metrics, approx, missing = extract_metrics({"followers": u.get("fansCount")})
+    item = NormalizedItem(
+        source_domain="social",
+        provider_id="social_free",
+        platform="kuaishou",
+        item_type="post",
+        canonical_url=live_url,
+        item_id=uid,
+        title=title,
+        author_name=clean_text(u.get("user_name") or u.get("name")),
+        author_id=uid,
+        metrics=metrics,
+        approx_metrics=approx,
+        missing_fields=missing,
+        extra={"is_live": bool(streams), "live_streams": streams},
+    )
+    return [item], {"uid": uid, "stream_count": len(streams)}, {"backend": "kuaishou_live_ssr_streams"}
+
+
 def kuaishou_post(
     url: str,
     *,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     resolved = url.strip()
+    if "live.kuaishou.com" in resolved.lower():
+        return kuaishou_live(resolved, transport=transport)
     if "v.kuaishou.com" in resolved.lower():
         r = transport("GET", resolved, {"User-Agent": MOBILE_UA}, None, 10.0, False)
         if r.headers.get("location"):
@@ -1406,6 +1843,22 @@ def kuaishou_post(
     )
     mp4_list = photo.get("mainMvUrls") or []
     mp4_url = mp4_list[0].get("url") if mp4_list and isinstance(mp4_list[0], dict) else None
+    atlas_list = ((payload.get("atlas") or {}).get("list")) or []
+    atlas_cdn_list = ((payload.get("atlas") or {}).get("cdn")) or []
+    atlas_host = atlas_cdn_list[0] if atlas_cdn_list and isinstance(atlas_cdn_list[0], str) else "tx2.a.kwimgs.com"
+    image_urls = [
+        (u if str(u).startswith("http") else f"https://{atlas_host}{u}")
+        for u in atlas_list
+        if isinstance(u, str) and u
+    ]
+    ks_extra: Dict[str, Any] = {
+        "duration_ms": photo.get("duration"),
+        "mp4_url": mp4_url,
+        "author_photo_count": counts.get("photoCount"),
+    }
+    if image_urls:
+        ks_extra["image_urls"] = image_urls
+
     item = NormalizedItem(
         source_domain="social",
         provider_id="social_free",
@@ -1421,11 +1874,7 @@ def kuaishou_post(
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
-        extra={
-            "duration_ms": photo.get("duration"),
-            "mp4_url": mp4_url,
-            "author_photo_count": counts.get("photoCount"),
-        },
+        extra=ks_extra,
     )
     return [item], payload, {"backend": "kuaishou_h5_simple_info_json"}
 

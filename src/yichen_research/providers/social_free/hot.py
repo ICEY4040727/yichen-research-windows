@@ -126,6 +126,50 @@ def fetch_hot(
     )
 
 
+def _newsnow_fallback(
+    newsnow_id: str,
+    platform: str,
+    *,
+    limit: int,
+    transport: HttpTransport,
+    primary_err: str = "",
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    nn = transport(
+        "GET",
+        f"https://newsnow.busiyi.world/api/s?id={urllib.parse.quote(newsnow_id)}",
+        {"Accept": "application/json"},
+        None,
+        15.0,
+        True,
+    )
+    if nn.status != 200:
+        raise RuntimeError(f"{platform} primary hot failed ({primary_err}) and NewsNow fallback returned HTTP {nn.status}")
+    nn_payload = nn.json()
+    nn_rows = nn_payload.get("items") or []
+    items: List[NormalizedItem] = []
+    for idx, row in enumerate(nn_rows[:limit], 1):
+        extra_obj = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+        heat_raw = str(extra_obj.get("info") or "").replace("热度", "").strip()
+        metrics, approx, missing = extract_metrics({"views": heat_raw or None})
+        items.append(
+            NormalizedItem(
+                source_domain="social",
+                provider_id="social_free",
+                platform=platform,
+                item_type="hot_topic",
+                canonical_url=clean_text(row.get("url")),
+                item_id=str(row.get("id") or idx),
+                title=clean_text(row.get("title")),
+                text=clean_text(extra_obj.get("hover"), max_chars=400),
+                metrics=metrics,
+                approx_metrics=approx,
+                missing_fields=missing,
+                extra={"hot_rank": idx, "detail_text": clean_text(extra_obj.get("info"))},
+            )
+        )
+    return items, nn_payload, {"backend": f"{platform}_newsnow_fallback", "newsnow_id": newsnow_id}
+
+
 def _hot_douyin(
     *,
     limit: int,
@@ -153,7 +197,7 @@ def _hot_douyin(
         True,
     )
     if resp.status != 200 or not resp.body:
-        raise RuntimeError(f"Douyin hot returned HTTP {resp.status} ({len(resp.body)} bytes)")
+        return _newsnow_fallback("douyin", "douyin", limit=limit, transport=transport, primary_err=f"HTTP {resp.status}")
     payload = resp.json()
     data = payload.get("data") or {}
     words = list(data.get("word_list") or [])
@@ -233,10 +277,10 @@ def _hot_bilibili(
 
     resp = transport("GET", url, headers, None, 15.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"Bilibili hot returned HTTP {resp.status}")
+        return _newsnow_fallback("bilibili-hot-search", "bilibili", limit=limit, transport=transport, primary_err=f"HTTP {resp.status}")
     payload = resp.json()
     if payload.get("code") != 0:
-        raise RuntimeError(f"Bilibili hot error code={payload.get('code')}: {payload.get('message')}")
+        return _newsnow_fallback("bilibili-hot-search", "bilibili", limit=limit, transport=transport, primary_err=f"code={payload.get('code')}")
     rows = (payload.get("data") or {}).get("list") or []
     items = []
     for idx, row in enumerate(rows[:limit], 1):
@@ -288,11 +332,55 @@ def _hot_weibo(
     region: str,
     transport: HttpTransport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    if board.lower() in {"social", "socialevent", "news"}:
+        s_resp = transport(
+            "GET",
+            "https://s.weibo.com/top/summary?cate=socialevent",
+            {"User-Agent": DEFAULT_UA, "Referer": "https://s.weibo.com/top/summary"},
+            None,
+            15.0,
+            True,
+        )
+        if s_resp.status == 200:
+            matches = re.findall(
+                r'<a[^>]+href=["\'](/weibo\?q=[^"\']+)["\'][^>]*>(.*?)</a>',
+                s_resp.text(),
+                re.IGNORECASE | re.DOTALL,
+            )
+            s_items: List[NormalizedItem] = []
+            seen_w = set()
+            for href, raw_t in matches:
+                t = clean_text(strip_html(raw_t))
+                if not t or t in seen_w or t in {"首页", "发现", "游戏", "登录"}:
+                    continue
+                seen_w.add(t)
+                idx = len(s_items) + 1
+                metrics, approx, missing = extract_metrics({})
+                s_items.append(
+                    NormalizedItem(
+                        source_domain="social",
+                        provider_id="social_free",
+                        platform="weibo",
+                        item_type="hot_topic",
+                        canonical_url="https://s.weibo.com" + href.replace("&amp;", "&"),
+                        item_id=str(idx),
+                        title=t,
+                        metrics=metrics,
+                        approx_metrics=approx,
+                        missing_fields=missing,
+                        extra={"hot_rank": idx, "board": "socialevent"},
+                    )
+                )
+                if len(s_items) >= limit:
+                    break
+            if s_items:
+                return s_items, {"board": "socialevent", "count": len(s_items)}, {"backend": "weibo_s_socialevent", "board": "social"}
+
     headers = {"Referer": "https://weibo.com/hot/search", "Accept": "application/json"}
     url = "https://weibo.com/ajax/statuses/hot_band"
     resp = transport("GET", url, headers, None, 15.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"Weibo hot_band returned HTTP {resp.status}")
+        return _newsnow_fallback("weibo", "weibo", limit=limit, transport=transport, primary_err=f"HTTP {resp.status}")
     payload = resp.json()
     band_list = (payload.get("data") or {}).get("band_list") or []
     items: List[NormalizedItem] = []
@@ -718,42 +806,78 @@ def _hot_wechat(
     region: str,
     transport: HttpTransport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    # Curated public WeChat articles from qnmlgb.tech (links carry full chksm!)
+    # Primary: curated public WeChat articles from qnmlgb.tech (links carry full chksm!)
     resp = transport("GET", "https://qnmlgb.tech/", {"Accept": "text/html"}, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"WeChat curated hot source returned HTTP {resp.status}")
-    html_text = resp.text()
-    pattern = re.compile(
-        r'<a[^>]+href=["\'](https?://mp\.weixin\.qq\.com/s[^"\']+)["\'][^>]*>(.*?)</a>',
-        re.IGNORECASE | re.DOTALL,
-    )
     items: List[NormalizedItem] = []
     seen = set()
-    for href, raw_title in pattern.findall(html_text):
-        clean_url = href.replace("&amp;", "&")
-        if clean_url in seen:
-            continue
+    if resp.status == 200:
+        html_text = resp.text()
+        pattern = re.compile(
+            r'<a[^>]+href=["\'](https?://mp\.weixin\.qq\.com/s[^"\']+)["\'][^>]*>(.*?)</a>',
+            re.IGNORECASE | re.DOTALL,
+        )
+        for href, raw_title in pattern.findall(html_text):
+            clean_url = href.replace("&amp;", "&")
+            if clean_url in seen:
+                continue
+            title = clean_text(strip_html(raw_title))
+            if not title:
+                continue
+            seen.add(clean_url)
+            idx = len(items) + 1
+            metrics, approx, missing = extract_metrics({})
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id="social_free",
+                    platform="wechat",
+                    item_type="post",
+                    canonical_url=clean_url,
+                    item_id=str(idx),
+                    title=title,
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                    extra={"hot_rank": idx, "has_chksm": "chksm=" in clean_url},
+                )
+            )
+            if len(items) >= limit:
+                break
+        if items:
+            return items, {"source": "qnmlgb.tech", "count": len(items)}, {"backend": "wechat_qnmlgb_curated"}
+
+    # Fallback: TopHub WeChat 24h hot articles board
+    th = transport("GET", "https://tophub.today/n/WnBe01o371", {"User-Agent": DEFAULT_UA, "Accept": "text/html"}, None, 15.0, True)
+    if th.status != 200:
+        raise RuntimeError(f"WeChat hot sources failed (qnmlgb HTTP {resp.status}, tophub HTTP {th.status})")
+    rows = re.findall(
+        r'<td class="al"><a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a></td>',
+        th.text(),
+        re.IGNORECASE | re.DOTALL,
+    )
+    for href, raw_title in rows:
         title = clean_text(strip_html(raw_title))
-        if not title:
+        if not title or title in seen:
             continue
-        seen.add(clean_url)
+        seen.add(title)
         idx = len(items) + 1
+        full_href = href if href.startswith("http") else f"https://tophub.today{href}"
         metrics, approx, missing = extract_metrics({})
         items.append(
             NormalizedItem(
                 source_domain="social",
                 provider_id="social_free",
                 platform="wechat",
-                item_type="post",
-                canonical_url=clean_url,
+                item_type="hot_topic",
+                canonical_url=full_href,
                 item_id=str(idx),
                 title=title,
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,
-                extra={"hot_rank": idx, "has_chksm": "chksm=" in clean_url},
+                extra={"hot_rank": idx},
             )
         )
         if len(items) >= limit:
             break
-    return items, {"source": "qnmlgb.tech", "count": len(items)}, {"backend": "wechat_qnmlgb_curated"}
+    return items, {"source": "tophub_wechat_24h", "count": len(items)}, {"backend": "wechat_tophub_24h_fallback"}

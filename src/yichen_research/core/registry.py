@@ -15,6 +15,7 @@ Planned future domains (drop adapters under ``providers/`` and register here):
 
 from __future__ import annotations
 
+import os
 from typing import Dict, List, Optional
 
 from .interface import ProviderCapabilities, ResearchProvider
@@ -67,19 +68,31 @@ class ProviderRegistry:
         return sorted(self._domain_defaults.keys())
 
 
-def default_registry(api_key: Optional[str] = None, base_url: Optional[str] = None) -> ProviderRegistry:
-    """Build the default registry with the 3-tier social media layer activated."""
+def default_registry(
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    *,
+    include_local: Optional[bool] = None,
+) -> ProviderRegistry:
+    """Build the default registry with the 3-tier social media layer activated.
+
+    When ``include_local=True`` or ``YICHEN_ENABLE_LOCAL_EXT=1`` (personal full-power mode),
+    ``social_local`` is also exposed as a top-level provider ID in addition to ``--tier local``.
+    """
     from ..providers.social_free.adapter import SocialFreeProvider
+    from ..providers.social_local_ext.adapter import SocialLocalExtProvider
     from ..providers.social_official.adapter import SocialOfficialProvider
     from ..providers.social_sba.adapter import SocialBatchProvider
     from ..providers.social_tiered.router import TieredSocialProvider
 
     free_p = SocialFreeProvider()
     official_p = SocialOfficialProvider()
+    local_p = SocialLocalExtProvider()
     sba_p = SocialBatchProvider(api_key=api_key, base_url=base_url)
     tiered_p = TieredSocialProvider(
         free_provider=free_p,
         official_provider=official_p,
+        local_provider=local_p,
         sba_provider=sba_p,
     )
 
@@ -88,4 +101,8 @@ def default_registry(api_key: Optional[str] = None, base_url: Optional[str] = No
     reg.register(free_p, set_domain_default=False)
     reg.register(official_p, set_domain_default=False)
     reg.register(sba_p, set_domain_default=False)
+
+    expose_local = local_p.auto_enabled if include_local is None else bool(include_local)
+    if expose_local:
+        reg.register(local_p, set_domain_default=False)
     return reg

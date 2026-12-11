@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .core.doctor import render_doctor_markdown, run_doctor
 from .core.interface import NormalizedItem, ResearchEnvelope
 from .core.normalize import render_envelope_markdown
 from .core.registry import PLANNED_DOMAINS, default_registry
@@ -59,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Pluggable multi-source research CLI for AI Agents (16-platform free-first social layer + SocialBatchAPI).",
     )
     parser.add_argument("--provider", default="social", help="Provider ID or domain (default: social)")
-    parser.add_argument("--tier", choices=["auto", "free", "official", "sba"], default="auto", help="Routing tier (default: auto, free-first)")
+    parser.add_argument("--tier", choices=["auto", "free", "official", "local", "sba"], default="auto", help="Routing tier (default: auto, free-first)")
     parser.add_argument("--base-url", default=None, help="Override provider API base URL")
     parser.add_argument("--format", choices=["json", "markdown"], default="json", help="Output format")
     parser.add_argument("--state-file", default=None, help="Optional JSON cursor file for incremental dedup")
@@ -68,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Allow global flags to appear either before or after the subcommand without clobbering root values.
     shared_opts = argparse.ArgumentParser(add_help=False)
     shared_opts.add_argument("--provider", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    shared_opts.add_argument("--tier", choices=["auto", "free", "official", "sba"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    shared_opts.add_argument("--tier", choices=["auto", "free", "official", "local", "sba"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     shared_opts.add_argument("--base-url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     shared_opts.add_argument("--format", choices=["json", "markdown"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     shared_opts.add_argument("--state-file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -78,6 +79,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prov = sub.add_parser("providers", parents=[shared_opts], help="List active and planned research providers")
     p_prov.add_argument("--offline", action="store_true", help="Skip live capability refresh")
+
+    p_doc = sub.add_parser("doctor", parents=[shared_opts], help="Plain-language health & capability check across Free / Official / Local / Paid tiers")
+    p_doc.add_argument("--live", action="store_true", help="Run zero-cost read-only live network probes")
 
     sub.add_parser("matrix", parents=[shared_opts], help="Show 16-platform F01-F12 capability matrix across Tier-1/2/3")
     sub.add_parser("pricing", parents=[shared_opts], help="Fetch live public credit pricing table (no key required)")
@@ -98,21 +102,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_hot.add_argument("--region", default="US", help="Region code (e.g. US, JP, GB for TikTok/YouTube)")
     p_hot.add_argument("--limit", type=int, default=30)
 
-    p_coll = sub.add_parser("collection", parents=[shared_opts], help="Fetch public collection / subreddit / X list / WeChat album / Xiaohongshu channel")
-    p_coll.add_argument("target", help="Target URL or platform:identifier (e.g. reddit:r/MachineLearning, x:list_id, xiaohongshu:homefeed_recommend)")
+    p_coll = sub.add_parser("collection", parents=[shared_opts], help="Fetch public collection / subreddit / X list / WeChat album / Xiaohongshu channel / Zhihu Daily")
+    p_coll.add_argument("target", help="Target URL or platform:identifier (e.g. reddit:r/MachineLearning, x:list_id, xiaohongshu:homefeed_recommend, zhihu:daily)")
     p_coll.add_argument("--platform", default=None)
-    p_coll.add_argument("--feed-kind", default="all", choices=["all", "long", "shorts", "live", "popular"], help="YouTube hidden RSS feed filter")
+    p_coll.add_argument("--feed-kind", default="all", choices=["all", "long", "shorts", "live", "popular", "posts"], help="YouTube feed filter (incl. Community Posts via 'posts')")
     p_coll.add_argument("--limit", type=int, default=20)
 
     p_prev = sub.add_parser("preview", parents=[shared_opts], help="Zero-key single-URL public preview (16 platforms)")
     p_prev.add_argument("url", help="Public post/video/article URL from any supported platform")
     p_prev.add_argument("--include-transcript", action="store_true")
+    p_prev.add_argument("--include-media", action="store_true", help="Resolve direct media/audio stream URLs where available")
     p_prev.add_argument("--expand-thread", action="store_true", help="X: expand full thread via FxTwitter /2/thread")
 
     p_posts = sub.add_parser("posts", parents=[shared_opts], help="Fetch cleaned social posts/videos (free-first, scales to 1-1000 via SBA)")
     p_posts.add_argument("urls", nargs="+")
     p_posts.add_argument("--platform", default=None)
     p_posts.add_argument("--include-transcript", action="store_true")
+    p_posts.add_argument("--include-media", action="store_true", help="Resolve direct media/audio stream URLs where available")
     p_posts.add_argument("--expand-thread", action="store_true")
     p_posts.add_argument("--no-wait", action="store_true")
 
@@ -120,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("targets", nargs="+")
     p_prof.add_argument("--platform", default=None)
     p_prof.add_argument("--limit", type=int, default=20)
-    p_prof.add_argument("--feed-kind", default="all", choices=["all", "long", "shorts", "live", "popular"])
+    p_prof.add_argument("--feed-kind", default="all", choices=["all", "long", "shorts", "live", "popular", "posts"])
     p_prof.add_argument("--no-posts", action="store_true")
     p_prof.add_argument("--no-wait", action="store_true")
 
@@ -131,10 +137,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_comm.add_argument("--sort", default="popular", choices=["popular", "latest"])
     p_comm.add_argument("--no-wait", action="store_true")
 
-    p_srch = sub.add_parser("search", parents=[shared_opts], help="Cross-platform keyword / user / job search (free-first, batch via SBA)")
+    p_srch = sub.add_parser("search", parents=[shared_opts], help="Cross-platform keyword / user / company / job search (free-first, batch via SBA)")
     p_srch.add_argument("--query", action="append", required=True, help="Format: platform:keyword (or pair with --platform)")
     p_srch.add_argument("--platform", default=None)
-    p_srch.add_argument("--search-type", default="content", choices=["content", "user", "topic", "ads"])
+    p_srch.add_argument("--search-type", default="content", choices=["content", "user", "topic", "company", "ads"])
     p_srch.add_argument("--location", default="", help="Optional location filter (e.g. LinkedIn jobs)")
     p_srch.add_argument("--region", default="US")
     p_srch.add_argument("--limit", type=int, default=20)
@@ -173,6 +179,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     reg = default_registry(base_url=args.base_url)
 
     try:
+        if args.command == "doctor":
+            rep = run_doctor(reg, live=bool(args.live))
+            if as_md:
+                sys.stdout.write(render_doctor_markdown(rep))
+            else:
+                _emit(rep)
+            return 0
+
         if args.command == "providers":
             caps = [c.to_dict() for c in reg.list_capabilities(refresh=not args.offline)]
             _emit({"active_providers": caps, "planned_domains": PLANNED_DOMAINS})
@@ -227,6 +241,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "preview",
                 [args.url],
                 include_transcript=args.include_transcript,
+                include_media=args.include_media,
                 expand_thread=args.expand_thread,
                 tier=args.tier,
             )
@@ -238,6 +253,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.urls,
                 platform=args.platform,
                 include_transcript=args.include_transcript,
+                include_media=args.include_media,
                 expand_thread=args.expand_thread,
                 wait=not args.no_wait,
                 tier=args.tier,

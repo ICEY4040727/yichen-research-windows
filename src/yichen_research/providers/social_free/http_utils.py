@@ -10,6 +10,7 @@ import gzip
 import html as html_lib
 import ipaddress
 import json
+import os
 import re
 import shutil
 import socket
@@ -19,6 +20,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
@@ -148,8 +150,24 @@ def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def resolve_binary(name: str) -> str:
+    """Resolve an executable in PATH or common user bin dirs (~/.local/bin, ~/.npm-global/bin, /opt/homebrew/bin)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    home = Path.home()
+    for candidate in (
+        home / ".local" / "bin" / name,
+        home / ".npm-global" / "bin" / name,
+        Path("/opt/homebrew/bin") / name,
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return ""
+
+
 def has_binary(name: str) -> bool:
-    return shutil.which(name) is not None
+    return bool(resolve_binary(name))
 
 
 def run_ytdlp_json(
@@ -160,10 +178,14 @@ def run_ytdlp_json(
     timeout: float = 30.0,
 ) -> Optional[Dict[str, Any]]:
     """Invoke local yt-dlp safely (--ignore-config --no-cookies --dump-single-json)."""
-    if cmd_runner is default_cmd_runner and not has_binary("yt-dlp"):
-        return None
+    if cmd_runner is default_cmd_runner:
+        yt_bin = resolve_binary("yt-dlp")
+        if not yt_bin:
+            return None
+    else:
+        yt_bin = "yt-dlp"
     argv = [
-        "yt-dlp",
+        yt_bin,
         "--ignore-config",
         "--no-cookies",
         "--skip-download",

@@ -15,9 +15,10 @@ A pluggable, multi-source research skill and zero-dependency Python CLI built fo
 1. **Tier-1 — Zero-Config Free (`social_free`, `$0` / No Login / No API Key)**:
    - Works immediately out of the box across **16 platforms** (`bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu`, `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`).
    - **Free-first guarantee**: In default `--tier auto` mode, native Tier-1 free endpoints always run first at `$0` even when `SOCIALBATCH_API_KEY` is configured—never wasting paid credits.
-   - Includes **9 zero-login live trending lists** (`hot`), single-item details & native transcripts (`posts`/`preview`), comments (`comments`), profiles (`profiles`), collections/subreddits/X lists/WeChat albums/Xiaohongshu channels (`collection`), and anonymous search (`search`).
-2. **Tier-2 — Official Free BYOK (`social_official`, `$0` / Zero Ban Risk / Optional)**:
-   - Auto-activates only when official free credentials or CLIs are present: `THREADS_ACCESS_TOKEN` (official 2,200/day keyword search, trending, >=100-follower profiles), `YOUTUBE_API_KEY` (10,000u/day free), `META_GRAPH_ACCESS_TOKEN` (Instagram Business Discovery + Meta Ad Library API), `zhihu-cli` (5,000/day), or `douyin-open-cli` (`video text`).
+   - Includes **9 zero-login live trending lists** (`hot` with NewsNow/TopHub mirror failover), **keyless dual-engine cross-platform deep link discovery** (`Exa Free MCP` + `You.com Free MCP` over pure stdlib HTTP with strict deep-URL validation), single-item details, watermark-free media/LivePhoto/pure audio streams (`--include-media`), native transcripts (`--include-transcript`), YouTube 100-point Most Replayed peaks & Community Posts (`--feed-kind posts`), Zhihu Daily stories & comments (`zhihu:daily`), Kuaishou 4-tier live streams, comments (`comments`), profiles (`profiles`), and collections (`collection`).
+2. **Tier-2 — 6 Official Free BYOK Keys (`social_official`, `$0` / Zero Ban Risk / Optional)**:
+   - Auto-activates only when official free credentials or CLIs are present: `THREADS_ACCESS_TOKEN` (official 2,200/day keyword search, trending, >=100-follower profiles), `YOUTUBE_API_KEY` (10,000u/day free), `REDDIT_CLIENT_ID` + `REDDIT_CLIENT_SECRET` (100 QPM real-time global search, `r/popular`, profiles & comments), `META_GRAPH_ACCESS_TOKEN` (Instagram Business Discovery + Meta Ad Library API), `zhihu-cli` (5,000/day), or `douyin-open-cli` (`video text`).
+   - Optional personal local bridge (`social_local`, off by default in public builds; zero personal secrets in repo): set `YICHEN_ENABLE_LOCAL_EXT=1` or pass `--tier local` to bridge local `xreach`, `WEWE_RSS_BASE_URL`, or `YICHEN_SPH_EXTRACTOR_CMD` with automatic zero-crash fallback to Tier-1.
 3. **Tier-3 — One-Key Batch Acceleration (`social_sba`, `SOCIALBATCH_API_KEY`)**:
    - Powered by [SocialBatchAPI](https://socialbatchapi.com/pricing) (`400` free signup credits / `$0.20`, `failed_items_cost_credits = 0`) for large batches, deep pagination, and heavy anti-bot platforms. Unlaunched paid slots remain cleanly reserved with zero third-party competitor referrals.
 4. **Zero Runtime Dependencies & Agent-Ready Data Hygiene**:
@@ -32,7 +33,8 @@ A pluggable, multi-source research skill and zero-dependency Python CLI built fo
 python3 -m pip install -e .
 # or: PYTHONPATH=src python3 -m yichen_research.cli --help
 
-# 1. Inspect the 16-platform Tier-1/2/3 capability matrix ($0)
+# 1. Run plain-language health & capability check or inspect the 16-platform matrix ($0)
+yichen-research doctor --live --format markdown
 yichen-research matrix --format markdown
 yichen-research providers --offline
 

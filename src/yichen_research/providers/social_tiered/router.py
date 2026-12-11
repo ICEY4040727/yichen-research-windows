@@ -32,6 +32,7 @@ from ..social_free.catalog import (
     normalize_platform,
     parse_target_with_platform,
 )
+from ..social_local_ext.adapter import SocialLocalExtProvider
 from ..social_official.adapter import SocialOfficialProvider
 from ..social_sba.adapter import SocialBatchProvider
 
@@ -51,12 +52,14 @@ class TieredSocialProvider(ResearchProvider):
         *,
         free_provider: Optional[SocialFreeProvider] = None,
         official_provider: Optional[SocialOfficialProvider] = None,
+        local_provider: Optional[SocialLocalExtProvider] = None,
         sba_provider: Optional[SocialBatchProvider] = None,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
     ) -> None:
         self.free = free_provider or SocialFreeProvider()
         self.official = official_provider or SocialOfficialProvider()
+        self.local = local_provider or SocialLocalExtProvider()
         self.sba = sba_provider or SocialBatchProvider(api_key=api_key, base_url=base_url)
         # Expose underlying SBA client so CLI pricing/status/balance commands stay 100% compatible.
         self.client = self.sba.client
@@ -97,6 +100,8 @@ class TieredSocialProvider(ResearchProvider):
             return self.free.search(queries, **options)
         if tier == "official":
             return self.official.search(queries, **options)
+        if tier == "local":
+            return self.local.search(queries, **options)
         if tier == "sba":
             return self.sba.search(queries, **options)
 
@@ -104,6 +109,7 @@ class TieredSocialProvider(ResearchProvider):
         sba_ready = self.sba.client.has_api_key
         prefer_batch_sba = sba_ready and len(queries) > FREE_AUTO_BATCH_THRESHOLD
 
+        local_qs: List[Any] = []
         free_qs: List[Any] = []
         off_qs: List[Any] = []
         sba_qs: List[Any] = []
@@ -116,7 +122,9 @@ class TieredSocialProvider(ResearchProvider):
                 else parse_target_with_platform(str(raw_q), default_platform=default_platform)[0]
             )
             cov = PLATFORM_TIER_COVERAGE.get(plat)
-            if not prefer_batch_sba and self.free.can_handle_natively(plat, "search"):
+            if not prefer_batch_sba and self.local.can_handle(plat, "search", require_auto=True):
+                local_qs.append(raw_q)
+            elif not prefer_batch_sba and self.free.can_handle_natively(plat, "search"):
                 free_qs.append(raw_q)
             elif self.official.can_handle(plat, "search"):
                 off_qs.append(raw_q)
@@ -126,6 +134,21 @@ class TieredSocialProvider(ResearchProvider):
                 fallback_free_qs.append(raw_q)
 
         envelopes: List[Tuple[str, ResearchEnvelope]] = []
+        if local_qs:
+            loc_env = self.local.search(local_qs, **options)
+            if loc_env.errors:
+                for err in loc_env.errors:
+                    ep = normalize_platform(err.get("platform"))
+                    eq = str(err.get("query") or "")
+                    if ep and eq:
+                        if self.free.can_handle_natively(ep, "search"):
+                            free_qs.append({"platform": ep, "query": eq})
+                        elif self.official.can_handle(ep, "search"):
+                            off_qs.append({"platform": ep, "query": eq})
+                        else:
+                            fallback_free_qs.append({"platform": ep, "query": eq})
+                loc_env.errors = []
+            envelopes.append(("tier2_5_local", loc_env))
         if free_qs:
             f_env = self.free.search(free_qs, **options)
             # Seamless escalation: if a free search query failed, escalate to Tier-2 official or Tier-3 SBA.
@@ -150,7 +173,7 @@ class TieredSocialProvider(ResearchProvider):
         if fallback_free_qs:
             envelopes.append(("tier1_free_fallback", self.free.search(fallback_free_qs, **options)))
 
-        return self._merge_envelopes("search", envelopes, saved_targets=len(free_qs) + len(off_qs))
+        return self._merge_envelopes("search", envelopes, saved_targets=len(local_qs) + len(free_qs) + len(off_qs))
 
     def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
         tier = str(options.get("tier", "auto")).strip().lower()
@@ -161,6 +184,8 @@ class TieredSocialProvider(ResearchProvider):
             return self.free.fetch(action, targets, **options)
         if tier == "official":
             return self.official.fetch(action, targets, **options)
+        if tier == "local":
+            return self.local.fetch(action, targets, **options)
         if tier == "sba":
             return self.sba.fetch(action, targets, **options)
 
@@ -176,6 +201,7 @@ class TieredSocialProvider(ResearchProvider):
         sba_ready = self.sba.client.has_api_key
         prefer_batch_sba = sba_ready and len(targets) > FREE_AUTO_BATCH_THRESHOLD and act in {"post", "posts", "profile", "profiles", "comments", "comment"}
 
+        local_t: List[str] = []
         free_t: List[str] = []
         off_t: List[str] = []
         sba_t: List[str] = []
@@ -187,8 +213,20 @@ class TieredSocialProvider(ResearchProvider):
                 plat = detect_platform_from_url(val)
             cov = PLATFORM_TIER_COVERAGE.get(plat)
 
+            # Local private extensions when explicitly opted-in via YICHEN_ENABLE_LOCAL_EXT=1:
+            # - WeChat Channels 1080p MP4 web extractor
+            # - WeWe-RSS feed IDs (non-URL feed targets like wechat:all)
+            use_local = False
+            if not prefer_batch_sba and self.local.can_handle(plat, act, require_auto=True):
+                if plat == "wechat_channels" and act in {"post", "posts"}:
+                    use_local = True
+                elif plat == "wechat" and not val.startswith(("http://", "https://")):
+                    use_local = True
+
+            if use_local:
+                local_t.append(tgt)
             # Special-case: Douyin transcript via official Tier-2 CLI when available
-            if act in {"post", "posts"} and plat == "douyin" and options.get("include_transcript") and self.official.can_handle("douyin", "post"):
+            elif act in {"post", "posts"} and plat == "douyin" and options.get("include_transcript") and self.official.can_handle("douyin", "post"):
                 off_t.append(tgt)
             elif not prefer_batch_sba and self.free.can_handle_natively(plat, act):
                 free_t.append(tgt)
@@ -200,6 +238,15 @@ class TieredSocialProvider(ResearchProvider):
                 fallback_free_t.append(tgt)
 
         envelopes: List[Tuple[str, ResearchEnvelope]] = []
+        if local_t:
+            loc_env = self.local.fetch(action, local_t, **options)
+            if loc_env.errors:
+                for err in loc_env.errors:
+                    et = err.get("target")
+                    if et:
+                        free_t.append(str(et))
+                loc_env.errors = []
+            envelopes.append(("tier2_5_local", loc_env))
         if free_t:
             f_env = self.free.fetch(action, free_t, **options)
             # Seamless escalation: if a free target failed AND user configured SBA, escalate only the failed targets!
@@ -225,7 +272,7 @@ class TieredSocialProvider(ResearchProvider):
         if fallback_free_t:
             envelopes.append(("tier1_free_fallback", self.free.fetch(action, fallback_free_t, **options)))
 
-        return self._merge_envelopes(act, envelopes, saved_targets=len(free_t) + len(off_t))
+        return self._merge_envelopes(act, envelopes, saved_targets=len(local_t) + len(free_t) + len(off_t))
 
     def _merge_envelopes(
         self,
