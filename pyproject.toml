@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yichen-research-skill"
+version = "0.1.0"
+description = "Pluggable multi-source research skill and Agent-ready cleaned data framework (Social Media provider live via SocialBatchAPI; extensible to web, ecommerce, SEO, and more)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Yichen", email = "204130968+mcncarl@users.noreply.github.com" },
+]
+keywords = ["ai-agent", "research-skill", "claude-code", "codex", "mcp", "social-media-api", "socialbatchapi"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/mcncarl/yichen-research-skill"
+SocialProvider = "https://socialbatchapi.com"
+Pricing = "https://socialbatchapi.com/pricing"
+
+[project.scripts]
+yichen-research = "yichen_research.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

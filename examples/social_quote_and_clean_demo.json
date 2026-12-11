@@ -1,0 +1,137 @@
+{
+  "schema_version": "1.0.0",
+  "provider_id": "social_sba",
+  "domain": "social",
+  "action": "search",
+  "status": "completed",
+  "batch_id": "demo_batch_001",
+  "fetched_at": "2026-12-11T04:00:00+00:00",
+  "coverage": {
+    "total_targets": 2,
+    "completed_targets": 2,
+    "failed_targets": 0,
+    "queued_targets": 0,
+    "processing_targets": 0,
+    "normalized_items": 3,
+    "note": "Desensitized sample envelope showing strict null-vs-zero, approx_metrics, and hygiene telemetry. Feed directly to `yichen-research aggregate examples/social_quote_and_clean_demo.json`."
+  },
+  "billing": {
+    "charged_credits": 20,
+    "charged_usd": 0.01,
+    "failed_items_cost_credits": 0
+  },
+  "hygiene": {
+    "raw_bytes": 18420,
+    "cleaned_bytes": 2190,
+    "raw_tokens_est": 4605,
+    "cleaned_tokens_est": 548,
+    "byte_reduction_pct": 88.1
+  },
+  "errors": [],
+  "items": [
+    {
+      "source_domain": "social",
+      "provider_id": "social_sba",
+      "platform": "youtube",
+      "item_type": "search_hit",
+      "canonical_url": "https://www.youtube.com/watch?v=demoVideo001",
+      "item_id": "demoVideo001",
+      "title": "How AI Agents Research Multi-Platform Social Data Without Context Bloat",
+      "text": "Clean UTF-8 summary with invisible control characters stripped and normalized whitespace.",
+      "transcript": "When building research workflows for agents, raw API payloads waste most of the context window on nested UI fields.",
+      "author_name": "Example Lab",
+      "author_handle": "examplelab",
+      "author_id": "UCdemo001",
+      "published_at": "2026-11-28T15:30:00+00:00",
+      "fetched_at": "2026-12-11T04:00:00+00:00",
+      "metrics": {
+        "views": 184500,
+        "likes": 9420,
+        "comments": 412,
+        "shares": null,
+        "bookmarks": null,
+        "followers": null,
+        "following": null,
+        "posts": null
+      },
+      "approx_metrics": {},
+      "missing_fields": [
+        "metrics.shares",
+        "metrics.bookmarks",
+        "metrics.followers",
+        "metrics.following",
+        "metrics.posts"
+      ],
+      "extra": {}
+    },
+    {
+      "source_domain": "social",
+      "provider_id": "social_sba",
+      "platform": "xiaohongshu",
+      "item_type": "search_hit",
+      "canonical_url": "https://www.xiaohongshu.com/explore/demoNote002",
+      "item_id": "demoNote002",
+      "title": "AI Agent 竞品调研工作流实测",
+      "text": "Localized count strings like 1.2万 parse into integers while preserving approx_metrics=true.",
+      "transcript": null,
+      "author_name": "Demo Creator",
+      "author_handle": "democreator",
+      "author_id": "xhs_demo_02",
+      "published_at": "2026-12-03T08:15:00+00:00",
+      "fetched_at": "2026-12-11T04:00:00+00:00",
+      "metrics": {
+        "views": null,
+        "likes": 12000,
+        "comments": 380,
+        "shares": 1450,
+        "bookmarks": 6400,
+        "followers": null,
+        "following": null,
+        "posts": null
+      },
+      "approx_metrics": {
+        "likes": true
+      },
+      "missing_fields": [
+        "metrics.views",
+        "metrics.followers",
+        "metrics.following",
+        "metrics.posts"
+      ],
+      "extra": {}
+    },
+    {
+      "source_domain": "social",
+      "provider_id": "social_sba",
+      "platform": "x",
+      "item_type": "search_hit",
+      "canonical_url": "https://x.com/exampledev/status/1999999999999999999",
+      "item_id": "1999999999999999999",
+      "title": null,
+      "text": "Zero-cost preflight quoting before batch runs keeps automated research predictable.",
+      "transcript": null,
+      "author_name": "Example Dev",
+      "author_handle": "exampledev",
+      "author_id": "x_demo_03",
+      "published_at": "2026-12-09T19:00:00+00:00",
+      "fetched_at": "2026-12-11T04:00:00+00:00",
+      "metrics": {
+        "views": 42000,
+        "likes": 1150,
+        "comments": 64,
+        "shares": 210,
+        "bookmarks": 890,
+        "followers": null,
+        "following": null,
+        "posts": null
+      },
+      "approx_metrics": {},
+      "missing_fields": [
+        "metrics.followers",
+        "metrics.following",
+        "metrics.posts"
+      ],
+      "extra": {}
+    }
+  ]
+}
