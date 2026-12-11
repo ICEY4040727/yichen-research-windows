@@ -1,4 +1,4 @@
-"""Tier-1 zero-config free social media provider (17 platforms, stdlib-only)."""
+"""Tier-1 zero-config free social media provider (16 platforms, stdlib-only)."""
 
 from .adapter import SocialFreeProvider
 from .catalog import (

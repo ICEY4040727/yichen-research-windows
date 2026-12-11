@@ -2,7 +2,7 @@
 
 Currently active domain:
 - ``social`` -> ``TieredSocialProvider`` (auto cost-saving ladder:
-  ``social_free`` Tier-1 zero-config 17 platforms -> ``social_official`` Tier-2
+  ``social_free`` Tier-1 zero-config 16 platforms -> ``social_official`` Tier-2
   optional official free BYOK -> ``social_sba`` Tier-3 SocialBatchAPI).
 
 Planned future domains (drop adapters under ``providers/`` and register here):

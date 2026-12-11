@@ -7,7 +7,7 @@ and zero API key:
 - weibo: bare hot_band + s.weibo socialevent
 - zhihu: api.zhihu.com/topstory/hot-list (<=30) + top_search
 - kuaishou: GraphQL visionHotRank (50 items with associated photoIds)
-- rednote: www.rednote.com/en/trends SSR (includes searchUv & noteCount)
+- xiaohongshu: www.rednote.com/en/trends SSR (includes searchUv & noteCount; unified Xiaohongshu/RedNote)
 - tiktok: TikWM /api/feed/list?region=...
 - x: FxTwitter /2/trends (fallback trends24.in HTML)
 - wechat: qnmlgb.tech curated articles (with chksm)
@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem, ResearchEnvelope
 from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
+from .catalog import normalize_platform
 from .http_utils import (
     DEFAULT_UA,
     HttpTransport,
@@ -37,7 +38,7 @@ HOT_SUPPORTED_PLATFORMS: Tuple[str, ...] = (
     "weibo",
     "zhihu",
     "kuaishou",
-    "rednote",
+    "xiaohongshu",
     "tiktok",
     "x",
     "wechat",
@@ -63,14 +64,14 @@ def fetch_hot(
     transport: HttpTransport = default_http_transport,
 ) -> ResearchEnvelope:
     """Fetch zero-login trending/hot list for a supported platform."""
-    plat = platform.strip().lower()
+    plat = normalize_platform(platform)
     dispatch = {
         "douyin": _hot_douyin,
         "bilibili": _hot_bilibili,
         "weibo": _hot_weibo,
         "zhihu": _hot_zhihu,
         "kuaishou": _hot_kuaishou,
-        "rednote": _hot_rednote,
+        "xiaohongshu": _hot_xiaohongshu,
         "tiktok": _hot_tiktok,
         "x": _hot_x,
         "wechat": _hot_wechat,
@@ -502,7 +503,7 @@ def _hot_kuaishou(
     return items, payload, {"backend": "kuaishou_graphql_visionHotRank"}
 
 
-def _hot_rednote(
+def _hot_xiaohongshu(
     *,
     limit: int,
     board: str,
@@ -519,11 +520,11 @@ def _hot_rednote(
         True,
     )
     if resp.status != 200:
-        raise RuntimeError(f"RedNote /en/trends returned HTTP {resp.status}")
+        raise RuntimeError(f"Xiaohongshu/RedNote /en/trends returned HTTP {resp.status}")
     html_text = resp.text()
     state = extract_assigned_json(html_text, "window.__INITIAL_STATE__=") or {}
     trends_state = state.get("trends") or {}
-    # Live RedNote SSR uses trends.keywords; keep fallbacks for other build shapes
+    # Live SSR uses trends.keywords; keep fallbacks for other build shapes
     raw_list: List[Dict[str, Any]] = []
     for key in ("keywords", "trendList", "hotList", "list", "topics", "items"):
         candidate = trends_state.get(key)
@@ -552,7 +553,7 @@ def _hot_rednote(
             NormalizedItem(
                 source_domain="social",
                 provider_id="social_free",
-                platform="rednote",
+                platform="xiaohongshu",
                 item_type="hot_topic",
                 canonical_url=f"https://www.rednote.com/en/trends?topic={urllib.parse.quote(str(slug))}",
                 item_id=str(entry.get("queryId") or entry.get("id") or idx),
@@ -568,7 +569,7 @@ def _hot_rednote(
                 },
             )
         )
-    return items, trends_state, {"backend": "rednote_en_trends_ssr"}
+    return items, trends_state, {"backend": "xiaohongshu_rednote_en_trends_ssr"}
 
 
 def _hot_tiktok(

@@ -1,4 +1,4 @@
-"""Tier-1 Zero-Config Free ResearchProvider covering all 17 closed social platforms."""
+"""Tier-1 Zero-Config Free ResearchProvider covering all 16 closed social platforms."""
 
 from __future__ import annotations
 
@@ -36,7 +36,9 @@ from .platforms_cn import (
     weibo_post,
     weibo_profile,
     weibo_search,
+    xiaohongshu_collection,
     xiaohongshu_post,
+    xiaohongshu_profile,
     zhihu_collection_or_post,
     zhihu_profile,
 )
@@ -48,9 +50,6 @@ from .platforms_global import (
     reddit_comments,
     reddit_post,
     reddit_search_or_collection,
-    rednote_collection,
-    rednote_post,
-    rednote_profile,
     threads_free,
     tiktok_comments,
     tiktok_post,
@@ -68,11 +67,11 @@ from .platforms_global import (
 
 
 class SocialFreeProvider(ResearchProvider):
-    """Tier-1 zero-login, zero-key free provider for 17 closed social platforms."""
+    """Tier-1 zero-login, zero-key free provider for 16 closed social platforms."""
 
     provider_id = "social_free"
     domain = "social"
-    display_name = "Zero-Config Free Social Layer (17 Platforms, $0 / No Key)"
+    display_name = "Zero-Config Free Social Layer (16 Platforms, $0 / No Key)"
 
     def __init__(
         self,
@@ -287,8 +286,6 @@ class SocialFreeProvider(ResearchProvider):
                 return x_post(value, expand_thread=bool(options.get("expand_thread", False)), transport=self.transport)
             if platform == "tiktok":
                 return tiktok_post(value, include_transcript=include_transcript, transport=self.transport)
-            if platform == "rednote":
-                return rednote_post(value, transport=self.transport)
             if platform == "linkedin":
                 return linkedin_post_or_profile(value, action="post", transport=self.transport)
             if platform == "instagram":
@@ -306,11 +303,7 @@ class SocialFreeProvider(ResearchProvider):
             if platform == "zhihu":
                 return zhihu_profile(value, limit=limit, transport=self.transport)
             if platform == "xiaohongshu":
-                # Cross-site anonymous lookup for shared creator IDs via RedNote /en/user/profile
-                items, raw, meta = rednote_profile(value, limit=limit, transport=self.transport)
-                return items, raw, {**meta, "cross_site_from": "xiaohongshu"}
-            if platform == "rednote":
-                return rednote_profile(value, limit=limit, transport=self.transport)
+                return xiaohongshu_profile(value, limit=limit, transport=self.transport)
             if platform == "youtube":
                 return youtube_profile_or_collection(value, limit=limit, feed_kind=str(options.get("feed_kind", "all")), transport=self.transport)
             if platform == "reddit":
@@ -361,8 +354,8 @@ class SocialFreeProvider(ResearchProvider):
                 return reddit_search_or_collection(value, limit=limit, transport=self.transport)
             if platform == "x":
                 return x_list_collection(value, limit=limit, transport=self.transport)
-            if platform == "rednote":
-                return rednote_collection(value or "homefeed_recommend", limit=limit, transport=self.transport)
+            if platform == "xiaohongshu":
+                return xiaohongshu_collection(value or "homefeed_recommend", limit=limit, transport=self.transport)
             if platform == "threads":
                 return threads_free(value, action="collection", limit=limit, transport=self.transport)
 

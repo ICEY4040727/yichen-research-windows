@@ -27,7 +27,7 @@ def _emit(payload: Any, as_markdown: bool = False) -> None:
 
 def _render_matrix_markdown() -> str:
     lines = [
-        "# 17 Closed Social Media Platforms — Tiered Capability Matrix",
+        "# 16 Closed Social Media Platforms — Tiered Capability Matrix",
         "",
         "| Platform | Tier-1 Native Free ($0, No Key) | Tier-1 Limited | Tier-2 Official Free BYOK | Tier-3 SBA |",
         "|---|---|---|---|---|",
@@ -56,7 +56,7 @@ def _apply_cursor(envelope: ResearchEnvelope, state_file: Optional[str], stream:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="yichen-research",
-        description="Pluggable multi-source research CLI for AI Agents (17-platform free-first social layer + SocialBatchAPI).",
+        description="Pluggable multi-source research CLI for AI Agents (16-platform free-first social layer + SocialBatchAPI).",
     )
     parser.add_argument("--provider", default="social", help="Provider ID or domain (default: social)")
     parser.add_argument("--tier", choices=["auto", "free", "official", "sba"], default="auto", help="Routing tier (default: auto, free-first)")
@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov = sub.add_parser("providers", parents=[shared_opts], help="List active and planned research providers")
     p_prov.add_argument("--offline", action="store_true", help="Skip live capability refresh")
 
-    sub.add_parser("matrix", parents=[shared_opts], help="Show 17-platform F01-F12 capability matrix across Tier-1/2/3")
+    sub.add_parser("matrix", parents=[shared_opts], help="Show 16-platform F01-F12 capability matrix across Tier-1/2/3")
     sub.add_parser("pricing", parents=[shared_opts], help="Fetch live public credit pricing table (no key required)")
     sub.add_parser("status", parents=[shared_opts], help="Fetch live platform health lights (no key required)")
     sub.add_parser("balance", parents=[shared_opts], help="Check authenticated credit balance and rate limits")
@@ -92,19 +92,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_quote.add_argument("--include-transcript", action="store_true")
     p_quote.add_argument("--no-posts", action="store_true", help="Profiles: omit recent posts feed")
 
-    p_hot = sub.add_parser("hot", parents=[shared_opts], help="Zero-login live trending / hot lists (8+ platforms)")
-    p_hot.add_argument("platform", help="Platform slug (douyin, bilibili, weibo, zhihu, kuaishou, rednote, tiktok, x, wechat, threads, youtube)")
+    p_hot = sub.add_parser("hot", parents=[shared_opts], help="Zero-login live trending / hot lists (9 platforms)")
+    p_hot.add_argument("platform", help="Platform slug (douyin, bilibili, weibo, zhihu, kuaishou, xiaohongshu, tiktok, x, wechat, threads, youtube)")
     p_hot.add_argument("--board", default="all", help="Sub-board (e.g. douyin: all/ent/social/challenge/seeding/city; bilibili: popular/ranking/hotword)")
     p_hot.add_argument("--region", default="US", help="Region code (e.g. US, JP, GB for TikTok/YouTube)")
     p_hot.add_argument("--limit", type=int, default=30)
 
-    p_coll = sub.add_parser("collection", parents=[shared_opts], help="Fetch public collection / subreddit / X list / WeChat album / RedNote channel")
-    p_coll.add_argument("target", help="Target URL or platform:identifier (e.g. reddit:r/MachineLearning, x:list_id, rednote:homefeed_recommend)")
+    p_coll = sub.add_parser("collection", parents=[shared_opts], help="Fetch public collection / subreddit / X list / WeChat album / Xiaohongshu channel")
+    p_coll.add_argument("target", help="Target URL or platform:identifier (e.g. reddit:r/MachineLearning, x:list_id, xiaohongshu:homefeed_recommend)")
     p_coll.add_argument("--platform", default=None)
     p_coll.add_argument("--feed-kind", default="all", choices=["all", "long", "shorts", "live", "popular"], help="YouTube hidden RSS feed filter")
     p_coll.add_argument("--limit", type=int, default=20)
 
-    p_prev = sub.add_parser("preview", parents=[shared_opts], help="Zero-key single-URL public preview (16+ platforms)")
+    p_prev = sub.add_parser("preview", parents=[shared_opts], help="Zero-key single-URL public preview (16 platforms)")
     p_prev.add_argument("url", help="Public post/video/article URL from any supported platform")
     p_prev.add_argument("--include-transcript", action="store_true")
     p_prev.add_argument("--expand-thread", action="store_true", help="X: expand full thread via FxTwitter /2/thread")

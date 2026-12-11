@@ -113,22 +113,22 @@ class _MockSbaTransport:
 
 
 class TestCatalogAndSecurity(unittest.TestCase):
-    def test_17_platforms_and_strict_rednote_xiaohongshu_separation(self) -> None:
+    def test_16_platforms_and_unified_xiaohongshu_rednote(self) -> None:
         self.assertEqual(len(CN_PLATFORMS), 8)
-        self.assertEqual(len(GLOBAL_PLATFORMS), 9)
-        self.assertEqual(len(ALL_SOCIAL_PLATFORMS), 17)
+        self.assertEqual(len(GLOBAL_PLATFORMS), 8)
+        self.assertEqual(len(ALL_SOCIAL_PLATFORMS), 16)
         self.assertEqual(set(PLATFORM_TIER_COVERAGE.keys()), set(ALL_SOCIAL_PLATFORMS))
+        self.assertNotIn("rednote", PLATFORM_TIER_COVERAGE)
 
-        # Critical invariant: rednote and xiaohongshu must NEVER be aliased together
-        self.assertEqual(normalize_platform("rednote"), "rednote")
-        self.assertEqual(normalize_platform("rednote.com"), "rednote")
-        self.assertEqual(normalize_platform("小红书国际版"), "rednote")
+        # RedNote aliases and domains unify cleanly under canonical `xiaohongshu`
+        self.assertEqual(normalize_platform("rednote"), "xiaohongshu")
+        self.assertEqual(normalize_platform("rednote.com"), "xiaohongshu")
+        self.assertEqual(normalize_platform("小红书国际版"), "xiaohongshu")
         self.assertEqual(normalize_platform("xiaohongshu"), "xiaohongshu")
         self.assertEqual(normalize_platform("xhs"), "xiaohongshu")
         self.assertEqual(normalize_platform("小红书"), "xiaohongshu")
-        self.assertNotEqual(normalize_platform("rednote"), normalize_platform("xiaohongshu"))
 
-    def test_detect_platform_from_all_17_domains(self) -> None:
+    def test_detect_platform_from_all_16_domains(self) -> None:
         samples = [
             ("https://www.bilibili.com/video/BV1xx411c7mD/", "bilibili"),
             ("https://b23.tv/abc123", "bilibili"),
@@ -138,6 +138,7 @@ class TestCatalogAndSecurity(unittest.TestCase):
             ("https://v.douyin.com/iRNBho6/", "douyin"),
             ("https://www.xiaohongshu.com/explore/65f012345678901234567890", "xiaohongshu"),
             ("https://xhslink.com/a/xyz", "xiaohongshu"),
+            ("https://www.rednote.com/en/user/profile/5a0011223344556677889900", "xiaohongshu"),
             ("https://weixin.qq.com/sph/AbCdEf123", "wechat_channels"),
             ("https://channels.weixin.qq.com/finder-preview/pages/sph?id=AbCdEf123", "wechat_channels"),
             ("https://v.m.chenzhongtech.com/fw/photo/3xabc", "kuaishou"),
@@ -146,7 +147,6 @@ class TestCatalogAndSecurity(unittest.TestCase):
             ("https://www.reddit.com/r/MachineLearning/comments/abc123/test/", "reddit"),
             ("https://x.com/karpathy/status/2002118205729562949", "x"),
             ("https://www.tiktok.com/@tiktok/video/7106594312292453675", "tiktok"),
-            ("https://www.rednote.com/en/user/profile/5a0011223344556677889900", "rednote"),
             ("https://www.linkedin.com/company/openai/", "linkedin"),
             ("https://www.instagram.com/p/ABC123/", "instagram"),
             ("https://www.facebook.com/openai/posts/12345", "facebook"),
@@ -157,9 +157,9 @@ class TestCatalogAndSecurity(unittest.TestCase):
                 self.assertEqual(detect_platform_from_url(url), expected)
 
     def test_parse_target_with_platform(self) -> None:
-        self.assertEqual(parse_target_with_platform("rednote:5a1122"), ("rednote", "5a1122"))
+        self.assertEqual(parse_target_with_platform("rednote:5a1122"), ("xiaohongshu", "5a1122"))
         self.assertEqual(parse_target_with_platform("xhs:65f01122"), ("xiaohongshu", "65f01122"))
-        self.assertEqual(parse_target_with_platform("https://www.rednote.com/en/trends"), ("rednote", "https://www.rednote.com/en/trends"))
+        self.assertEqual(parse_target_with_platform("https://www.rednote.com/en/trends"), ("xiaohongshu", "https://www.rednote.com/en/trends"))
         self.assertEqual(parse_target_with_platform("ai agent", default_platform="bili"), ("bilibili", "ai agent"))
 
     def test_ssrf_guard_blocks_non_public_urls(self) -> None:
@@ -260,10 +260,13 @@ class TestTier1HotLists(unittest.TestCase):
         self.assertEqual(ks.items[0].canonical_url, "https://www.kuaishou.com/short-video/3xphoto1")
         self.assertEqual(ks.items[0].extra["photo_ids"], ["3xphoto1"])
 
-        rn = fetch_hot("rednote", limit=5, transport=tr)
-        self.assertEqual(rn.items[0].platform, "rednote")
-        self.assertEqual(rn.items[0].extra["search_uv"], 88000)
-        self.assertEqual(rn.items[0].extra["note_count"], 1200)
+        xhs_hot = fetch_hot("xiaohongshu", limit=5, transport=tr)
+        self.assertEqual(xhs_hot.items[0].platform, "xiaohongshu")
+        self.assertEqual(xhs_hot.items[0].extra["search_uv"], 88000)
+        self.assertEqual(xhs_hot.items[0].extra["note_count"], 1200)
+        # Alias `rednote` also routes seamlessly to canonical `xiaohongshu`
+        rn_alias = fetch_hot("rednote", limit=5, transport=tr)
+        self.assertEqual(rn_alias.items[0].platform, "xiaohongshu")
 
         tt = fetch_hot("tiktok", region="JP", limit=5, transport=tr)
         self.assertEqual(tt.items[0].author_handle, "creator1")
@@ -454,8 +457,8 @@ class TestTier1Domestic8Platforms(unittest.TestCase):
         self.assertEqual(ks_c.items[0].item_id, "3xbr1")
 
 
-class TestTier1Global9Platforms(unittest.TestCase):
-    def test_youtube_reddit_x_tiktok_rednote_linkedin_ig_fb_threads(self) -> None:
+class TestTier1Global8Platforms(unittest.TestCase):
+    def test_youtube_reddit_x_tiktok_unified_xhs_linkedin_ig_fb_threads(self) -> None:
         def handler(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], follow: bool) -> HttpResponse:
             # YouTube
             if "youtube.com/watch?v=dQw4w9WgXcQ" in url:
@@ -606,14 +609,14 @@ class TestTier1Global9Platforms(unittest.TestCase):
         tt_t = prov.search(["tiktok:aivideo"], search_type="topic")
         self.assertEqual(tt_t.items[0].item_type, "topic")
 
-        # 5. RedNote International (strictly distinct from xiaohongshu!)
+        # 5. Unified Xiaohongshu / RedNote (profile, channel, rednote.com detail all emit platform="xiaohongshu")
         rn_pr = prov.fetch("profile", ["rednote:5a001122"])
-        self.assertEqual(rn_pr.items[0].platform, "rednote")
+        self.assertEqual(rn_pr.items[0].platform, "xiaohongshu")
         self.assertEqual(rn_pr.items[1].extra["xsec_token"], "RN_TOK")
-        rn_ch = prov.fetch("collection", ["rednote:homefeed_recommend"])
-        self.assertEqual(rn_ch.items[0].platform, "rednote")
+        rn_ch = prov.fetch("collection", ["xiaohongshu:homefeed_recommend"])
+        self.assertEqual(rn_ch.items[0].platform, "xiaohongshu")
         rn_det = prov.fetch("post", ["https://www.rednote.com/discovery/item/65f099998888777766665555?xsec_token=RN_TOK"])
-        self.assertEqual(rn_det.items[0].platform, "rednote")
+        self.assertEqual(rn_det.items[0].platform, "xiaohongshu")
         self.assertEqual(rn_det.items[0].title, "Cross-site RedNote Detail")
 
         # 6. LinkedIn
@@ -801,14 +804,14 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
 
 
 class TestUpgradedCLI(unittest.TestCase):
-    def test_matrix_json_and_markdown_cover_17_platforms(self) -> None:
+    def test_matrix_json_and_markdown_cover_16_platforms(self) -> None:
         buf_json = io.StringIO()
         with redirect_stdout(buf_json):
             rc = cli_main(["matrix"])
         self.assertEqual(rc, 0)
         data = json.loads(buf_json.getvalue())
-        self.assertEqual(len(data["platforms"]), 17)
-        self.assertIn("rednote", data["platforms"])
+        self.assertEqual(len(data["platforms"]), 16)
+        self.assertNotIn("rednote", data["platforms"])
         self.assertIn("xiaohongshu", data["platforms"])
         self.assertIn("F01", data["function_codes"])
         self.assertIn("F12", data["function_codes"])
@@ -818,7 +821,7 @@ class TestUpgradedCLI(unittest.TestCase):
             rc2 = cli_main(["matrix", "--format", "markdown"])
         self.assertEqual(rc2, 0)
         md = buf_md.getvalue()
-        self.assertIn("`rednote`", md)
+        self.assertNotIn("`rednote`", md)
         self.assertIn("`xiaohongshu`", md)
         self.assertIn("`wechat_channels`", md)
 

@@ -82,7 +82,7 @@ class TestRegistryAndInterface(unittest.TestCase):
         self.assertEqual(len(caps), 4)
         self.assertTrue(caps["social_tiered"].configured)
         self.assertTrue(caps["social_free"].configured)
-        self.assertEqual(len(caps["social_free"].platforms), 17)
+        self.assertEqual(len(caps["social_free"].platforms), 16)
         self.assertEqual(caps["social_sba"].domain, "social")
         self.assertFalse(caps["social_sba"].configured)
 

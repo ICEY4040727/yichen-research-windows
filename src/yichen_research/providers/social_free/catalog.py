@@ -1,8 +1,8 @@
-"""Canonical catalog of all 17 closed social platforms, URL/target parsers, and F01-F12 capability matrix.
+"""Canonical catalog of all 16 closed social platforms, URL/target parsers, and F01-F12 capability matrix.
 
 Key design invariants:
-- Domestic Xiaohongshu (`xiaohongshu`, xiaohongshu.com) and international RedNote
-  (`rednote`, rednote.com) are strictly separate platforms (never aliased together).
+- Xiaohongshu (`xiaohongshu`) unifies both domestic `xiaohongshu.com` / `xhslink.com`
+  and international `rednote.com` endpoints under one canonical platform slug.
 - Every platform declares explicit coverage across F01-F12 for Tier-1 (zero-config free),
   Tier-2 (official free BYOK), and Tier-3 (SocialBatchAPI paid slot).
 """
@@ -31,7 +31,6 @@ GLOBAL_PLATFORMS: Tuple[str, ...] = (
     "reddit",
     "x",
     "tiktok",
-    "rednote",
     "linkedin",
     "instagram",
     "facebook",
@@ -46,21 +45,20 @@ PLATFORM_DISPLAY_NAMES: Dict[str, str] = {
     "wechat": "WeChat Official Account (微信公众号)",
     "zhihu": "Zhihu (知乎)",
     "douyin": "Douyin (抖音)",
-    "xiaohongshu": "Xiaohongshu Domestic (小红书国内版)",
+    "xiaohongshu": "Xiaohongshu / RedNote (小红书)",
     "wechat_channels": "WeChat Channels (微信视频号)",
     "kuaishou": "Kuaishou (快手)",
     "youtube": "YouTube",
     "reddit": "Reddit",
     "x": "X (Twitter)",
     "tiktok": "TikTok",
-    "rednote": "RedNote International (国际版 rednote.com)",
     "linkedin": "LinkedIn (领英)",
     "instagram": "Instagram",
     "facebook": "Facebook",
     "threads": "Threads",
 }
 
-# Note: `rednote` is intentionally NOT aliased to `xiaohongshu`.
+# Aliases (note: rednote / rednote.com are unified under canonical `xiaohongshu`).
 PLATFORM_ALIASES: Dict[str, str] = {
     "bili": "bilibili",
     "b站": "bilibili",
@@ -78,6 +76,9 @@ PLATFORM_ALIASES: Dict[str, str] = {
     "抖音": "douyin",
     "xhs": "xiaohongshu",
     "小红书": "xiaohongshu",
+    "rednote": "xiaohongshu",
+    "rednote.com": "xiaohongshu",
+    "小红书国际版": "xiaohongshu",
     "sph": "wechat_channels",
     "channels": "wechat_channels",
     "视频号": "wechat_channels",
@@ -91,8 +92,6 @@ PLATFORM_ALIASES: Dict[str, str] = {
     "x.com": "x",
     "推特": "x",
     "tt": "tiktok",
-    "rednote.com": "rednote",
-    "小红书国际版": "rednote",
     "li": "linkedin",
     "领英": "linkedin",
     "ig": "instagram",
@@ -125,18 +124,17 @@ SITE_QUERY_TEMPLATES: Dict[str, Dict[str, str]] = {
     "wechat": {"default": "site:mp.weixin.qq.com/s"},
     "zhihu": {"default": "(site:zhihu.com/question OR site:zhuanlan.zhihu.com/p)", "profile": "site:zhihu.com/people"},
     "douyin": {"default": "site:douyin.com/video", "profile": "site:douyin.com/user"},
-    "xiaohongshu": {"default": "site:xiaohongshu.com/explore", "profile": "site:xiaohongshu.com/user/profile"},
+    "xiaohongshu": {
+        "default": "(site:xiaohongshu.com/explore OR site:rednote.com/discovery/item)",
+        "profile": "(site:xiaohongshu.com/user/profile OR site:rednote.com/en/user/profile)",
+        "topic": "(site:rednote.com/beauty OR site:rednote.com/travel OR site:rednote.com/foodie OR site:rednote.com/kpop OR site:rednote.com/drama)",
+    },
     "wechat_channels": {"default": "site:channels.weixin.qq.com"},
     "kuaishou": {"default": "site:kuaishou.com/short-video"},
     "youtube": {"default": "site:youtube.com/watch", "profile": "site:youtube.com/@"},
     "reddit": {"default": "site:reddit.com/r/", "profile": "site:reddit.com/user/"},
     "x": {"default": "site:x.com", "profile": "site:x.com"},
     "tiktok": {"default": "site:tiktok.com/*/video", "profile": "site:tiktok.com/@"},
-    "rednote": {
-        "default": "site:rednote.com/discovery/item",
-        "profile": "site:rednote.com/en/user/profile",
-        "topic": "(site:rednote.com/beauty OR site:rednote.com/travel OR site:rednote.com/foodie OR site:rednote.com/kpop OR site:rednote.com/drama)",
-    },
     "linkedin": {
         "default": "(site:linkedin.com/posts OR site:linkedin.com/pulse)",
         "profile": "site:linkedin.com/in/",
@@ -178,7 +176,7 @@ class PlatformTierCoverage:
     non_commercial_tier1: bool = False  # True for Reddit Arctic Shift公益库
 
 
-# Master 17-platform tier routing table (truth source for TieredSocialProvider).
+# Master 16-platform tier routing table (truth source for TieredSocialProvider).
 PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
     "bilibili": PlatformTierCoverage(
         platform="bilibili",
@@ -222,11 +220,11 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
     ),
     "xiaohongshu": PlatformTierCoverage(
         platform="xiaohongshu",
-        tier1_native=("post", "preview"),
-        tier1_limited=("profile", "search"),
+        tier1_native=("hot", "profile", "collection", "post", "preview"),
+        tier1_limited=("search",),
         tier2_official=(),
         tier3_sba_live=True,
-        notes="Mobile UA SSR reads full note/LivePhoto/SRT when fresh xsec_token is present; can cross-lookup profiles via RedNote",
+        notes="Unified Xiaohongshu/RedNote: rednote.com /en/trends (searchUv/noteCount), /en 12 channels, /en/user/profile (32 notes w/ fresh xsecToken) + Mobile UA SSR detail",
     ),
     "wechat_channels": PlatformTierCoverage(
         platform="wechat_channels",
@@ -276,14 +274,6 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
         tier2_official=(),
         tier3_sba_live=True,
         notes="Unsigned official comment/reply & live room APIs + SSR WebVTT subtitles & imagePost + TikWM 10 endpoints + yt-dlp user/collection",
-    ),
-    "rednote": PlatformTierCoverage(
-        platform="rednote",
-        tier1_native=("hot", "profile", "collection", "post", "preview"),
-        tier1_limited=("search", "search_user"),
-        tier2_official=(),
-        tier3_sba_live=False,  # Reserved slot (separate from xiaohongshu)
-        notes="/en/trends (with searchUv/noteCount), /en 12 channels, /en/user/profile (32 notes w/ xsecToken), cross-site detail lookup",
     ),
     "linkedin": PlatformTierCoverage(
         platform="linkedin",
@@ -335,7 +325,7 @@ PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, str]] = {
 
 
 def normalize_platform(raw: Optional[str]) -> str:
-    """Normalize platform names and aliases while keeping rednote and xiaohongshu strictly separate."""
+    """Normalize platform names and aliases across the 16 canonical social platforms."""
     if not raw:
         return ""
     cleaned = raw.strip().lower().replace("-", "_").replace(" ", "_")
@@ -351,8 +341,7 @@ _HOST_PLATFORM_RULES: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|\.)(?:channels\.weixin\.qq\.com)$"), "wechat_channels"),
     (re.compile(r"(?:^|\.)zhihu\.com$"), "zhihu"),
     (re.compile(r"(?:^|\.)(?:douyin\.com|iesdouyin\.com)$"), "douyin"),
-    (re.compile(r"(?:^|\.)(?:xiaohongshu\.com|xhslink\.com|xhslink\.cn)$"), "xiaohongshu"),
-    (re.compile(r"(?:^|\.)rednote\.com$"), "rednote"),
+    (re.compile(r"(?:^|\.)(?:xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com)$"), "xiaohongshu"),
     (re.compile(r"(?:^|\.)(?:kuaishou\.com|chenzhongtech\.com|gifshow\.com)$"), "kuaishou"),
     (re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be)$"), "youtube"),
     (re.compile(r"(?:^|\.)(?:reddit\.com|redd\.it)$"), "reddit"),
@@ -381,7 +370,7 @@ def detect_platform_from_url(url: str) -> str:
 
 
 def parse_target_with_platform(target: str, default_platform: Optional[str] = None) -> Tuple[str, str]:
-    """Parse inputs like ``'x:@gengdaJ'``, ``'rednote:uid123'``, or full URLs into ``(platform, value)``."""
+    """Parse inputs like ``'x:@gengdaJ'``, ``'xiaohongshu:uid123'``, or full URLs into ``(platform, value)``."""
     raw = (target or "").strip()
     if not raw:
         return normalize_platform(default_platform), ""

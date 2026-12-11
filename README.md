@@ -4,7 +4,7 @@
 
 A pluggable, multi-source research skill and zero-dependency Python CLI built for AI Agents (Claude Code, Codex, Cursor, Antigravity, and custom agent frameworks).
 
-**Current status**: The **Social Media** source layer (`social` -> `social_tiered`) now covers **17 closed social platforms** (8 Chinese + 9 Global, keeping domestic `xiaohongshu` and international `rednote` strictly separate) behind a **3-tier cost-saving ladder**. Future information sources (`web`, `ecommerce`, `seo`, `ad_library`, `academic`) plug directly into `src/yichen_research/providers/` without modifying core normalization, state cursors, or Agent recipes.
+**Current status**: The **Social Media** source layer (`social` -> `social_tiered`) now covers **16 closed social platforms** (8 Chinese + 8 Global, unifying Xiaohongshu & RedNote under `xiaohongshu`) behind a **3-tier cost-saving ladder**. Future information sources (`web`, `ecommerce`, `seo`, `ad_library`, `academic`) plug directly into `src/yichen_research/providers/` without modifying core normalization, state cursors, or Agent recipes.
 
 > Built by Yichen (`@gengdaJ`). Licensed under MIT.
 
@@ -13,9 +13,9 @@ A pluggable, multi-source research skill and zero-dependency Python CLI built fo
 ## 3-Tier Cost-Saving Architecture (`social_tiered`)
 
 1. **Tier-1 — Zero-Config Free (`social_free`, `$0` / No Login / No API Key)**:
-   - Works immediately out of the box across **17 platforms** (`bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu`, `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `rednote`, `linkedin`, `instagram`, `facebook`, `threads`).
+   - Works immediately out of the box across **16 platforms** (`bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu`, `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`).
    - **Free-first guarantee**: In default `--tier auto` mode, native Tier-1 free endpoints always run first at `$0` even when `SOCIALBATCH_API_KEY` is configured—never wasting paid credits.
-   - Includes **8+ zero-login live trending lists** (`hot`), single-item details & native transcripts (`posts`/`preview`), comments (`comments`), profiles (`profiles`), collections/subreddits/X lists/WeChat albums/RedNote channels (`collection`), and anonymous search (`search`).
+   - Includes **9 zero-login live trending lists** (`hot`), single-item details & native transcripts (`posts`/`preview`), comments (`comments`), profiles (`profiles`), collections/subreddits/X lists/WeChat albums/Xiaohongshu channels (`collection`), and anonymous search (`search`).
 2. **Tier-2 — Official Free BYOK (`social_official`, `$0` / Zero Ban Risk / Optional)**:
    - Auto-activates only when official free credentials or CLIs are present: `THREADS_ACCESS_TOKEN` (official 2,200/day keyword search, trending, >=100-follower profiles), `YOUTUBE_API_KEY` (10,000u/day free), `META_GRAPH_ACCESS_TOKEN` (Instagram Business Discovery + Meta Ad Library API), `zhihu-cli` (5,000/day), or `douyin-open-cli` (`video text`).
 3. **Tier-3 — One-Key Batch Acceleration (`social_sba`, `SOCIALBATCH_API_KEY`)**:
@@ -32,13 +32,13 @@ A pluggable, multi-source research skill and zero-dependency Python CLI built fo
 python3 -m pip install -e .
 # or: PYTHONPATH=src python3 -m yichen_research.cli --help
 
-# 1. Inspect the 17-platform Tier-1/2/3 capability matrix ($0)
+# 1. Inspect the 16-platform Tier-1/2/3 capability matrix ($0)
 yichen-research matrix --format markdown
 yichen-research providers --offline
 
-# 2. Zero-key live hot lists across 8+ platforms ($0)
+# 2. Zero-key live hot lists across 9 platforms ($0)
 yichen-research hot douyin --board all --limit 20 --format markdown
-yichen-research hot rednote --limit 20 --format markdown
+yichen-research hot xiaohongshu --limit 20 --format markdown
 yichen-research hot bilibili --board ranking --limit 20 --format markdown
 yichen-research hot zhihu --limit 20 --format markdown
 
@@ -46,7 +46,7 @@ yichen-research hot zhihu --limit 20 --format markdown
 yichen-research preview "https://x.com/karpathy/status/2002118205729562949" --format markdown
 yichen-research posts "https://www.youtube.com/watch?v=dQw4w9WgXcQ" --include-transcript --tier free --format markdown
 yichen-research comments "https://www.bilibili.com/video/BV1xx411c7mD/" --limit 20 --tier free
-yichen-research profiles "rednote:<uid>" --tier free --format markdown
+yichen-research profiles "xiaohongshu:<uid>" --tier free --format markdown
 yichen-research collection "reddit:r/MachineLearning" --limit 20 --tier free
 yichen-research search --query "linkedin:AI Engineer" --limit 10 --tier free --format markdown
 

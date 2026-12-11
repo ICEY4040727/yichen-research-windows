@@ -1,4 +1,4 @@
-"""Tier-1 zero-config free adapters for the 9 global closed social platforms.
+"""Tier-1 zero-config free adapters for the 8 global closed social platforms.
 
 Covered platforms:
 1. youtube: InnerTube IOS+?key= transcripts, hidden UULF/UUSH/UULV/UULP Atom RSS,
@@ -10,15 +10,13 @@ Covered platforms:
    Nitter Fork search RSS (nitter.mie.foundation / nitter.mizuki.st).
 4. tiktok: Unsigned official /api/comment/list & /api-live/user/room, web SSR itemStruct
    (with native WebVTT subtitles & imagePost), TikWM 10 open endpoints, optional yt-dlp.
-5. rednote: International rednote.com (/en 12 channels, /en/user/profile 32 notes w/ fresh
-   xsecToken, cross-site detail fallback via xiaohongshu_post when public ID is shared).
-6. linkedin: jobs-guest search + typeaheadHits + jobPosting JD, /company JSON-LD (employees +
+5. linkedin: jobs-guest search + typeaheadHits + jobPosting JD, /company JSON-LD (employees +
    4 latest posts), /posts & 31KB /embed/feed/update JSON-LD (body + featured comments), /pulse.
-7. instagram: HTML SSR data-sjs (39 post fields + top 12 comments + exact profile followers),
+6. instagram: HTML SSR data-sjs (39 post fields + top 12 comments + exact profile followers),
    optional yt-dlp cookie-free Reels.
-8. facebook: Sec-Fetch-* navigation headers SSR (page followers, post + top comments, public
+7. facebook: Sec-Fetch-* navigation headers SSR (page followers, post + top comments, public
    events), plugins/post.php, optional yt-dlp (incl. facebook:ads).
-9. threads: Mastodon Fediverse cross-protocol JSON API + threads.com HTML SSR data-sjs
+8. threads: Mastodon Fediverse cross-protocol JSON API + threads.com HTML SSR data-sjs
    (110+ fields incl. voice transcript and top replies).
 """
 
@@ -49,7 +47,6 @@ from .http_utils import (
     run_ytdlp_json,
     strip_html,
 )
-from .platforms_cn import xiaohongshu_post
 
 
 def _parse_rfc2822_iso(raw: Optional[str]) -> Optional[str]:
@@ -1172,161 +1169,7 @@ def tiktok_search_user_or_topic(
 
 
 # =====================================================================
-# 5. REDNOTE INTERNATIONAL (rednote.com — strictly separate from xiaohongshu)
-# =====================================================================
-
-
-def rednote_profile(
-    target: str,
-    *,
-    limit: int = 32,
-    transport: HttpTransport = default_http_transport,
-) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    """Fetch RedNote international profile + first 32 notes with fresh xsecToken via /en/user/profile/<uid>."""
-    uid = target.strip().rstrip("/")
-    m = re.search(r"/user/profile/([0-9a-fA-F]+)", uid)
-    if m:
-        uid = m.group(1)
-    url = f"https://www.rednote.com/en/user/profile/{urllib.parse.quote(uid)}"
-    resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept-Language": "en-US,en;q=0.9"}, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"RedNote /en/user/profile returned HTTP {resp.status}")
-    state = extract_assigned_json(resp.text(), "window.__INITIAL_STATE__=") or {}
-    user_mod = state.get("user") or {}
-    page_data = user_mod.get("userPageData") or {}
-    basic = page_data.get("basicInfo") or {}
-    interactions = {
-        str(x.get("type") or ""): x.get("count")
-        for x in (page_data.get("interactions") or [])
-        if isinstance(x, dict)
-    }
-    metrics, approx, missing = extract_metrics(
-        {
-            "followers": interactions.get("fans"),
-            "following": interactions.get("follows"),
-            "likes": interactions.get("interaction"),
-        }
-    )
-    items: List[NormalizedItem] = [
-        NormalizedItem(
-            source_domain="social",
-            provider_id="social_free",
-            platform="rednote",
-            item_type="profile",
-            canonical_url=url,
-            item_id=uid,
-            title=clean_text(basic.get("nickname")),
-            text=clean_text(basic.get("desc")),
-            author_name=clean_text(basic.get("nickname")),
-            author_id=uid,
-            metrics=metrics,
-            approx_metrics=approx,
-            missing_fields=missing,
-            extra={"red_id": basic.get("redId"), "ip_location": basic.get("ipLocation")},
-        )
-    ]
-    raw_notes = user_mod.get("notes") or []
-    flat_notes: List[Dict[str, Any]] = []
-    for entry in raw_notes:
-        if isinstance(entry, list):
-            flat_notes.extend([x for x in entry if isinstance(x, dict)])
-        elif isinstance(entry, dict):
-            flat_notes.append(entry)
-    for note in flat_notes[:limit]:
-        card = note.get("noteCard") if isinstance(note.get("noteCard"), dict) else note
-        nid = str(note.get("id") or card.get("noteId") or "")
-        xsec = str(note.get("xsecToken") or card.get("xsecToken") or "")
-        interact = card.get("interactInfo") or {}
-        nm, na, nmiss = extract_metrics({"likes": interact.get("likedCount")})
-        note_url = (
-            f"https://www.rednote.com/discovery/item/{nid}?xsec_token={urllib.parse.quote(xsec)}&xsec_source=pc_user"
-            if nid and xsec
-            else (f"https://www.rednote.com/discovery/item/{nid}" if nid else None)
-        )
-        items.append(
-            NormalizedItem(
-                source_domain="social",
-                provider_id="social_free",
-                platform="rednote",
-                item_type="post",
-                canonical_url=note_url,
-                item_id=nid or None,
-                title=clean_text(card.get("displayTitle") or card.get("title")),
-                author_name=clean_text(basic.get("nickname")),
-                author_id=uid,
-                metrics=nm,
-                approx_metrics=na,
-                missing_fields=nmiss,
-                extra={"xsec_token": xsec or None, "type": card.get("type")},
-            )
-        )
-    return items, user_mod, {"backend": "rednote_en_user_profile_ssr"}
-
-
-def rednote_collection(
-    channel: str = "homefeed_recommend",
-    *,
-    limit: int = 35,
-    transport: HttpTransport = default_http_transport,
-) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    url = "https://www.rednote.com/en"
-    if channel and channel != "homefeed_recommend":
-        url += f"?channel_id={urllib.parse.quote(channel)}"
-    resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept-Language": "en-US,en;q=0.9"}, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"RedNote /en channel returned HTTP {resp.status}")
-    state = extract_assigned_json(resp.text(), "window.__INITIAL_STATE__=") or {}
-    feeds = ((state.get("feed") or {}).get("feeds")) or []
-    items: List[NormalizedItem] = []
-    for entry in feeds[:limit]:
-        if not isinstance(entry, dict):
-            continue
-        card = entry.get("noteCard") or {}
-        user = card.get("user") or {}
-        interact = card.get("interactInfo") or {}
-        nid = str(entry.get("id") or "")
-        xsec = str(entry.get("xsecToken") or "")
-        metrics, approx, missing = extract_metrics({"likes": interact.get("likedCount")})
-        items.append(
-            NormalizedItem(
-                source_domain="social",
-                provider_id="social_free",
-                platform="rednote",
-                item_type="post",
-                canonical_url=(
-                    f"https://www.rednote.com/discovery/item/{nid}?xsec_token={urllib.parse.quote(xsec)}"
-                    if nid and xsec
-                    else (f"https://www.rednote.com/discovery/item/{nid}" if nid else None)
-                ),
-                item_id=nid or None,
-                title=clean_text(card.get("displayTitle")),
-                author_name=clean_text(user.get("nickname") or user.get("nickName")),
-                author_id=str(user.get("userId")) if user.get("userId") else None,
-                metrics=metrics,
-                approx_metrics=approx,
-                missing_fields=missing,
-                extra={"xsec_token": xsec or None, "channel": channel},
-            )
-        )
-    return items, {"channel": channel, "count": len(items)}, {"backend": "rednote_en_channel_ssr"}
-
-
-def rednote_post(
-    url: str,
-    *,
-    transport: HttpTransport = default_http_transport,
-) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    """Cross-site anonymous detail lookup: RedNote /en/discovery/item redirects to login,
-    but public shared note IDs + fresh xsec_token resolve via domestic SSR endpoint."""
-    items, raw, meta = xiaohongshu_post(url, transport=transport)
-    for it in items:
-        it.platform = "rednote"
-        it.extra["cross_site_resolved_from"] = "rednote"
-    return items, raw, {**meta, "backend": "rednote_cross_site_detail"}
-
-
-# =====================================================================
-# 6. LINKEDIN — jobs-guest + JSON-LD (/company, /posts, /embed, /pulse)
+# 5. LINKEDIN — jobs-guest + JSON-LD (/company, /posts, /embed, /pulse)
 # =====================================================================
 
 
@@ -1533,7 +1376,7 @@ def linkedin_post_or_profile(
 
 
 # =====================================================================
-# 7, 8, 9. META FAMILY — Instagram, Facebook, Threads (SSR + Fediverse)
+# 6, 7, 8. META FAMILY — Instagram, Facebook, Threads (SSR + Fediverse)
 # =====================================================================
 
 _META_NAV_HEADERS = {
