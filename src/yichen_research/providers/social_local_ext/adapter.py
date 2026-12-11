@@ -32,7 +32,7 @@ from ...core.interface import (
 )
 from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
 from ..social_free.catalog import detect_platform_from_url, normalize_platform, parse_target_with_platform
-from ..social_free.http_utils import CmdRunner, HttpResponse, default_cmd_runner
+from ..social_free.http_utils import CmdRunner, HttpResponse, default_cmd_runner, redact_secrets
 
 LocalHttpFetcher = Callable[[str, float], HttpResponse]
 
@@ -198,7 +198,7 @@ class SocialLocalExtProvider(ResearchProvider):
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:{meta['backend']}")
             except Exception as exc:
-                errors.append({"platform": plat, "query": qtext, "code": "local_ext_failed", "message": str(exc)})
+                errors.append({"platform": plat, "query": qtext, "code": "local_ext_failed", "message": redact_secrets(exc)})
 
         status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
         return ResearchEnvelope(
@@ -250,7 +250,7 @@ class SocialLocalExtProvider(ResearchProvider):
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:{meta['backend']}")
             except Exception as exc:
-                errors.append({"platform": plat, "target": tgt, "code": "local_ext_failed", "message": str(exc)})
+                errors.append({"platform": plat, "target": tgt, "code": "local_ext_failed", "message": redact_secrets(exc)})
 
         status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
         return ResearchEnvelope(
@@ -270,11 +270,21 @@ class SocialLocalExtProvider(ResearchProvider):
     def _parse_xreach_tweet(self, row: Dict[str, Any], *, item_type: str = "post") -> NormalizedItem:
         tid = str(row.get("id") or row.get("rest_id") or row.get("tweetId") or "")
         user = row.get("user") or row.get("author") or {}
+        author_id: Optional[str] = None
         if isinstance(user, str):
             handle, name = user.lstrip("@"), user
         else:
-            handle = str(user.get("username") or user.get("screen_name") or user.get("handle") or row.get("username") or "").lstrip("@")
-            name = str(user.get("name") or handle)
+            core = user.get("core") if isinstance(user.get("core"), dict) else {}
+            handle = str(
+                user.get("username")
+                or user.get("screen_name")
+                or user.get("handle")
+                or core.get("screen_name")
+                or row.get("username")
+                or ""
+            ).lstrip("@")
+            name = str(user.get("name") or core.get("name") or handle)
+            author_id = str(user.get("restId") or user.get("rest_id") or user.get("id") or "") or None
         url = clean_text(row.get("url")) or (f"https://x.com/{handle or 'i'}/status/{tid}" if tid else None)
         stats = row.get("metrics") or row.get("stats") or row
         metrics, approx, missing = extract_metrics(
@@ -296,6 +306,7 @@ class SocialLocalExtProvider(ResearchProvider):
             text=clean_text(row.get("text") or row.get("full_text")),
             author_name=clean_text(name) or None,
             author_handle=clean_text(handle) or None,
+            author_id=author_id,
             published_at=normalize_timestamp(row.get("createdAt") or row.get("created_at")),
             metrics=metrics,
             approx_metrics=approx,
@@ -315,29 +326,36 @@ class SocialLocalExtProvider(ResearchProvider):
         return []
 
     def _xreach_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        if query.strip().startswith("-"):
+            raise ValueError("Invalid search query starting with '-'.")
         binary = self.resolve_xreach_bin()
-        rc, stdout, stderr = self.cmd_runner([binary, "search", "-n", str(min(limit, 50)), "--json", query], 25.0)
+        rc, stdout, _stderr = self.cmd_runner([binary, "search", "-n", str(min(limit, 50)), "--json", "--", query], 25.0)
         if rc != 0 or not stdout.strip():
-            raise RuntimeError(f"xreach search failed: {(stderr or stdout).strip()[:200]}")
+            raise RuntimeError("xreach search failed")
         payload = json.loads(stdout)
         items = [self._parse_xreach_tweet(r, item_type="search_hit") for r in self._xreach_rows(payload)[:limit]]
         return items, payload, {"backend": "local_xreach_search"}
 
     def _xreach_profile(self, target: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         handle = re.sub(r"^https?://(?:www\.)?(?:x|twitter)\.com/", "", target.strip()).strip("/").lstrip("@")
+        if not handle or handle.startswith("-"):
+            raise ValueError("Invalid X handle.")
         binary = self.resolve_xreach_bin()
-        rc, stdout, stderr = self.cmd_runner([binary, "tweets", "-n", str(min(limit, 50)), "--json", handle], 25.0)
+        rc, stdout, _stderr = self.cmd_runner([binary, "tweets", "-n", str(min(limit, 50)), "--json", "--", handle], 25.0)
         if rc != 0 or not stdout.strip():
-            raise RuntimeError(f"xreach tweets failed: {(stderr or stdout).strip()[:200]}")
+            raise RuntimeError("xreach tweets failed")
         payload = json.loads(stdout)
         items = [self._parse_xreach_tweet(r, item_type="post") for r in self._xreach_rows(payload)[:limit]]
         return items, payload, {"backend": "local_xreach_tweets"}
 
     def _xreach_tweet(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        clean_t = target.strip()
+        if not clean_t or clean_t.startswith("-"):
+            raise ValueError("Invalid tweet target.")
         binary = self.resolve_xreach_bin()
-        rc, stdout, stderr = self.cmd_runner([binary, "tweet", "--json", target.strip()], 20.0)
+        rc, stdout, _stderr = self.cmd_runner([binary, "tweet", "--json", "--", clean_t], 20.0)
         if rc != 0 or not stdout.strip():
-            raise RuntimeError(f"xreach tweet failed: {(stderr or stdout).strip()[:200]}")
+            raise RuntimeError("xreach tweet failed")
         payload = json.loads(stdout)
         items = [self._parse_xreach_tweet(r, item_type="post") for r in self._xreach_rows(payload)[:1]]
         return items, payload, {"backend": "local_xreach_tweet"}
@@ -405,10 +423,13 @@ class SocialLocalExtProvider(ResearchProvider):
         return items, {"rss_items": len(items)}, {"backend": "local_wewe_rss_xml"}
 
     def _sph_extract(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        argv = shlex.split(self._sph_cmd) + [target.strip()]
-        rc, stdout, stderr = self.cmd_runner(argv, 30.0)
+        clean_t = target.strip()
+        if not clean_t or clean_t.startswith("-"):
+            raise ValueError("Invalid WeChat Channels target.")
+        argv = shlex.split(self._sph_cmd) + [clean_t]
+        rc, stdout, _stderr = self.cmd_runner(argv, 30.0)
         if rc != 0 or not stdout.strip():
-            raise RuntimeError(f"WeChat Channels web extractor failed: {(stderr or stdout).strip()[:200]}")
+            raise RuntimeError("WeChat Channels extractor failed")
         payload = json.loads(stdout)
         data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         metrics, approx, missing = extract_metrics(

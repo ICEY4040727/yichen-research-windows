@@ -1,6 +1,6 @@
 # Recipe: Batch Creator Health & Outlier Audit
 
-Use this recipe to screen 3–10 candidate creators (sponsorship vetting, partnership outreach, or niche benchmarking) using deterministic median vs. outlier signals inside the `400`-credit signup bonus.
+Use this recipe to screen 3–10 candidate creators (sponsorship vetting, partnership outreach, or niche benchmarking) using deterministic median vs. outlier signals.
 
 ## Step 1: Zero-Cost Preflight Quote
 

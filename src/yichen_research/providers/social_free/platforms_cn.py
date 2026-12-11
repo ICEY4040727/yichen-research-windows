@@ -436,9 +436,17 @@ def bilibili_comments(
     return items, payload, {"backend": "bilibili_non_wbi_reply_main", "aid": aid}
 
 
+def _first_not_none(*vals: Any) -> Any:
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
 def bilibili_profile(
     target: str,
     *,
+    include_posts: bool = True,
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
@@ -489,6 +497,8 @@ def bilibili_profile(
     ]
     # Step-2 Upgrade: Try anonymous w_webid + WBI space/wbi/arc/search for full creator uploads first;
     # seamlessly fall back to seasons_series_list when space page withholds w_webid or returns -352.
+    if not include_posts:
+        return items, payload, {"backend": "bilibili_card"}
     added_posts = 0
     if transport is default_http_transport:
         try:
@@ -955,7 +965,6 @@ def wechat_post(
 
     wx_extra: Dict[str, Any] = {
         "album_id": m_album.group(1) if m_album else None,
-        "has_chksm": "chksm=" in url,
     }
     if img_urls:
         wx_extra["image_urls"] = img_urls[:25]
@@ -1048,6 +1057,7 @@ def wechat_collection(
 def zhihu_profile(
     target: str,
     *,
+    include_posts: bool = True,
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
@@ -1097,6 +1107,8 @@ def zhihu_profile(
             },
         )
     ]
+    if not include_posts:
+        return items, member, {"backend": "zhihu_v4_members"}
     # Fetch recent pins (open pagination endpoint verified HTTP 200)
     pins_url = f"https://www.zhihu.com/api/v4/members/{urllib.parse.quote(token)}/pins?limit={min(limit, 20)}&offset=0"
     p_resp = transport("GET", pins_url, {"Accept": "application/json"}, None, 10.0, True)
@@ -1356,8 +1368,7 @@ def zhihu_collection_or_post(
         return items, payload, {"backend": "zhihu_column_latest_10_full_html", "max_anonymous_items": 10}
 
     raise RuntimeError(
-        "Zhihu question/answer pages require x-zse-96/login in 2026 (HTTP 403/40353). "
-        "Tier-1 supports Zhihu hot-list, member profiles/pins, and column latest 10 articles."
+        "Zhihu question and answer pages require authentication in the free tier."
     )
 
 
@@ -1372,11 +1383,33 @@ def douyin_post(
     transport: HttpTransport = default_http_transport,
     cmd_runner: CmdRunner = default_cmd_runner,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    from .catalog import detect_platform_from_url
+    from .http_utils import validate_public_url
+
     resolved = url.strip()
-    if "v.douyin.com" in resolved.lower():
+    check_dns = transport is default_http_transport
+    validate_public_url(resolved, enforce_allowlist=True, check_dns=check_dns)
+    if detect_platform_from_url(resolved) != "douyin":
+        raise ValueError("Target URL is not a Douyin domain.")
+
+    # Resolve Douyin shortlinks hop-by-hop with strict domain & SSRF checks before invoking yt-dlp.
+    for _ in range(3):
+        if "v.douyin.com" not in resolved.lower() and re.search(r"/(?:video|note)/(\d+)", resolved):
+            break
         r = transport("GET", resolved, {"User-Agent": MOBILE_UA}, None, 10.0, False)
-        if r.headers.get("location"):
-            resolved = r.headers["location"]
+        loc = r.headers.get("location")
+        if not loc:
+            break
+        cand = urllib.parse.urljoin(resolved, loc)
+        validate_public_url(cand, enforce_allowlist=True, check_dns=check_dns)
+        if detect_platform_from_url(cand) != "douyin":
+            raise ValueError("Short link redirected outside Douyin domain.")
+        resolved = cand
+
+    m_vid = re.search(r"(?:/(?:video|note)/|modal_id=)(\d{10,24})", resolved)
+    if m_vid:
+        resolved = f"https://www.douyin.com/video/{m_vid.group(1)}"
+
     data = run_ytdlp_json(resolved, cmd_runner=cmd_runner)
     if data:
         metrics, approx, missing = extract_metrics(
@@ -1410,8 +1443,7 @@ def douyin_post(
             {"backend": "douyin_ytdlp"},
         )
     raise RuntimeError(
-        f"Douyin single-video bare HTTP extraction is blocked by _$jsvmprt in 2026 (expanded URL: {resolved}). "
-        "Use Tier-2 douyin-open-cli for transcript or Tier-3 SOCIALBATCH_API_KEY for full Douyin data."
+        "Douyin single-video detail requires official authorization or batch API key."
     )
 
 
@@ -1550,6 +1582,7 @@ def xiaohongshu_post(
 def xiaohongshu_profile(
     target: str,
     *,
+    include_posts: bool = True,
     limit: int = 32,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
@@ -1561,7 +1594,7 @@ def xiaohongshu_profile(
     url = f"https://www.rednote.com/en/user/profile/{urllib.parse.quote(uid)}"
     resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept-Language": "en-US,en;q=0.9"}, None, 15.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"Xiaohongshu/RedNote /en/user/profile returned HTTP {resp.status}")
+        raise RuntimeError(f"Xiaohongshu profile returned HTTP {resp.status}")
     state = extract_assigned_json(resp.text(), "window.__INITIAL_STATE__=") or {}
     user_mod = state.get("user") or {}
     page_data = user_mod.get("userPageData") or {}
@@ -1597,6 +1630,8 @@ def xiaohongshu_profile(
         )
     ]
     raw_notes = user_mod.get("notes") or []
+    if not include_posts:
+        return items, user_mod, {"backend": "xiaohongshu_profile"}
     flat_notes: List[Dict[str, Any]] = []
     for entry in raw_notes:
         if isinstance(entry, list):
@@ -1628,7 +1663,7 @@ def xiaohongshu_profile(
                 metrics=nm,
                 approx_metrics=na,
                 missing_fields=nmiss,
-                extra={"xsec_token": xsec or None, "type": card.get("type")},
+                extra={"type": card.get("type")} if card.get("type") else {},
             )
         )
     return items, user_mod, {"backend": "xiaohongshu_rednote_en_profile_ssr"}
@@ -1646,7 +1681,7 @@ def xiaohongshu_collection(
         url += f"?channel_id={urllib.parse.quote(channel)}"
     resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept-Language": "en-US,en;q=0.9"}, None, 15.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"Xiaohongshu/RedNote /en channel returned HTTP {resp.status}")
+        raise RuntimeError(f"Xiaohongshu channel feed returned HTTP {resp.status}")
     state = extract_assigned_json(resp.text(), "window.__INITIAL_STATE__=") or {}
     feeds = ((state.get("feed") or {}).get("feeds")) or []
     items: List[NormalizedItem] = []
@@ -1677,7 +1712,6 @@ def xiaohongshu_collection(
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,
-                extra={"xsec_token": xsec or None, "channel": channel},
             )
         )
     return items, {"channel": channel, "count": len(items)}, {"backend": "xiaohongshu_rednote_en_channel_ssr"}
@@ -1721,10 +1755,10 @@ def wechat_channels_post(
     obj_desc = data.get("objectDesc") or {}
     metrics, approx, missing = extract_metrics(
         {
-            "likes": data.get("likeCount") or data.get("likeCountFmt"),
-            "bookmarks": data.get("favCount") or data.get("favCountFmt"),
-            "shares": data.get("forwardCount") or data.get("forwardCountFmt"),
-            "comments": data.get("commentCount") or data.get("commentCountFmt"),
+            "likes": _first_not_none(data.get("likeCount"), data.get("likeCountFmt")),
+            "bookmarks": _first_not_none(data.get("favCount"), data.get("favCountFmt")),
+            "shares": _first_not_none(data.get("forwardCount"), data.get("forwardCountFmt")),
+            "comments": _first_not_none(data.get("commentCount"), data.get("commentCountFmt")),
         }
     )
     item = NormalizedItem(

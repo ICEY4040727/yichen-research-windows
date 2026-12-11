@@ -21,17 +21,24 @@ from ...core.normalize import (
     normalize_timestamp,
 )
 
+from ..social_free.http_utils import default_http_transport, redact_secrets
+
 _X_STATUS_RE = re.compile(r"^https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/([^/]+)/status/([0-9]+)")
 _YT_URL_RE = re.compile(r"^https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([A-Za-z0-9_-]{6,})")
 
 
 def _get_json(url: str, timeout: float = 12.0) -> Dict[str, Any]:
-    req = urllib.request.Request(
+    resp = default_http_transport(
+        "GET",
         url,
-        headers={"User-Agent": "yichen-research-skill/0.1.0", "Accept": "application/json"},
+        {"User-Agent": "yichen-research-skill/0.2.0", "Accept": "application/json"},
+        None,
+        timeout,
+        True,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    if resp.status != 200:
+        raise RuntimeError(f"Preview upstream returned HTTP {resp.status}")
+    return resp.json()
 
 
 def preview_single_url(url: str) -> ResearchEnvelope:
@@ -49,7 +56,7 @@ def preview_single_url(url: str) -> ResearchEnvelope:
                 domain="social",
                 action="preview",
                 status="failed",
-                errors=[{"url": url, "code": "preview_fetch_failed", "message": str(exc)}],
+                errors=[{"url": url, "code": "preview_fetch_failed", "message": redact_secrets(exc)}],
             )
         tweet = raw.get("tweet") or {}
         author = tweet.get("author") or {}
@@ -85,7 +92,7 @@ def preview_single_url(url: str) -> ResearchEnvelope:
             action="preview",
             status="preview",
             items=[item],
-            coverage={"mode": "zero_key_public_preview", "backend": "fxtwitter", "total": 1, "completed": 1},
+            coverage={"mode": "zero_key_public_preview", "total": 1, "completed": 1},
             billing={"charged_credits": 0, "charged_usd": 0.0},
             hygiene=compute_hygiene_stats(raw, [item]),
         )
@@ -102,7 +109,7 @@ def preview_single_url(url: str) -> ResearchEnvelope:
                 domain="social",
                 action="preview",
                 status="failed",
-                errors=[{"url": url, "code": "preview_fetch_failed", "message": str(exc)}],
+                errors=[{"url": url, "code": "preview_fetch_failed", "message": redact_secrets(exc)}],
             )
         metrics, approx, missing = extract_metrics({})
         item = NormalizedItem(
@@ -127,7 +134,7 @@ def preview_single_url(url: str) -> ResearchEnvelope:
             action="preview",
             status="preview",
             items=[item],
-            coverage={"mode": "zero_key_public_preview", "backend": "youtube_oembed", "total": 1, "completed": 1},
+            coverage={"mode": "zero_key_public_preview", "total": 1, "completed": 1},
             billing={"charged_credits": 0, "charged_usd": 0.0},
             hygiene=compute_hygiene_stats(raw, [item]),
         )

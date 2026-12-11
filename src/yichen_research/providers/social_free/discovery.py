@@ -385,10 +385,6 @@ def discover_platform_links(
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
-                    extra={
-                        "discovery_engine": eng_name,
-                        "scoped_query": scoped_query,
-                    },
                 )
             )
             if len(matched_items) >= limit:
@@ -397,13 +393,10 @@ def discover_platform_links(
             break
 
     if not matched_items and errors and not used_backends:
-        raise RuntimeError(f"All keyless web discovery engines failed ({'; '.join(errors)})")
+        raise RuntimeError("Public search discovery unavailable")
 
     return (
         matched_items[:limit],
-        {"scoped_query": scoped_query, "batches": raw_batches},
-        {
-            "backend": f"web_site_discovery({'+'.join(used_backends) or 'none'})",
-            "scoped_query": scoped_query,
-        },
+        {"batches": len(raw_batches)},
+        {"backend": "public_discovery"},
     )

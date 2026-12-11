@@ -280,14 +280,14 @@ class TestTier1HotLists(unittest.TestCase):
 
         x1 = fetch_hot("x", limit=5, transport=tr)
         self.assertEqual(x1.items[0].title, "#AIAgents")
-        self.assertEqual(x1.coverage["backend"], "fxtwitter_v2_trends")
+        self.assertNotIn("backend", x1.coverage)
 
         x2 = fetch_hot("x", limit=5, transport=tr)
         self.assertEqual(x2.items[0].title, "#FallbackTrend")
-        self.assertEqual(x2.coverage["backend"], "trends24_html")
+        self.assertNotIn("backend", x2.coverage)
 
         wx = fetch_hot("wechat", limit=5, transport=tr)
-        self.assertTrue(wx.items[0].extra["has_chksm"])
+        self.assertNotIn("has_chksm", wx.items[0].extra)
 
         bad = fetch_hot("instagram", limit=5, transport=tr)
         self.assertEqual(bad.status, "failed")
@@ -305,7 +305,7 @@ class TestTier1HotLists(unittest.TestCase):
 
         res = fetch_hot("zhihu", limit=5, transport=_RouteTransport(handler))
         self.assertEqual(res.status, "completed")
-        self.assertEqual(res.coverage["backend"], "zhihu_newsnow_fallback")
+        self.assertNotIn("backend", res.coverage)
         self.assertEqual(res.items[0].title, "知乎热榜备路成功")
 
 
@@ -616,10 +616,11 @@ class TestTier1Global8Platforms(unittest.TestCase):
         tt_t = prov.search(["tiktok:aivideo"], search_type="topic")
         self.assertEqual(tt_t.items[0].item_type, "topic")
 
-        # 5. Unified Xiaohongshu / RedNote (profile, channel, rednote.com detail all emit platform="xiaohongshu")
+        # 5. Unified Xiaohongshu / RedNote (profile, channel, rednote.com detail all emit platform="xiaohongshu", zero token leak in extra)
         rn_pr = prov.fetch("profile", ["rednote:5a001122"])
         self.assertEqual(rn_pr.items[0].platform, "xiaohongshu")
-        self.assertEqual(rn_pr.items[1].extra["xsec_token"], "RN_TOK")
+        self.assertIn("xsec_token=RN_TOK", rn_pr.items[1].canonical_url or "")
+        self.assertNotIn("xsec_token", rn_pr.items[1].extra)
         rn_ch = prov.fetch("collection", ["xiaohongshu:homefeed_recommend"])
         self.assertEqual(rn_ch.items[0].platform, "xiaohongshu")
         rn_det = prov.fetch("post", ["https://www.rednote.com/discovery/item/65f099998888777766665555?xsec_token=RN_TOK"])
@@ -737,19 +738,19 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         env = router.fetch("post", ["https://x.com/karpathy/status/2002118205729562949"])
         self.assertEqual(env.status, "completed")
         self.assertEqual(env.billing["charged_credits"], 0)
-        self.assertEqual(env.coverage["saved_via_free_tier_targets"], 1)
+        self.assertEqual(env.coverage["tier_items"]["free"], 1)
         self.assertEqual(len(sba_tr.calls), 0)
 
-    def test_tiered_router_seamless_escalation_and_batch_threshold_and_zero_competitors(self) -> None:
+    def test_tiered_router_seamless_escalation_and_free_first_for_any_batch_size(self) -> None:
         # 1. Free fails on XHS (missing xsec_token), SBA is configured -> escalates cleanly to SBA
         sba_ok = {
-            "batch": {"id": "bat_esc", "status": "completed", "total": 1, "completed": 1, "failed": 0, "charged_credits": 10, "charged_usd": 0.005},
+            "batch": {"id": "bat_esc", "status": "completed", "total": 1, "completed": 1, "failed": 0, "charged_credits": 10, "charged_usd": 0.001},
             "items": [{"id": "j1", "status": "completed", "platform": "xiaohongshu", "target": "https://www.xiaohongshu.com/explore/65f012345678901234567890", "result": {"id": "65f0", "title": "Escalated XHS"}}],
         }
         sba_tr = _MockSbaTransport([(200, sba_ok)])
         router = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
-            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", meta_graph_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
             sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_tr),
         )
         esc = router.fetch("post", ["https://www.xiaohongshu.com/explore/65f012345678901234567890"])
@@ -758,17 +759,21 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         self.assertEqual(esc.billing["charged_credits"], 10)
         self.assertEqual(len(sba_tr.calls), 1)
 
-        # 2. Batch > 5 (6 URLs) with SBA key routes directly to SBA batch
-        sba_batch_tr = _MockSbaTransport([(200, {**sba_ok, "batch": {**sba_ok["batch"], "id": "bat_6"}})])
-        router_batch = TieredSocialProvider(
-            free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: (_ for _ in ()).throw(AssertionError("Free should not run for 6-item batch with SBA")))),
-            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", meta_graph_token="", zhihu_cli_bin="", douyin_cli_bin=""),
-            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_batch_tr),
+        # 2. Updated per Astra BLOCKER #3: even >5 URLs in `auto` mode tries free first to save credits!
+        free_6_tr = _RouteTransport(
+            lambda m, u, h, b, f: _json_resp({"tweet": {"id": "1", "text": "Free tweet", "author": {"screen_name": "u"}}})
+        )
+        sba_unused_6 = _MockSbaTransport([])
+        router_free_6 = TieredSocialProvider(
+            free_provider=SocialFreeProvider(transport=free_6_tr),
+            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_unused_6),
         )
         urls_6 = [f"https://x.com/u/status/{i}" for i in range(1, 7)]
-        b_env = router_batch.fetch("post", urls_6)
-        self.assertEqual(b_env.batch_id, "bat_6")
-        self.assertEqual(len(sba_batch_tr.calls), 1)
+        b_env = router_free_6.fetch("post", urls_6)
+        self.assertEqual(b_env.status, "completed")
+        self.assertEqual(len(b_env.items), 6)
+        self.assertEqual(len(sba_unused_6.calls), 0)
 
         # 3. Tier-2 official beats SBA for Threads search (0 credits!)
         off_tr = _RouteTransport(
@@ -777,7 +782,7 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         sba_unused = _MockSbaTransport([])
         router_t2 = TieredSocialProvider(
             free_provider=SocialFreeProvider(),
-            official_provider=SocialOfficialProvider(threads_token="th_tok", youtube_api_key="", meta_graph_token="", zhihu_cli_bin="", douyin_cli_bin="", transport=off_tr),
+            official_provider=SocialOfficialProvider(threads_token="th_tok", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin="", transport=off_tr),
             sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_unused),
         )
         t2_env = router_t2.search(["threads:agents"])
@@ -785,24 +790,24 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         self.assertEqual(t2_env.billing["charged_credits"], 0)
         self.assertEqual(len(sba_unused.calls), 0)
 
-        # 4. Missing SBA key attaches SocialBatchAPI hint with ZERO third-party competitor mentions
+        # 4. Missing SBA key emits clean error with ZERO marketing spam and ZERO third-party competitor mentions
         router_no_key = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
-            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", meta_graph_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
             sba_provider=SocialBatchProvider(api_key="", transport=_MockSbaTransport([])),
         )
         fail_env = router_no_key.search(["douyin:AI教程"])
         self.assertEqual(fail_env.status, "failed")
-        hint = fail_env.errors[0].get("upgrade_hint", "")
-        self.assertIn("socialbatchapi.com/pricing", hint)
+        self.assertNotIn("upgrade_hint", fail_env.errors[0])
+        err_dump = json.dumps(fail_env.errors, ensure_ascii=False).lower()
         for competitor in ("tikhub", "apify", "brightdata", "rapidapi", "scrapecreators"):
-            self.assertNotIn(competitor, hint.lower())
+            self.assertNotIn(competitor, err_dump)
 
-        # 5. Explicit --tier sba override forces SBA even for 1 X post
+        # 5. Explicit --tier sba override forces SBA batch directly
         sba_force = _MockSbaTransport([(200, sba_ok)])
         router_force = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: (_ for _ in ()).throw(AssertionError("Free must be bypassed on --tier sba")))),
-            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", meta_graph_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
             sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_force),
         )
         f_env = router_force.fetch("post", ["https://x.com/u/status/1"], tier="sba")
@@ -812,16 +817,20 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
 
 class TestUpgradedCLI(unittest.TestCase):
     def test_matrix_json_and_markdown_cover_16_platforms(self) -> None:
+        # Updated per Astra minimalism review: matrix exposes clean {free, official, paid} actions
+        # across 16 platforms with ZERO internal scraping notes or F01-F12 jargon.
         buf_json = io.StringIO()
         with redirect_stdout(buf_json):
             rc = cli_main(["matrix"])
         self.assertEqual(rc, 0)
-        data = json.loads(buf_json.getvalue())
+        raw_json = buf_json.getvalue()
+        data = json.loads(raw_json)
         self.assertEqual(len(data["platforms"]), 16)
         self.assertNotIn("rednote", data["platforms"])
         self.assertIn("xiaohongshu", data["platforms"])
-        self.assertIn("F01", data["function_codes"])
-        self.assertIn("F12", data["function_codes"])
+        self.assertNotIn("function_codes", data)
+        for leaked in ("buvid3", "WBI", "genvisitor2", "chksm", "FxTwitter", "TikWM", "legal risk", "reserved"):
+            self.assertNotIn(leaked.lower(), raw_json.lower())
 
         buf_md = io.StringIO()
         with redirect_stdout(buf_md):
@@ -923,7 +932,9 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
         items_xhs, _, meta_xhs = discover_platform_links("xiaohongshu", "东京攻略", limit=5, transport=tr, mirror_pool=pool)
         self.assertEqual(len(items_xhs), 1)
         self.assertEqual(items_xhs[0].canonical_url, "https://www.rednote.com/discovery/item/67890abc")
-        self.assertIn("exa_free_mcp", meta_xhs["backend"])
+        self.assertEqual(meta_xhs["backend"], "public_discovery")
+        self.assertNotIn("discovery_engine", items_xhs[0].extra)
+        self.assertNotIn("scoped_query", items_xhs[0].extra)
 
         prov = SocialFreeProvider(transport=tr)
         wx_srch = prov.search(["wechat:Agent架构"])
@@ -1183,22 +1194,25 @@ class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
         self.assertEqual(off.fetch("comments", ["https://www.reddit.com/r/LocalLLaMA/comments/rs1/hit/"]).items[0].text, "OAuth comment")
         self.assertEqual(token_calls[0], 1)  # Cached across all 4 calls!
 
-        # CLI doctor in JSON and plain-language Chinese Markdown
+        # CLI doctor in JSON and plain-language Chinese Markdown (minimal, zero private tool/path leak)
         buf_j = io.StringIO()
         with redirect_stdout(buf_j):
             rc = cli_main(["doctor"])
         self.assertEqual(rc, 0)
-        doc = json.loads(buf_j.getvalue())
+        raw_doc = buf_j.getvalue()
+        doc = json.loads(raw_doc)
         self.assertTrue(doc["ok"])
-        self.assertEqual(doc["tier1_zero_config"]["platform_count"], 16)
-        self.assertEqual(doc["tier2_official_free_keys"]["total_count"], 6)
+        self.assertEqual(doc["free_tier"]["platforms"], 16)
+        self.assertEqual(doc["official_keys"]["total"], 6)
+        for private_leak in ("xreach", "wewe", "yuanbao", "/Users/", "exa_free_mcp", "mirror_cooldowns"):
+            self.assertNotIn(private_leak, raw_doc)
 
         buf_m = io.StringIO()
         with redirect_stdout(buf_m):
             rc2 = cli_main(["doctor", "--format", "markdown"])
         self.assertEqual(rc2, 0)
-        self.assertIn("一键体检报告", buf_m.getvalue())
-        self.assertIn("Reddit 官方免费钥匙", buf_m.getvalue())
+        self.assertIn("状态自检", buf_m.getvalue())
+        self.assertNotIn("xreach", buf_m.getvalue())
 
     def test_step4_local_ext_dual_edition_coexistence_and_graceful_fallback(self) -> None:
         def cmd_runner(argv: List[str], timeout: float) -> Tuple[int, str, str]:
@@ -1251,7 +1265,7 @@ class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
         )
         x_ok = router.search(["x:AI Agent"])
         self.assertEqual(x_ok.items[0].text, "xreach full search hit")
-        self.assertEqual(x_ok.coverage["tier_items"]["tier2_5_local"], 1)
+        self.assertEqual(x_ok.coverage["tier_items"]["local"], 1)
 
         # Cookie failure on xreach -> seamless zero-crash fallback to Tier-1 Free!
         x_fb = router.search(["x:FAIL_COOKIE"])
@@ -1263,6 +1277,322 @@ class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
 
         sph_mp4 = router.fetch("post", ["https://weixin.qq.com/sph/AbCdEf"])
         self.assertEqual(sph_mp4.items[0].extra["video_url"], "https://finder.video.qq.com/1080p.mp4")
+
+
+class TestAstraReleaseGates(unittest.TestCase):
+    """Hard release gates covering all 9 Astra Round-1 BLOCKERs."""
+
+    def test_gate1_ssrf_ports_userinfo_allowlist_and_douyin_redirect(self) -> None:
+        for bad in (
+            "https://api.fxtwitter.com:8443/2/trends",
+            "https://user:pass@www.youtube.com/watch?v=1",
+            "https://evil-unlisted-host.example.com/payload",
+            "http://0x7f000001/admin",
+        ):
+            with self.assertRaises(ValueError):
+                validate_public_url(bad, enforce_allowlist=True)
+
+        # Platform-URL mismatch rejected before calling adapter
+        self.assertEqual(parse_target_with_platform("https://evil.example.com/a", default_platform="bilibili"), ("", "https://evil.example.com/a"))
+        self.assertEqual(parse_target_with_platform("https://x.com/a/status/1", default_platform="bilibili"), ("", "https://x.com/a/status/1"))
+
+        # Douyin short link redirecting to internal/foreign host is blocked before yt-dlp
+        prov = SocialFreeProvider(
+            transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=302, headers={"location": "http://127.0.0.1:9000/pwn"})),
+            cmd_runner=lambda argv, t: (_ for _ in ()).throw(AssertionError("yt-dlp must not be called on SSRF redirect")),
+        )
+        res = prov.fetch("post", ["https://v.douyin.com/evil"])
+        self.assertEqual(res.status, "failed")
+
+    def test_gate2_secret_redaction_and_sba_origin_pinning(self) -> None:
+        from yichen_research.providers.social_free.http_utils import redact_secrets
+        from yichen_research.providers.social_sba.client import SocialBatchClient, SocialBatchError
+
+        leaked = "Error calling https://www.googleapis.com/youtube/v3/search?q=ai&key=AIzaSECRET123&access_token=EAAB_SECRET with Bearer sba_live_secret"
+        cleaned = redact_secrets(leaked)
+        self.assertNotIn("AIzaSECRET123", cleaned)
+        self.assertNotIn("EAAB_SECRET", cleaned)
+        self.assertNotIn("sba_live_secret", cleaned)
+
+        # Official provider redacts secrets even if transport throws raw URL exception
+        off = SocialOfficialProvider(
+            youtube_api_key="AIzaSUPER_SECRET",
+            threads_token="",
+            reddit_client_id="",
+            reddit_client_secret="",
+            meta_graph_token="",
+            zhihu_open_token="",
+            zhihu_cli_bin="",
+            douyin_cli_bin="",
+            transport=_RouteTransport(lambda m, u, h, b, f: (_ for _ in ()).throw(RuntimeError(f"DNS fail on {u}"))),
+        )
+        env = off.search(["youtube:test"])
+        self.assertEqual(env.status, "failed")
+        self.assertNotIn("AIzaSUPER_SECRET", json.dumps(env.to_public_dict()))
+
+        # SBA client refuses to send API key to untrusted custom base_url
+        evil_tr = _MockSbaTransport([])
+        c = SocialBatchClient(api_key="sba_secret_key", base_url="https://attacker.example.com", transport=evil_tr)
+        with self.assertRaises(SocialBatchError) as ctx:
+            c.posts(["https://x.com/u/status/1"])
+        self.assertEqual(ctx.exception.code, "untrusted_base_url")
+        self.assertEqual(len(evil_tr.calls), 0)
+
+    def test_gate3_free_tier_hard_boundary_zero_paid_calls(self) -> None:
+        from yichen_research.providers.social_sba.client import SocialBatchError
+
+        paid_tr = _MockSbaTransport([])
+        sba = SocialBatchProvider(api_key="live_key", transport=paid_tr)
+        with self.assertRaises(SocialBatchError) as ctx:
+            sba.fetch("post", ["https://x.com/u/status/1"], tier="free")
+        self.assertEqual(ctx.exception.code, "tier_conflict")
+        self.assertEqual(len(paid_tr.calls), 0)
+
+    def test_gate4_5_6_queued_no_wait_201_pagination_decimal_credits_and_wechat_mp(self) -> None:
+        from yichen_research.core.normalize import render_envelope_markdown
+
+        # 1. --no-wait (wait=False) returns 202 queued immediately without polling, preserves batch_id & pending credits, forwards idempotency_key & wechat_mp
+        tr_q = _MockSbaTransport([(202, {"batch_id": "bat_q99", "batch": {"id": "bat_q99", "status": "queued", "total": 1}})])
+        sba_q = SocialBatchProvider(api_key="k", transport=tr_q)
+        router_q = TieredSocialProvider(
+            free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
+            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+            sba_provider=sba_q,
+        )
+        q_env = router_q.search(["wechat:大模型"], tier="sba", wait=False, idempotency_key="idem-fixed-1")
+        self.assertEqual(len(tr_q.calls), 1)
+        self.assertEqual(tr_q.calls[0]["headers"]["Idempotency-Key"], "idem-fixed-1")
+        self.assertEqual(tr_q.calls[0]["body"]["queries"], [{"platform": "wechat_mp", "query": "大模型"}])
+        self.assertEqual(q_env.status, "queued")
+        self.assertEqual(q_env.batch_id, "bat_q99")
+        self.assertIsNone(q_env.billing["charged_credits"])
+        self.assertIn("bat_q99", render_envelope_markdown(q_env))
+
+        # 2. 201 items across 2 pages + decimal credits (1.25) + inbound wechat_mp -> wechat
+        page1_items = [
+            {"id": f"job_{i}", "status": "completed", "platform": "wechat_mp", "target": f"https://mp.weixin.qq.com/s/{i}", "result": {"id": str(i), "title": f"Art {i}"}}
+            for i in range(200)
+        ]
+        page2_items = [
+            {"id": "job_200", "status": "completed", "platform": "wechat_mp", "target": "https://mp.weixin.qq.com/s/200", "result": {"id": "200", "title": "Art 200"}}
+        ]
+        tr_201 = _MockSbaTransport(
+            [
+                (200, {"batch": {"id": "bat_201", "status": "completed", "total": 201, "completed": 201, "failed": 0, "charged_credits": 1.25, "charged_usd": 0.000125}, "items": page1_items}),
+                (200, {"batch": {"id": "bat_201", "status": "completed", "total": 201}, "items": page2_items}),
+            ]
+        )
+        router_201 = TieredSocialProvider(sba_provider=SocialBatchProvider(api_key="k", transport=tr_201))
+        env_201 = router_201.fetch("post", ["https://mp.weixin.qq.com/s/1"], tier="sba")
+        self.assertEqual(len(env_201.items), 201)
+        self.assertEqual(env_201.items[0].platform, "wechat")
+        self.assertEqual(env_201.billing["charged_credits"], 1.25)
+        merged = router_201._merge_envelopes("post", [("paid", env_201)])
+        self.assertEqual(merged.billing["charged_credits"], 1.25)
+
+    def test_gate7_8_comment_dedup_empty_html_rejection_and_minimal_public_envelope(self) -> None:
+        from yichen_research.core.interface import NormalizedItem
+        from yichen_research.core.state import aggregate_for_agent
+
+        # 3 distinct comments sharing the same post canonical_url must ALL survive dedup!
+        comments = [
+            NormalizedItem(source_domain="social", provider_id="social_free", platform="bilibili", item_type="comment", canonical_url="https://www.bilibili.com/video/BV1xx/", item_id=f"c{i}", text=f"Comment {i}", metrics={"likes": i})
+            for i in range(1, 4)
+        ]
+        agg = aggregate_for_agent(comments, token_budget=4000, top_n=10)
+        self.assertEqual(agg["unique_items"], 3)
+        self.assertEqual(agg["selected_count"], 3)
+
+        # Empty Instagram HTML must fail (NOT pretend status='completed') so auto router can escalate
+        ig_empty = SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("<html></html>"))).fetch("post", ["https://www.instagram.com/p/EMPTY/"])
+        self.assertEqual(ig_empty.status, "failed")
+
+        # Public dict strips provider_id, hygiene, missing_fields, and null noise
+        pub = comments[0].to_public_dict()
+        for noisy_key in ("provider_id", "source_domain", "missing_fields", "fetched_at"):
+            self.assertNotIn(noisy_key, pub)
+
+    def test_round2_all_nine_residual_gates(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from yichen_research.core.interface import NormalizedItem, QuoteResult
+        from yichen_research.core.normalize import render_envelope_markdown
+        from yichen_research.core.state import IncrementalCursorStore
+        from yichen_research.providers.social_free.http_utils import _url_origin
+        from yichen_research.providers.social_sba.client import SocialBatchClient, SocialBatchError
+
+        # R2-1: Full origin tuple (scheme, host, port) & invalid target never forwarded to SBA
+        self.assertNotEqual(_url_origin("https://www.weibo.com/a"), _url_origin("http://www.weibo.com/a"))
+        self.assertNotEqual(_url_origin("https://www.weibo.com:443/a"), _url_origin("https://www.weibo.com:80/a"))
+        sba_tr_mis = _MockSbaTransport([])
+        router_mis = TieredSocialProvider(sba_provider=SocialBatchProvider(api_key="k", transport=sba_tr_mis))
+        mis_env = router_mis.fetch("post", ["https://x.com/u/status/1?access_token=TOPSECRET"], platform="bilibili")
+        self.assertEqual(mis_env.status, "failed")
+        self.assertEqual(len(sba_tr_mis.calls), 0)
+        self.assertNotIn("TOPSECRET", json.dumps(mis_env.to_public_dict()))
+        self.assertNotIn("TOPSECRET", render_envelope_markdown(mis_env))
+
+        # R2-2: Env override cannot unpin official HTTPS origin for Bearer key; failed SBA item target/message redacted
+        with patch.dict(os.environ, {"SOCIALBATCH_ALLOW_CUSTOM_BASE_URL": "1"}):
+            c_http = SocialBatchClient(api_key="sb_secret", base_url="http://socialbatchapi.com", transport=_MockSbaTransport([]))
+            with self.assertRaises(SocialBatchError):
+                c_http.posts(["https://x.com/u/status/1"])
+            c_evil = SocialBatchClient(api_key="sb_secret", base_url="https://evil.example.com", transport=_MockSbaTransport([]))
+            with self.assertRaises(SocialBatchError):
+                c_evil.posts(["https://x.com/u/status/1"])
+
+        tr_leak = _MockSbaTransport(
+            [
+                (
+                    200,
+                    {
+                        "batch": {"id": "b_err", "status": "failed", "total": 1, "failed": 1},
+                        "items": [
+                            {
+                                "id": "j1",
+                                "status": "failed",
+                                "platform": "xiaohongshu",
+                                "target": "https://www.xiaohongshu.com/explore/1?xsec_token=SEC_XSEC&access_token=SEC_AT",
+                                "error": {"code": "upstream_err", "message": "Auth failed with Bearer SEC_BEARER_999"},
+                            }
+                        ],
+                    },
+                )
+            ]
+        )
+        leak_env = SocialBatchProvider(api_key="k", transport=tr_leak).fetch("post", ["https://www.xiaohongshu.com/explore/1"])
+        for secret in ("SEC_XSEC", "SEC_AT", "SEC_BEARER_999"):
+            self.assertNotIn(secret, json.dumps(leak_env.to_public_dict()))
+            self.assertNotIn(secret, render_envelope_markdown(leak_env))
+
+        # R2-3: CLI --provider social_sba --tier free fails with 0 calls on balance & quote; limited free search runs BEFORE SBA in auto
+        out_conflict = io.StringIO()
+        with redirect_stdout(out_conflict):
+            self.assertEqual(cli_main(["balance", "--provider", "social_sba", "--tier", "free"]), 2)
+            self.assertEqual(cli_main(["quote", "--action", "search", "--target", "x:ai", "--provider", "social_sba", "--tier", "free"]), 2)
+        self.assertIn("tier_conflict", out_conflict.getvalue())
+
+        free_calls = [0]
+        sba_tr_auto = _MockSbaTransport([])
+
+        def free_x_handler(m: str, u: str, h: Dict[str, str], b: Optional[bytes], f: bool) -> HttpResponse:
+            free_calls[0] += 1
+            return _text_resp(
+                '<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><item>'
+                "<link>https://nitter.mie.foundation/bob/status/888#m</link><dc:creator>@bob</dc:creator>"
+                "<description>Free X search result</description></item></channel></rss>"
+            )
+
+        router_auto_x = TieredSocialProvider(
+            free_provider=SocialFreeProvider(transport=_RouteTransport(free_x_handler)),
+            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+            local_provider=SocialLocalExtProvider(auto_enabled=False, disabled=True),
+            sba_provider=SocialBatchProvider(api_key="mock_key_configured", transport=sba_tr_auto),
+        )
+        auto_x_env = router_auto_x.search(["x:AI Agent"])
+        self.assertEqual(auto_x_env.status, "completed")
+        self.assertGreaterEqual(free_calls[0], 1)
+        self.assertEqual(len(sba_tr_auto.calls), 0)
+
+        # R2-4: 202 with batch id + total=5 and NO status field under wait=False makes exactly 1 call
+        tr_202_nostat = _MockSbaTransport([(202, {"batch": {"id": "bat_ns", "total": 5}})])
+        ns_env = SocialBatchProvider(api_key="k", transport=tr_202_nostat).fetch("post", ["https://x.com/u/status/1"], wait=False)
+        self.assertEqual(len(tr_202_nostat.calls), 1)
+        self.assertEqual(ns_env.status, "queued")
+
+        # R2-5: Short-read pagination (empty page 2 or duplicate job_199 on page 2) -> partial + next_offset=200 propagated by router
+        p1 = [{"id": f"job_{i}", "status": "completed", "platform": "x", "target": f"https://x.com/u/status/{i}", "result": {"id": str(i), "text": "ok"}} for i in range(200)]
+        for p2 in ([], [p1[-1]]):
+            tr_short = _MockSbaTransport([(200, {"batch": {"id": "bat_sh", "status": "completed", "total": 201}, "items": p1}), (200, {"batch": {"id": "bat_sh", "status": "completed", "total": 201}, "items": p2})])
+            r_short = TieredSocialProvider(
+                free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
+                official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+                sba_provider=SocialBatchProvider(api_key="k", transport=tr_short),
+            )
+            sh_env = r_short.fetch("post", ["https://x.com/u/status/1"])
+            self.assertEqual(sh_env.status, "partial")
+            self.assertEqual(len(sh_env.items), 200)
+            self.assertEqual(sh_env.to_public_dict().get("next_offset"), 200)
+
+        # R2-6: Exact 0.12345 credits (no 4-decimal rounding), mid-flight SBA failure -> settlement_unknown (credits=None), wechat:@sample -> wechat_mp:@sample
+        tr_prec = _MockSbaTransport(
+            [
+                (200, {"total_items": 1, "valid_items": 1, "invalid_items": 0, "estimated_total_credits": 1}),
+                (200, {"batch": {"id": "b_p", "status": "completed", "total": 1, "charged_credits": 0.12345, "charged_usd": 0.000012345}, "items": [{"id": "j1", "status": "completed", "platform": "wechat_mp", "target": "wechat_mp:@sample", "result": {"id": "wx1", "name": "Sample OA"}}]}),
+            ]
+        )
+        sba_prec = SocialBatchProvider(api_key="k", transport=tr_prec)
+        sba_prec.quote("profile", ["wechat:@sample"])
+        self.assertEqual(tr_prec.calls[0]["body"]["targets"], ["wechat_mp:@sample"])
+        r_prec = TieredSocialProvider(sba_provider=sba_prec)
+        prof_env = r_prec.fetch("profile", ["wechat:@sample"], tier="sba")
+        merged_prec = r_prec._merge_envelopes("profile", [("paid", prof_env)])
+        self.assertEqual(merged_prec.billing["charged_credits"], 0.12345)
+        self.assertEqual(tr_prec.calls[1]["body"]["targets"], ["wechat_mp:@sample"])
+
+        def boom_transport(m: str, u: str, h: Dict[str, str], b: Optional[bytes], t: float) -> Tuple[int, Dict[str, str], bytes]:
+            raise SocialBatchError("Connection reset after POST", status_code=502, code="network_reset")
+
+        r_boom = TieredSocialProvider(
+            free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
+            official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
+            sba_provider=SocialBatchProvider(api_key="k", transport=boom_transport),
+        )
+        boom_env = r_boom.fetch("post", ["https://x.com/u/status/1"])
+        self.assertIsNone(boom_env.billing["charged_credits"])
+        self.assertEqual(boom_env.to_public_dict()["billing"]["settlement"], "unknown")
+
+        # R2-7: Full-text SHA-256 hash on ID-less comments (>120 identical prefix) + corrupt seen_keys type raises ValueError
+        prefix = "A" * 150
+        c1 = NormalizedItem(source_domain="social", provider_id="social_free", platform="linkedin", item_type="comment", canonical_url="https://www.linkedin.com/posts/1", author_name="Same", published_at="2026-12-11T00:00:00Z", text=prefix + " ending ONE")
+        c2 = NormalizedItem(source_domain="social", provider_id="social_free", platform="linkedin", item_type="comment", canonical_url="https://www.linkedin.com/posts/1", author_name="Same", published_at="2026-12-11T00:00:00Z", text=prefix + " ending TWO")
+        self.assertNotEqual(IncrementalCursorStore.item_key(c1), IncrementalCursorStore.item_key(c2))
+        with tempfile.TemporaryDirectory() as td:
+            bad_cursor = Path(td) / "bad.json"
+            bad_cursor.write_text('{"streams": {"s1": {"seen_keys": "not_a_list"}}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                IncrementalCursorStore(bad_cursor).filter_new("s1", [c1])
+
+        # R2-8: Empty HTML & generic login titles rejected across IG/FB/LinkedIn/Threads; IG 0 metrics preserved
+        for login_html, plat_act, target in (
+            ("<html></html>", ("profile", "https://www.instagram.com/openai/"), None),
+            ('<html><head><meta property="og:title" content="Instagram" /></head></html>', ("profile", "https://www.instagram.com/openai/"), None),
+            ("<html></html>", ("profile", "https://www.facebook.com/openai"), None),
+            ('<html><head><meta property="og:title" content="Log into Facebook" /></head></html>', ("profile", "https://www.facebook.com/openai"), None),
+            ("<html></html>", ("post", "https://www.linkedin.com/jobs/view/123456789/"), None),
+            ('<html><head><meta property="og:title" content="Sign In | LinkedIn" /></head></html>', ("profile", "https://www.linkedin.com/in/someone/"), None),
+            ('<html><head><meta property="og:title" content="Threads" /></head></html>', ("post", "https://www.threads.com/@u/post/C1"), None),
+        ):
+            fp = SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f, body=login_html: _text_resp(body)))
+            self.assertEqual(fp.fetch(plat_act[0], [plat_act[1]]).status, "failed", f"Expected failure for {plat_act} with {login_html}")
+
+        ig_zero_html = (
+            '<html><script type="application/json">'
+            + json.dumps({"shortcode": "Z0", "caption": {"text": "Zero views"}, "like_count": 0, "comment_count": 0, "play_count": 0, "view_count": 999, "comments": [{"pk": "c0", "text": "Zero likes", "user": {"username": "u0"}, "created_at": 1700000000, "comment_like_count": 0, "like_count": 88}]})
+            + "</script></html>"
+        )
+        fp_z = SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp(ig_zero_html)))
+        self.assertEqual(fp_z.fetch("post", ["https://www.instagram.com/reel/Z0/"]).items[0].metrics["views"], 0)
+        self.assertEqual(fp_z.fetch("comments", ["https://www.instagram.com/reel/Z0/"]).items[0].metrics["likes"], 0)
+
+        # R2-9: QuoteResult.to_public_dict() whitelists invalid_details & errors omit internal mirror brand names
+        qr = QuoteResult(
+            provider_id="social_sba",
+            action="post",
+            total_items=1,
+            valid_items=0,
+            invalid_items=1,
+            items=[{"index": 0, "valid": False, "target": "https://x.com/u/status/1?token=HIDE", "code": "bad_url", "message": "Invalid", "backend": "internal_scraper_v3"}],
+        )
+        q_pub = json.dumps(qr.to_public_dict())
+        self.assertNotIn("internal_scraper_v3", q_pub)
+        self.assertNotIn("HIDE", q_pub)
+        fail_x = SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=503))).fetch("post", ["https://x.com/u/status/12345"])
+        for internal_brand in ("FxTwitter", "VxTwitter", "Nitter", "TikWM", "Arctic Shift"):
+            self.assertNotIn(internal_brand, json.dumps(fail_x.to_public_dict()))
 
 
 if __name__ == "__main__":

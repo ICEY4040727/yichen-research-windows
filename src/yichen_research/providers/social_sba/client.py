@@ -16,8 +16,16 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
+from ..social_free.http_utils import MAX_HTTP_BYTES, redact_secrets, safe_url_for_log, validate_public_url
+
+
 DEFAULT_BASE_URL = "https://socialbatchapi.com"
-DEFAULT_USER_AGENT = "yichen-research-skill/0.1.0"
+DEFAULT_USER_AGENT = "yichen-research-skill/0.2.0"
+
+
+class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
 
 
 class SocialBatchError(RuntimeError):
@@ -51,13 +59,18 @@ def _default_transport(
     timeout: float,
 ) -> Tuple[int, Dict[str, str], bytes]:
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    opener = urllib.request.build_opener(_NoAuthRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, dict(resp.headers.items()), resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_HTTP_BYTES + 1)
+            if len(raw) > MAX_HTTP_BYTES:
+                raise SocialBatchError("Response exceeded size limit", status_code=502, code="response_too_large")
+            return resp.status, dict(resp.headers.items()), raw
     except urllib.error.HTTPError as exc:
-        return exc.code, dict(exc.headers.items()) if exc.headers else {}, exc.read()
+        raw = exc.read(MAX_HTTP_BYTES) if exc.fp else b""
+        return exc.code, dict(exc.headers.items()) if exc.headers else {}, raw
     except urllib.error.URLError as exc:
-        raise SocialBatchError(f"Network error contacting SocialBatchAPI: {exc.reason}") from exc
+        raise SocialBatchError(f"Network error contacting {safe_url_for_log(url)}: {redact_secrets(exc.reason)}") from exc
 
 
 class SocialBatchClient:
@@ -93,10 +106,22 @@ class SocialBatchClient:
         if require_auth and not self.api_key:
             raise SocialBatchError(
                 "SOCIALBATCH_API_KEY is not set. Run a zero-cost `quote` or `preview` first, "
-                "or get a free signup-bonus key at https://socialbatchapi.com/pricing",
+                "or get an API key at https://socialbatchapi.com/pricing",
                 status_code=401,
                 code="missing_api_key",
             )
+        if not self.base_url.startswith("https://"):
+            raise SocialBatchError("SocialBatchAPI base URL must use https://", status_code=400, code="insecure_base_url")
+        if require_auth and self.api_key and self.base_url != DEFAULT_BASE_URL:
+            raise SocialBatchError(
+                "Refusing to send SOCIALBATCH_API_KEY to a non-official SocialBatchAPI origin.",
+                status_code=400,
+                code="untrusted_base_url",
+            )
+        try:
+            validate_public_url(self.base_url, enforce_allowlist=True, check_dns=(self._transport is _default_transport))
+        except Exception as exc:
+            raise SocialBatchError(f"Blocked untrusted base URL: {redact_secrets(exc)}", status_code=400, code="untrusted_base_url") from exc
 
         url = f"{self.base_url}{path}"
         if params:
@@ -120,10 +145,16 @@ class SocialBatchClient:
 
         status, _, raw_bytes = self._transport(method, url, headers, body_bytes, self.timeout)
         text = raw_bytes.decode("utf-8", errors="replace").strip()
+        if 300 <= status < 400:
+            raise SocialBatchError(f"Unexpected redirect HTTP {status} from SocialBatchAPI", status_code=status, code="unexpected_redirect")
         try:
             parsed: Dict[str, Any] = json.loads(text) if text else {}
-        except json.JSONDecodeError:
-            parsed = {"raw_text": text}
+        except json.JSONDecodeError as exc:
+            if status < 400:
+                raise SocialBatchError("SocialBatchAPI returned non-JSON response", status_code=502, code="invalid_json") from exc
+            parsed = {"raw_text": text[:200]}
+        if not isinstance(parsed, dict):
+            raise SocialBatchError("SocialBatchAPI returned invalid JSON payload", status_code=502, code="invalid_json")
 
         if status >= 400:
             err_obj = parsed.get("detail") if isinstance(parsed.get("detail"), dict) else parsed
@@ -336,9 +367,64 @@ class SocialBatchClient:
         _, data = self._request("GET", f"/v1/batches/{batch_id}", params=params, require_auth=True)
         return data
 
-    def get_job(self, job_id: str) -> Dict[str, Any]:
-        _, data = self._request("GET", f"/v1/jobs/{job_id}", require_auth=True)
-        return data
+    def get_all_batch_items(
+        self,
+        initial_payload: Dict[str, Any],
+        *,
+        batch_id: Optional[str] = None,
+        page_size: int = 200,
+    ) -> Dict[str, Any]:
+        """Fetch remaining pages when a completed/partial batch has more than 200 items."""
+        batch = initial_payload.get("batch") or {}
+        bid = batch_id or batch.get("id") or initial_payload.get("batch_id")
+        raw_items = list(initial_payload.get("items") or [])
+        total = int(batch.get("total") or len(raw_items))
+        state = str(batch.get("status") or "").lower()
+        if not bid or total <= len(raw_items) or state in {"queued", "processing"}:
+            return initial_payload
+
+        seen_ids = {str(it.get("id")) for it in raw_items if isinstance(it, dict) and it.get("id")}
+        merged_items: List[Any] = list(raw_items)
+        offset = len(raw_items)
+        while offset < total:
+            try:
+                page = self.get_batch(str(bid), limit=page_size, offset=offset)
+            except SocialBatchError as exc:
+                out = dict(initial_payload)
+                out["items"] = merged_items
+                out["_pagination_interrupted_offset"] = len(merged_items)
+                out["_pagination_error"] = redact_secrets(exc)
+                return out
+            page_items = page.get("items") or []
+            if not page_items:
+                out = dict(initial_payload)
+                out["items"] = merged_items
+                out["_pagination_interrupted_offset"] = len(merged_items)
+                out["_pagination_error"] = f"Incomplete batch page: expected {total} items, got {len(merged_items)}"
+                return out
+            added_in_page = 0
+            for it in page_items:
+                jid = str(it.get("id")) if isinstance(it, dict) and it.get("id") else None
+                if jid:
+                    if jid in seen_ids:
+                        continue
+                    seen_ids.add(jid)
+                merged_items.append(it)
+                added_in_page += 1
+            if added_in_page == 0:
+                out = dict(initial_payload)
+                out["items"] = merged_items
+                out["_pagination_interrupted_offset"] = len(merged_items)
+                out["_pagination_error"] = f"Duplicate batch page items at offset {offset}: expected {total}, got {len(merged_items)}"
+                return out
+            offset += len(page_items)
+
+        out = dict(initial_payload)
+        out["items"] = merged_items
+        if len(merged_items) < total:
+            out["_pagination_interrupted_offset"] = len(merged_items)
+            out["_pagination_error"] = f"Incomplete batch items: expected {total}, got {len(merged_items)}"
+        return out
 
     def wait_for_batch(
         self,

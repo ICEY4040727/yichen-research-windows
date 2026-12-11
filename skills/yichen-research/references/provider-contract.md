@@ -6,7 +6,7 @@
 
 | Domain | Status | Provider ID | Notes |
 | --- | --- | --- | --- |
-| `social` | **Active** | `social_sba` | Public social media posts, profiles, comments, transcripts, and cross-platform search via SocialBatchAPI |
+| `social` | **Active** | `social_tiered` | 16-platform free-first social media research (`social_free` -> `social_official` -> `social_sba`) |
 | `web` | Planned | — | Public web search and clean document extraction |
 | `ecommerce` | Planned | — | Marketplace product, price, and review signals |
 | `seo` | Planned | — | SERP rankings, keyword volumes, and domain intel |

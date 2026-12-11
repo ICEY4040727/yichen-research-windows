@@ -1,12 +1,12 @@
 # Recipe: Cross-Platform Social Competitor Teardown
 
-Use this recipe to map a competitor's positioning, breakout content hooks, and audience pain points across public social platforms while staying inside the `400`-credit (`$0.20`) signup bonus.
+Use this recipe to map a competitor's positioning, breakout content hooks, and audience pain points across public social platforms (free-first via `social`).
 
 ## Scope & Budget Guardrails
 
-- Active provider: `social` (`social_sba`)
-- Default page size: `--limit 20` (one page per query/target)
-- Always run `quote` before every paid step; adjust targets if the total approaches your credit budget.
+- Active provider: `social` (free-first; escalates to paid batch only when `SOCIALBATCH_API_KEY` is configured)
+- Default page size: `--limit 20`
+- Run `quote` before paid `--tier sba` steps to inspect exact credit cost.
 
 ## Step 1: Check Platform Availability (0 credits)
 

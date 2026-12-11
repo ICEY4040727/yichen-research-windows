@@ -21,7 +21,7 @@ from .catalog import (
 )
 from .discovery import discover_platform_links
 from .hot import HOT_SUPPORTED_PLATFORMS, fetch_hot
-from .http_utils import CmdRunner, HttpTransport, default_cmd_runner, default_http_transport
+from .http_utils import CmdRunner, HttpTransport, default_cmd_runner, default_http_transport, redact_secrets
 from .platforms_cn import (
     bilibili_comments,
     bilibili_post,
@@ -110,15 +110,24 @@ class SocialFreeProvider(ResearchProvider):
         act = _canonical_action(action)
         return act in cov.tier1_native
 
+    def can_handle_free(self, platform: str, action: str) -> bool:
+        """Return True if Tier-1 supports (platform, action) either natively or via limited public channels."""
+        plat = normalize_platform(platform)
+        cov = PLATFORM_TIER_COVERAGE.get(plat)
+        if cov is None:
+            return False
+        act = _canonical_action(action)
+        return act in cov.tier1_native or act in cov.tier1_limited
+
     def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
         default_platform = normalize_platform(options.get("platform"))
         limit = int(options.get("limit", 20))
         search_type = str(options.get("search_type", "content")).lower()
+        escalate_empty = bool(options.get("_escalate_empty_limited", False))
 
         all_items: List[NormalizedItem] = []
         raw_blobs: List[Any] = []
         errors: List[Dict[str, Any]] = []
-        backends: List[str] = []
 
         for raw_q in queries:
             if isinstance(raw_q, dict):
@@ -132,19 +141,19 @@ class SocialFreeProvider(ResearchProvider):
                 continue
 
             try:
-                items, raw, meta = self._search_one(plat, qtext, limit=limit, search_type=search_type, options=options)
+                items, raw, _meta = self._search_one(plat, qtext, limit=limit, search_type=search_type, options=options)
+                if not items and escalate_empty and not self.can_handle_natively(plat, "search"):
+                    errors.append({"platform": plat, "query": qtext, "code": "empty_limited_result", "message": "No items returned in free tier."})
+                    continue
                 all_items.extend(items)
                 raw_blobs.append(raw)
-                backends.append(f"{plat}:{meta.get('backend', 'free')}")
             except Exception as exc:
-                site_hint = (SITE_QUERY_TEMPLATES.get(plat) or {}).get("default")
                 errors.append(
                     {
                         "platform": plat,
                         "query": qtext,
-                        "code": "tier1_search_unavailable",
-                        "message": str(exc),
-                        "site_query_hint": f"{site_hint} {qtext}".strip() if site_hint else None,
+                        "code": "search_unavailable",
+                        "message": redact_secrets(exc),
                     }
                 )
 
@@ -156,10 +165,8 @@ class SocialFreeProvider(ResearchProvider):
             status=status,
             items=all_items,
             coverage={
-                "tier": "tier1_free",
                 "total_queries": len(queries),
                 "returned_items": len(all_items),
-                "backends": backends,
             },
             billing={"charged_credits": 0, "charged_usd": 0.0},
             hygiene=compute_hygiene_stats(raw_blobs, all_items),
@@ -181,25 +188,25 @@ class SocialFreeProvider(ResearchProvider):
             )
 
         default_platform = normalize_platform(options.get("platform"))
+        escalate_empty = bool(options.get("_escalate_empty_limited", False))
         all_items: List[NormalizedItem] = []
         raw_blobs: List[Any] = []
         errors: List[Dict[str, Any]] = []
-        backends: List[str] = []
 
         for target in targets:
             plat, val = parse_target_with_platform(target, default_platform=default_platform)
-            if not plat and val.startswith(("http://", "https://")):
-                plat = detect_platform_from_url(val)
             if not plat:
-                errors.append({"target": target, "code": "unknown_platform", "message": f"Could not detect platform for target: {target!r}"})
+                errors.append({"target": target, "code": "invalid_target", "message": "Unsupported or mismatched platform target."})
                 continue
             try:
-                items, raw, meta = self._fetch_one(act, plat, val, options=options)
+                items, raw, _meta = self._fetch_one(act, plat, val, options=options)
+                if not items and escalate_empty and not self.can_handle_natively(plat, act):
+                    errors.append({"platform": plat, "target": target, "code": "empty_limited_result", "message": "No items returned in free tier."})
+                    continue
                 all_items.extend(items)
                 raw_blobs.append(raw)
-                backends.append(f"{plat}:{meta.get('backend', 'free')}")
             except Exception as exc:
-                errors.append({"platform": plat, "target": target, "code": "tier1_fetch_failed", "message": str(exc)})
+                errors.append({"platform": plat, "target": target, "code": "fetch_failed", "message": redact_secrets(exc)})
 
         status = "preview" if action == "preview" and all_items and not errors else (
             "completed" if all_items and not errors else ("partial" if all_items else "failed")
@@ -211,12 +218,10 @@ class SocialFreeProvider(ResearchProvider):
             status=status,
             items=all_items,
             coverage={
-                "tier": "tier1_free",
                 "total_targets": len(targets),
                 "completed_targets": len(targets) - len(errors),
                 "failed_targets": len(errors),
                 "returned_items": len(all_items),
-                "backends": backends,
             },
             billing={"charged_credits": 0, "charged_usd": 0.0},
             hygiene=compute_hygiene_stats(raw_blobs, all_items),
@@ -352,19 +357,19 @@ class SocialFreeProvider(ResearchProvider):
 
         if action == "profile":
             if platform == "bilibili":
-                return bilibili_profile(value, limit=limit, transport=self.transport)
+                return bilibili_profile(value, include_posts=include_posts, limit=limit, transport=self.transport)
             if platform == "weibo":
                 return weibo_profile(value, transport=self.transport)
             if platform == "zhihu":
-                return zhihu_profile(value, limit=limit, transport=self.transport)
+                return zhihu_profile(value, include_posts=include_posts, limit=limit, transport=self.transport)
             if platform == "xiaohongshu":
-                return xiaohongshu_profile(value, limit=limit, transport=self.transport)
+                return xiaohongshu_profile(value, include_posts=include_posts, limit=limit, transport=self.transport)
             if platform == "kuaishou":
                 return kuaishou_live(value, transport=self.transport)
             if platform == "youtube":
-                return youtube_profile_or_collection(value, limit=limit, feed_kind=str(options.get("feed_kind", "all")), transport=self.transport)
+                return youtube_profile_or_collection(value, limit=limit if include_posts else 1, feed_kind=str(options.get("feed_kind", "all")), transport=self.transport)
             if platform == "reddit":
-                return reddit_search_or_collection("", author=value.lstrip("u/").lstrip("@"), limit=limit, transport=self.transport)
+                return reddit_search_or_collection("", author=value.lstrip("u/").lstrip("@"), limit=limit if include_posts else 1, transport=self.transport)
             if platform == "x":
                 return x_profile(value, include_posts=include_posts, limit=limit, transport=self.transport)
             if platform == "tiktok":
@@ -382,7 +387,7 @@ class SocialFreeProvider(ResearchProvider):
             if platform == "facebook":
                 return facebook_ssr(value, action="profile", transport=self.transport, cmd_runner=self.cmd_runner)
             if platform == "threads":
-                return threads_free(value, action="profile", limit=limit, transport=self.transport)
+                return threads_free(value, action="profile", include_posts=include_posts, limit=limit, transport=self.transport)
 
         if action == "comments":
             if platform == "bilibili":

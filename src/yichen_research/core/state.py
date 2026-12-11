@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import statistics
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Set, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from .interface import NormalizedItem, utc_now_iso
 from .normalize import clean_text, estimate_tokens
@@ -21,25 +29,52 @@ class IncrementalCursorStore:
         if not self.state_path.exists():
             return {"streams": {}}
         try:
-            return json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {"streams": {}}
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Corrupt or unreadable cursor file: {self.state_path}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("streams", {}), dict):
+            raise ValueError(f"Invalid cursor structure in {self.state_path}")
+        for s_name, s_val in data.get("streams", {}).items():
+            if not isinstance(s_name, str) or not isinstance(s_val, dict):
+                raise ValueError(f"Invalid cursor stream entry in {self.state_path}")
+            sk = s_val.get("seen_keys", [])
+            if not isinstance(sk, list) or any(not isinstance(k, str) for k in sk):
+                raise ValueError(f"Invalid cursor seen_keys list in {self.state_path}")
+        return data
 
     def _save(self, data: Dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".cursor-", suffix=".tmp", dir=str(self.state_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.state_path)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     @staticmethod
     def item_key(item: NormalizedItem) -> str:
+        if item.item_type == "comment":
+            if item.item_id:
+                return f"{item.platform}:comment:{item.canonical_url or ''}:{item.item_id}"
+            who = item.author_handle or item.author_id or item.author_name or ""
+            full_text = clean_text(item.text or item.title or "", max_chars=None) or ""
+            digest = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+            return f"{item.platform}:comment:{item.canonical_url or ''}:{who}:{item.published_at or ''}:sha256:{digest}"
         if item.canonical_url:
             return f"{item.platform}:{item.canonical_url}"
         if item.item_id:
             return f"{item.platform}:{item.item_type}:{item.item_id}"
-        snippet = (item.title or item.text or "")[:80]
-        return f"{item.platform}:{item.item_type}:{snippet}"
+        full_body = clean_text(item.title or item.text or "", max_chars=None) or ""
+        digest = hashlib.sha256(full_body.encode("utf-8")).hexdigest()
+        return f"{item.platform}:{item.item_type}:sha256:{digest}"
 
     def filter_new(
         self,
@@ -48,27 +83,39 @@ class IncrementalCursorStore:
         commit: bool = True,
     ) -> Tuple[List[NormalizedItem], int]:
         """Return ``(new_items, skipped_seen_count)`` for ``stream_name``."""
-        data = self._load()
-        streams = data.setdefault("streams", {})
-        stream = streams.setdefault(stream_name, {"seen_keys": [], "updated_at": None})
-        seen: Set[str] = set(stream.get("seen_keys") or [])
+        lock_file = None
+        if commit and fcntl is not None:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = open(str(self.state_path) + ".lock", "a+", encoding="utf-8")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            data = self._load()
+            streams = data.setdefault("streams", {})
+            stream = streams.setdefault(stream_name, {"seen_keys": [], "updated_at": None})
+            seen: Set[str] = set(stream.get("seen_keys") or [])
 
-        new_items: List[NormalizedItem] = []
-        skipped = 0
-        for item in items:
-            key = self.item_key(item)
-            if key in seen:
-                skipped += 1
-                continue
-            seen.add(key)
-            new_items.append(item)
+            new_items: List[NormalizedItem] = []
+            skipped = 0
+            for item in items:
+                key = self.item_key(item)
+                if key in seen:
+                    skipped += 1
+                    continue
+                seen.add(key)
+                new_items.append(item)
 
-        if commit:
-            stream["seen_keys"] = sorted(seen)
-            stream["updated_at"] = utc_now_iso()
-            self._save(data)
+            if commit:
+                stream["seen_keys"] = sorted(seen)
+                stream["updated_at"] = utc_now_iso()
+                self._save(data)
 
-        return new_items, skipped
+            return new_items, skipped
+        finally:
+            if lock_file is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_file.close()
 
 
 def aggregate_for_agent(
@@ -124,7 +171,7 @@ def aggregate_for_agent(
             if isinstance(views, int) and median_views and median_views > 0
             else None
         )
-        entry = {
+        entry: Dict[str, Any] = {
             "platform": it.platform,
             "item_type": it.item_type,
             "url": it.canonical_url,
@@ -136,8 +183,19 @@ def aggregate_for_agent(
             "metrics": {k: v for k, v in it.metrics.items() if v is not None},
             "views_vs_median": outlier_ratio,
         }
+        entry = {k: v for k, v in entry.items() if v is not None and v != {}}
+        if it.approx_metrics:
+            entry["approx_metrics"] = dict(it.approx_metrics)
+        if it.extra.get("non_commercial_only"):
+            entry["non_commercial_only"] = True
         tok = estimate_tokens(entry)
-        if selected and used_tokens + tok > token_budget:
+        if used_tokens + tok > token_budget:
+            if not selected and token_budget >= 35:
+                slim = {k: entry[k] for k in ("platform", "item_type", "url", "title", "metrics", "views_vs_median") if k in entry}
+                slim_tok = estimate_tokens(slim)
+                if slim_tok <= token_budget:
+                    selected.append(slim)
+                    used_tokens += slim_tok
             break
         selected.append(entry)
         used_tokens += tok

@@ -133,6 +133,23 @@ def normalize_timestamp(value: Any) -> Optional[str]:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
     except ValueError:
+        pass
+    for fmt in ("%a %b %d %H:%M:%S %z %Y", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt2 = datetime.strptime(raw, fmt)
+            if dt2.tzinfo is None:
+                dt2 = dt2.replace(tzinfo=timezone.utc)
+            return dt2.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        except ValueError:
+            continue
+    try:
+        from email.utils import parsedate_to_datetime
+
+        dt3 = parsedate_to_datetime(raw)
+        if dt3.tzinfo is None:
+            dt3 = dt3.replace(tzinfo=timezone.utc)
+        return dt3.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    except Exception:
         return None
 
 
@@ -206,35 +223,44 @@ def extract_metrics(stats: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Optional
     return metrics, approx_flags, missing
 
 
-def render_envelope_markdown(envelope: ResearchEnvelope, max_items: int = 50) -> str:
-    """Render a compact, high-signal Markdown view optimized for AI Agent contexts."""
-    lines: List[str] = [
-        f"# Research Envelope (`{envelope.provider_id}` / `{envelope.action}`)",
-        f"- status: `{envelope.status}` | fetched_at: `{envelope.fetched_at}` | items: `{len(envelope.items)}`",
-    ]
+def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int] = 50) -> str:
+    """Render a minimal, high-signal Markdown view for humans and AI Agents."""
+    header_bits = [f"status: `{envelope.status}`", f"items: `{len(envelope.items)}`"]
+    if envelope.batch_id:
+        header_bits.append(f"batch_id: `{envelope.batch_id}`")
     if envelope.billing:
         credits = envelope.billing.get("charged_credits")
         usd = envelope.billing.get("charged_usd")
-        lines.append(f"- billing: `{credits}` credits (`${usd}`)" if usd is not None else f"- billing: `{envelope.billing}`")
-    if envelope.hygiene:
-        lines.append(
-            f"- hygiene: `{envelope.hygiene.get('cleaned_bytes')}` B "
-            f"(~`{envelope.hygiene.get('cleaned_tokens_est')}` tokens, "
-            f"`{envelope.hygiene.get('byte_reduction_pct')}%` smaller than raw)"
-        )
-    if envelope.errors:
-        lines.append(f"- errors: `{len(envelope.errors)}`")
+        if credits not in (None, 0, 0.0):
+            header_bits.append(f"credits: `{credits}` (`${usd}`)" if usd is not None else f"credits: `{credits}`")
+        elif envelope.billing.get("settlement_unknown"):
+            header_bits.append("credits: `unknown`")
+        elif envelope.status in {"queued", "processing"} and envelope.batch_id:
+            header_bits.append("credits: `pending`")
+    if envelope.coverage.get("next_offset") is not None:
+        header_bits.append(f"next_offset: `{envelope.coverage['next_offset']}`")
 
-    for idx, item in enumerate(envelope.items[:max_items], 1):
-        head = item.title or (item.text[:80] if item.text else item.canonical_url or item.item_id or "untitled")
+    lines: List[str] = [
+        f"# {envelope.action} ({len(envelope.items)})",
+        "- " + " | ".join(header_bits),
+    ]
+
+    shown = envelope.items if max_items is None else envelope.items[:max_items]
+    for idx, item in enumerate(shown, 1):
+        head = item.title or (item.text[:80] if item.text else item.canonical_url or item.item_id or "item")
         lines.append(f"\n## {idx}. [{item.platform}] {head}")
         meta_bits = []
         if item.author_handle or item.author_name:
-            meta_bits.append(f"author: {item.author_name or ''} (@{item.author_handle})" if item.author_handle else f"author: {item.author_name}")
+            if item.author_name and item.author_handle and item.author_name != item.author_handle:
+                meta_bits.append(f"author: {item.author_name} (@{item.author_handle})")
+            else:
+                meta_bits.append(f"author: {item.author_handle or item.author_name}")
         if item.published_at:
             meta_bits.append(f"published: {item.published_at}")
         if item.canonical_url:
             meta_bits.append(f"url: {item.canonical_url}")
+        if item.extra.get("non_commercial_only"):
+            meta_bits.append("usage: non-commercial archive")
         if meta_bits:
             lines.append("- " + " | ".join(meta_bits))
 
@@ -250,6 +276,34 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: int = 50) ->
         if item.transcript:
             lines.append(f"- transcript: {clean_text(item.transcript, max_chars=600)}")
 
-    if len(envelope.items) > max_items:
-        lines.append(f"\n... ({len(envelope.items) - max_items} additional items omitted from Markdown preview)")
+        media_bits: List[str] = []
+        if item.extra.get("video_url"):
+            media_bits.append(f"video: {item.extra['video_url']}")
+        if item.extra.get("audio_url"):
+            media_bits.append(f"audio: {item.extra['audio_url']}")
+        elif item.extra.get("audio_urls"):
+            media_bits.append(f"audio: {item.extra['audio_urls'][0]}")
+        if item.extra.get("image_urls"):
+            imgs = item.extra["image_urls"]
+            media_bits.append(f"images({len(imgs)}): {imgs[0]}")
+        if item.extra.get("live_photo_urls"):
+            lps = item.extra["live_photo_urls"]
+            media_bits.append(f"live_photo({len(lps)}): {lps[0]}")
+        if media_bits:
+            lines.append("- media: " + " | ".join(media_bits))
+
+    if max_items is not None and len(envelope.items) > max_items:
+        lines.append(f"\n... ({len(envelope.items) - max_items} more items omitted)")
+
+    if envelope.errors:
+        from ..providers.social_free.http_utils import redact_secrets, sanitize_public_target
+
+        lines.append("\n## Errors")
+        for err in envelope.errors:
+            raw_tgt = err.get("target") or err.get("url") or err.get("query") or err.get("platform") or "request"
+            tgt = sanitize_public_target(raw_tgt) or "request"
+            code = err.get("code") or "error"
+            msg = redact_secrets(err.get("message") or err.get("error") or "failed")
+            lines.append(f"- `{tgt}` (`{code}`): {msg}")
+
     return "\n".join(lines) + "\n"

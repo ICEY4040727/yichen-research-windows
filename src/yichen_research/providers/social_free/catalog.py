@@ -184,7 +184,6 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
         tier1_limited=("collection",),
         tier2_official=(),
         tier3_sba_live=True,
-        notes="25+ open endpoints + anonymous buvid3/WBI search/type + w_webid profile/posts + non-WBI reply/main pagination",
     ),
     "weibo": PlatformTierCoverage(
         platform="weibo",
@@ -192,31 +191,27 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
         tier1_limited=("search", "search_user", "profile", "collection"),
         tier2_official=(),
         tier3_sba_live=True,
-        notes="Bare hot_band + s.weibo socialevent; visitor genvisitor2 gives first-page search/profile & buildComments 20+20",
     ),
     "wechat": PlatformTierCoverage(
         platform="wechat",
         tier1_native=("hot", "collection", "post", "preview"),
         tier1_limited=("search",),
         tier2_official=(),
-        tier3_sba_live=False,  # Currently paused on SocialBatchAPI
-        notes="mp/appmsgalbum JSON yields chksm URLs; DoH direct fetch reads full article/media; no reading counts/comments in T1",
+        tier3_sba_live=True,
     ),
     "zhihu": PlatformTierCoverage(
         platform="zhihu",
         tier1_native=("hot", "profile", "collection"),
-        tier1_limited=("post", "preview", "search"),
-        tier2_official=("search", "hot"),  # zhihu-cli 5k/day
-        tier3_sba_live=False,  # Reserved slot
-        notes="12 open endpoints: 30-item hot-list, v4/members, pins pagination, column latest 10 full HTML, Zhihu Daily",
+        tier1_limited=("post", "preview", "search", "comments"),
+        tier2_official=("search",),
+        tier3_sba_live=True,
     ),
     "douyin": PlatformTierCoverage(
         platform="douyin",
         tier1_native=("hot",),
         tier1_limited=("post", "preview", "search"),
-        tier2_official=("post",),  # douyin-open-cli video text
+        tier2_official=("post",),
         tier3_sba_live=True,
-        notes="6 official hot sub-boards open 200 (with Referer + version_code=170400); single post needs Playwright/cookies",
     ),
     "xiaohongshu": PlatformTierCoverage(
         platform="xiaohongshu",
@@ -224,39 +219,34 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
         tier1_limited=("search",),
         tier2_official=(),
         tier3_sba_live=True,
-        notes="Unified Xiaohongshu/RedNote: rednote.com /en/trends (searchUv/noteCount), /en 12 channels, /en/user/profile (32 notes w/ fresh xsecToken) + Mobile UA SSR detail",
     ),
     "wechat_channels": PlatformTierCoverage(
         platform="wechat_channels",
         tier1_native=("post", "preview"),
-        tier1_limited=(),
+        tier1_limited=("search",),
         tier2_official=(),
         tier3_sba_live=True,
-        notes="Official finder-preview get_feed_info returns full text & 4 engagement counts (no MP4 stream); never touches WeChat UI",
     ),
     "kuaishou": PlatformTierCoverage(
         platform="kuaishou",
         tier1_native=("hot", "collection", "post", "preview"),
-        tier1_limited=("profile",),
+        tier1_limited=("profile", "search"),
         tier2_official=(),
-        tier3_sba_live=False,  # Hidden/reserved on SocialBatchAPI
-        notes="H5 ugH5App/photo/simple/info pure JSON + visionHotRank (50 items w/ photoIds) + brilliant stream + live 4-tier FLV",
+        tier3_sba_live=True,
     ),
     "youtube": PlatformTierCoverage(
         platform="youtube",
         tier1_native=("search", "profile", "post", "preview", "collection"),
         tier1_limited=("comments", "hot"),
-        tier2_official=("hot", "profile", "comments", "search"),  # YouTube Data API v3
+        tier2_official=("hot", "profile", "comments", "search"),
         tier3_sba_live=True,
-        notes="InnerTube IOS+?key= transcripts, UULF/UUSH/UULV/UULP hidden RSS, RYD, yt-dlp search; Tier-2 API unlocks hot/comments",
     ),
     "reddit": PlatformTierCoverage(
         platform="reddit",
         tier1_native=("post", "preview", "comments", "profile", "collection", "search_user"),
         tier1_limited=("search", "hot"),
-        tier2_official=("search", "hot", "profile", "comments"),  # Official OAuth 100 QPM
-        tier3_sba_live=False,  # Reserved slot
-        notes="Arctic Shift 20 endpoints (<=25k comment tree, RSS, rules/wiki, url lookup, non-commercial only) + Redlib live fallback",
+        tier2_official=("search", "hot", "profile", "comments"),
+        tier3_sba_live=True,
         non_commercial_tier1=True,
     ),
     "x": PlatformTierCoverage(
@@ -265,7 +255,6 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
         tier1_limited=("search",),
         tier2_official=(),
         tier3_sba_live=True,
-        notes="FxTwitter v2 (12 live endpoints incl. full X Article DraftJS, thread, conversation, statuses) + Syndication List 90 + Nitter RSS",
     ),
     "tiktok": PlatformTierCoverage(
         platform="tiktok",
@@ -273,55 +262,53 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
         tier1_limited=("search", "collection"),
         tier2_official=(),
         tier3_sba_live=True,
-        notes="Unsigned official comment/reply & live room APIs + SSR WebVTT subtitles & imagePost + TikWM 10 endpoints + yt-dlp user/collection",
     ),
     "linkedin": PlatformTierCoverage(
         platform="linkedin",
         tier1_native=("search", "post", "preview", "profile"),
         tier1_limited=("comments", "search_user"),
         tier2_official=(),
-        tier3_sba_live=False,  # Deferred due to high legal risk
-        notes="jobs-guest search/JD + typeaheadHits JSON + /company JSON-LD (employees+4 posts) + /posts & /embed JSON-LD + /pulse",
+        tier3_sba_live=True,
     ),
     "instagram": PlatformTierCoverage(
         platform="instagram",
         tier1_native=("post", "preview", "profile"),
         tier1_limited=("comments", "search"),
-        tier2_official=("profile", "search", "collection"),  # Meta IG Graph Business Discovery & Hashtag
+        tier2_official=("profile", "search"),
         tier3_sba_live=True,
-        notes="HTML SSR data-sjs yields 39 post fields + top 12 comments + exact profile follower counts; yt-dlp cookie-free Reels",
     ),
     "facebook": PlatformTierCoverage(
         platform="facebook",
         tier1_native=("post", "preview", "profile"),
         tier1_limited=("comments", "search"),
-        tier2_official=("search",),  # Meta Ad Library API
+        tier2_official=("search",),
         tier3_sba_live=True,
-        notes="Sec-Fetch SSR yields page followers, post + up to 112 top comments, public events; plugins/post.php; yt-dlp incl. facebook:ads",
     ),
     "threads": PlatformTierCoverage(
         platform="threads",
         tier1_native=("post", "preview", "profile", "collection"),
         tier1_limited=("comments", "search"),
-        tier2_official=("search", "hot", "profile"),  # Official Threads API (2,200/day search + trending + >=100 followers profile)
-        tier3_sba_live=False,  # Reserved slot
-        notes="HTML SSR data-sjs (110+ fields incl. voice transcript) + Mastodon Fediverse API; Tier-2 unlocks official 2.2k/day keyword search",
+        tier2_official=("search", "hot", "profile"),
+        tier3_sba_live=True,
     ),
 }
 
-# Human-readable F01-F12 capability summary per platform for `yichen-research matrix`.
-PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, str]] = {
+# Clean public capability matrix per platform for `yichen-research matrix` (zero internal notes).
+PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, Any]] = {
     plat: {
-        "display_name": PLATFORM_DISPLAY_NAMES[plat],
-        "tier1_native_actions": ", ".join(cov.tier1_native) or "-",
-        "tier1_limited_actions": ", ".join(cov.tier1_limited) or "-",
-        "tier2_official_actions": ", ".join(cov.tier2_official) or "-",
-        "tier3_sba_live": "live" if cov.tier3_sba_live else "reserved",
-        "non_commercial_tier1": "yes" if cov.non_commercial_tier1 else "no",
-        "notes": cov.notes,
+        "name": PLATFORM_DISPLAY_NAMES[plat],
+        "free": list(dict.fromkeys(cov.tier1_native + cov.tier1_limited)),
+        "official": list(cov.tier2_official),
+        "paid": ["post", "profile", "comments", "search"] if cov.tier3_sba_live else [],
     }
     for plat, cov in PLATFORM_TIER_COVERAGE.items()
 }
+
+
+def to_sba_platform(raw: Optional[str]) -> str:
+    """Map canonical platform slug to SocialBatchAPI server slug (`wechat` -> `wechat_mp`)."""
+    norm = normalize_platform(raw)
+    return "wechat_mp" if norm == "wechat" else norm
 
 
 def normalize_platform(raw: Optional[str]) -> str:
@@ -372,13 +359,24 @@ def detect_platform_from_url(url: str) -> str:
 def parse_target_with_platform(target: str, default_platform: Optional[str] = None) -> Tuple[str, str]:
     """Parse inputs like ``'x:@gengdaJ'``, ``'xiaohongshu:uid123'``, or full URLs into ``(platform, value)``."""
     raw = (target or "").strip()
+    def_plat = normalize_platform(default_platform)
     if not raw:
-        return normalize_platform(default_platform), ""
+        return def_plat, ""
     if raw.startswith(("http://", "https://")):
-        return detect_platform_from_url(raw) or normalize_platform(default_platform), raw
+        detected = detect_platform_from_url(raw)
+        if not detected:
+            return "", raw
+        if def_plat and def_plat != detected:
+            return "", raw
+        return detected, raw
     if ":" in raw:
         prefix, rest = raw.split(":", 1)
         norm = normalize_platform(prefix)
         if norm in PLATFORM_TIER_COVERAGE:
-            return norm, rest.strip()
-    return normalize_platform(default_platform), raw
+            rest_clean = rest.strip()
+            if rest_clean.startswith(("http://", "https://")):
+                detected = detect_platform_from_url(rest_clean)
+                if detected != norm:
+                    return "", rest_clean
+            return norm, rest_clean
+    return def_plat, raw

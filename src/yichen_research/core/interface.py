@@ -63,6 +63,46 @@ class QuoteResult:
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
+    def to_public_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "action": self.action,
+            "total_items": self.total_items,
+            "valid_items": self.valid_items,
+            "invalid_items": self.invalid_items,
+        }
+        if self.estimated_credits is not None:
+            out["estimated_credits"] = self.estimated_credits
+        if self.reserved_credits is not None and self.reserved_credits != self.estimated_credits:
+            out["reserved_credits"] = self.reserved_credits
+        if self.estimated_usd is not None:
+            out["estimated_usd"] = self.estimated_usd
+        if self.covered_by_signup_bonus is not None:
+            out["covered_by_signup_bonus"] = self.covered_by_signup_bonus
+        invalid_raw = [it for it in self.items if isinstance(it, dict) and not it.get("valid", True)]
+        if invalid_raw:
+            from ..providers.social_free.http_utils import redact_secrets, sanitize_public_target
+
+            clean_invalid: List[Dict[str, Any]] = []
+            for it in invalid_raw:
+                entry: Dict[str, Any] = {}
+                if it.get("index") is not None:
+                    entry["index"] = it["index"]
+                if it.get("platform"):
+                    entry["platform"] = it["platform"]
+                for tk in ("target", "url", "query"):
+                    if it.get(tk) not in (None, ""):
+                        entry[tk] = sanitize_public_target(it[tk])
+                if it.get("code"):
+                    entry["code"] = str(it["code"])
+                msg_val = it.get("message") or it.get("error")
+                if msg_val not in (None, ""):
+                    entry["message"] = redact_secrets(msg_val)
+                if entry:
+                    clean_invalid.append(entry)
+            if clean_invalid:
+                out["invalid_details"] = clean_invalid
+        return out
+
 
 @dataclass
 class NormalizedItem:
@@ -95,6 +135,53 @@ class NormalizedItem:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        """Minimal, zero-noise public dictionary for CLI and AI Agents."""
+        out: Dict[str, Any] = {"platform": self.platform, "item_type": self.item_type}
+        if self.canonical_url:
+            out["canonical_url"] = self.canonical_url
+        if self.item_id:
+            out["item_id"] = self.item_id
+        if self.title:
+            out["title"] = self.title
+        if self.text:
+            out["text"] = self.text
+        if self.transcript:
+            out["transcript"] = self.transcript
+        if self.author_name:
+            out["author_name"] = self.author_name
+        if self.author_handle:
+            out["author_handle"] = self.author_handle
+        if self.published_at:
+            out["published_at"] = self.published_at
+        clean_metrics = {k: v for k, v in self.metrics.items() if v is not None}
+        if clean_metrics:
+            out["metrics"] = clean_metrics
+        if self.approx_metrics:
+            out["approx_metrics"] = dict(self.approx_metrics)
+        _PUBLIC_EXTRA_KEYS = {
+            "hot_rank",
+            "video_url",
+            "audio_url",
+            "audio_urls",
+            "image_urls",
+            "live_photo_urls",
+            "live_streams",
+            "most_replayed_peaks",
+            "duration",
+            "length_seconds",
+            "subreddit",
+            "non_commercial_only",
+            "event_time_text",
+            "event_place",
+            "embedded_video_ids",
+            "embedded_channels_cards",
+        }
+        pub_extra = {k: v for k, v in self.extra.items() if k in _PUBLIC_EXTRA_KEYS and v not in (None, "", [], {})}
+        if pub_extra:
+            out["extra"] = pub_extra
+        return out
 
 
 @dataclass
@@ -129,6 +216,64 @@ class ResearchEnvelope:
             "errors": self.errors,
             "items": [item.to_dict() for item in self.items],
         }
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        """Minimal public envelope: zero internal backend names, zero redundant metadata."""
+        out: Dict[str, Any] = {
+            "status": self.status,
+            "action": self.action,
+            "count": len(self.items),
+            "items": [item.to_public_dict() for item in self.items],
+        }
+        if self.batch_id:
+            out["batch_id"] = self.batch_id
+        credits = self.billing.get("charged_credits") if self.billing else None
+        settlement_unknown = bool(self.billing.get("settlement_unknown")) if self.billing else False
+        if (
+            credits not in (None, 0, 0.0)
+            or settlement_unknown
+            or (self.status in {"queued", "processing"} and self.batch_id)
+        ):
+            b_out = {
+                k: v
+                for k, v in self.billing.items()
+                if k in {"charged_credits", "charged_usd"} and v is not None
+            }
+            if settlement_unknown:
+                b_out["charged_credits"] = None
+                b_out["settlement"] = "unknown"
+            elif not b_out and self.status in {"queued", "processing"}:
+                b_out["charged_credits"] = None
+                b_out["settlement"] = "pending"
+            out["billing"] = b_out
+        if self.coverage.get("incremental_stream"):
+            out["incremental"] = {
+                "stream": self.coverage.get("incremental_stream"),
+                "new_items": self.coverage.get("incremental_new_items"),
+                "skipped_seen": self.coverage.get("incremental_skipped_seen"),
+            }
+        if self.coverage.get("next_offset") is not None:
+            out["next_offset"] = self.coverage["next_offset"]
+        if self.errors:
+            from ..providers.social_free.http_utils import redact_secrets, sanitize_public_target
+
+            clean_errs: List[Dict[str, Any]] = []
+            for err in self.errors:
+                e_out: Dict[str, Any] = {}
+                if err.get("platform") not in (None, ""):
+                    e_out["platform"] = err["platform"]
+                for tk in ("target", "url", "query"):
+                    if err.get(tk) not in (None, ""):
+                        e_out[tk] = sanitize_public_target(err[tk])
+                if err.get("code") not in (None, ""):
+                    e_out["code"] = str(err["code"])
+                if err.get("message") not in (None, ""):
+                    e_out["message"] = redact_secrets(err["message"])
+                if e_out:
+                    clean_errs.append(e_out)
+            if clean_errs:
+                out["errors"] = clean_errs
+        return out
 
 
 class ResearchProvider(ABC):

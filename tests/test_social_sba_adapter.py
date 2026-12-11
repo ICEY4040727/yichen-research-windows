@@ -236,7 +236,8 @@ class TestCLI(unittest.TestCase):
         ids = [p["provider_id"] for p in data["active_providers"]]
         self.assertEqual(ids[0], "social_tiered")
         self.assertEqual(set(ids), {"social_tiered", "social_free", "social_official", "social_sba"})
-        self.assertTrue(len(data["planned_domains"]) >= 5)
+        # Planned domains intentionally omitted from public `providers` output to keep Agent context minimal.
+        self.assertNotIn("planned_domains", data)
 
         demo_path = Path(__file__).resolve().parent.parent / "examples" / "social_quote_and_clean_demo.json"
         buf2 = io.StringIO()

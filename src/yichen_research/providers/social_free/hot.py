@@ -97,16 +97,18 @@ def fetch_hot(
             ],
         )
     try:
-        items, raw_payload, meta = fn(limit=max(1, min(limit, 100)), board=board, region=region, transport=transport)
+        items, raw_payload, _meta = fn(limit=max(1, min(limit, 100)), board=board, region=region, transport=transport)
     except Exception as exc:
+        from .http_utils import redact_secrets
+
         return ResearchEnvelope(
             provider_id="social_free",
             domain="social",
             action="hot",
             status="failed",
-            coverage={"platform": plat, "tier": "tier1_free", "board": board},
+            coverage={"platform": plat},
             billing={"charged_credits": 0, "charged_usd": 0.0},
-            errors=[{"platform": plat, "code": "hot_fetch_failed", "message": str(exc)}],
+            errors=[{"platform": plat, "code": "hot_fetch_failed", "message": redact_secrets(exc)}],
         )
 
     return ResearchEnvelope(
@@ -117,9 +119,7 @@ def fetch_hot(
         items=items[:limit],
         coverage={
             "platform": plat,
-            "tier": "tier1_free",
             "returned": len(items[:limit]),
-            **meta,
         },
         billing={"charged_credits": 0, "charged_usd": 0.0},
         hygiene=compute_hygiene_stats(raw_payload, items[:limit]),
@@ -608,7 +608,7 @@ def _hot_xiaohongshu(
         True,
     )
     if resp.status != 200:
-        raise RuntimeError(f"Xiaohongshu/RedNote /en/trends returned HTTP {resp.status}")
+        raise RuntimeError(f"Xiaohongshu hot trends returned HTTP {resp.status}")
     html_text = resp.text()
     state = extract_assigned_json(html_text, "window.__INITIAL_STATE__=") or {}
     trends_state = state.get("trends") or {}
@@ -671,10 +671,10 @@ def _hot_tiktok(
     url = f"https://www.tikwm.com/api/feed/list?{params}"
     resp = transport("GET", url, {"Accept": "application/json"}, None, 15.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"TikWM feed/list returned HTTP {resp.status}")
+        raise RuntimeError(f"TikTok hot feed returned HTTP {resp.status}")
     payload = resp.json()
     if payload.get("code") not in (0, None):
-        raise RuntimeError(f"TikWM error code={payload.get('code')}: {payload.get('msg')}")
+        raise RuntimeError("TikTok hot feed temporarily unavailable.")
     rows = payload.get("data") or []
     items: List[NormalizedItem] = []
     for idx, row in enumerate(rows[:limit], 1):
@@ -838,18 +838,18 @@ def _hot_wechat(
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
-                    extra={"hot_rank": idx, "has_chksm": "chksm=" in clean_url},
+                    extra={"hot_rank": idx},
                 )
             )
             if len(items) >= limit:
                 break
         if items:
-            return items, {"source": "qnmlgb.tech", "count": len(items)}, {"backend": "wechat_qnmlgb_curated"}
+            return items, {"count": len(items)}, {}
 
     # Fallback: TopHub WeChat 24h hot articles board
     th = transport("GET", "https://tophub.today/n/WnBe01o371", {"User-Agent": DEFAULT_UA, "Accept": "text/html"}, None, 15.0, True)
     if th.status != 200:
-        raise RuntimeError(f"WeChat hot sources failed (qnmlgb HTTP {resp.status}, tophub HTTP {th.status})")
+        raise RuntimeError(f"WeChat trending feed unavailable (HTTP {th.status})")
     rows = re.findall(
         r'<td class="al"><a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a></td>',
         th.text(),
@@ -861,7 +861,7 @@ def _hot_wechat(
             continue
         seen.add(title)
         idx = len(items) + 1
-        full_href = href if href.startswith("http") else f"https://tophub.today{href}"
+        verified_url = href.replace("&amp;", "&") if href.startswith("https://mp.weixin.qq.com/") else None
         metrics, approx, missing = extract_metrics({})
         items.append(
             NormalizedItem(
@@ -869,7 +869,7 @@ def _hot_wechat(
                 provider_id="social_free",
                 platform="wechat",
                 item_type="hot_topic",
-                canonical_url=full_href,
+                canonical_url=verified_url,
                 item_id=str(idx),
                 title=title,
                 metrics=metrics,
@@ -880,4 +880,4 @@ def _hot_wechat(
         )
         if len(items) >= limit:
             break
-    return items, {"source": "tophub_wechat_24h", "count": len(items)}, {"backend": "wechat_tophub_24h_fallback"}
+    return items, {"count": len(items)}, {}

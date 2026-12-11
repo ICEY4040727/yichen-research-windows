@@ -573,14 +573,13 @@ def reddit_search_or_collection(
 
     if not any(k in params for k in ("subreddit", "author", "url")):
         raise RuntimeError(
-            "Arctic Shift requires subreddit (e.g. 'r/MachineLearning keyword'), author, or URL lookup "
-            "(global unscoped search returns HTTP 400). Use Tier-2 Reddit OAuth or public web site:reddit.com for global search."
+            "Reddit free search requires a subreddit (e.g. 'r/MachineLearning keyword'), author, or post URL."
         )
 
     url = f"{_ARCTIC_BASE}/posts/search?" + urllib.parse.urlencode(params)
     resp = transport("GET", url, {"Accept": "application/json"}, None, 20.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"Arctic Shift posts/search returned HTTP {resp.status}")
+        raise RuntimeError(f"Reddit public search returned HTTP {resp.status}")
     payload = resp.json()
     rows = payload.get("data") or []
     items = [_reddit_norm_post(r, "arctic_shift") for r in rows[:limit] if isinstance(r, dict)]
@@ -638,7 +637,7 @@ def reddit_comments(
     url = f"{_ARCTIC_BASE}/comments/tree?link_id={urllib.parse.quote(pid)}&limit={min(limit, 500)}"
     resp = transport("GET", url, {"Accept": "application/json"}, None, 20.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"Arctic Shift comments/tree returned HTTP {resp.status}")
+        raise RuntimeError(f"Reddit comments lookup returned HTTP {resp.status}")
     payload = resp.json()
     items: List[NormalizedItem] = []
 
@@ -770,7 +769,7 @@ def x_post(
     # Hot fallback: VxTwitter
     vx = transport("GET", f"https://api.vxtwitter.com/i/status/{tid}", {"Accept": "application/json"}, None, 10.0, True)
     if vx.status != 200:
-        raise RuntimeError(f"X FxTwitter HTTP {resp.status} and VxTwitter HTTP {vx.status}")
+        raise RuntimeError(f"X post lookup failed (HTTP {resp.status})")
     vp = vx.json()
     metrics, approx, missing = extract_metrics(
         {"likes": vp.get("likes"), "comments": vp.get("replies"), "shares": vp.get("retweets")}
@@ -808,7 +807,7 @@ def x_comments(
     tid = m.group(1) if m else url_or_id.strip()
     resp = transport("GET", f"https://api.fxtwitter.com/2/conversation/{tid}", {"Accept": "application/json"}, None, 15.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"FxTwitter /2/conversation returned HTTP {resp.status}")
+        raise RuntimeError(f"X replies lookup returned HTTP {resp.status}")
     payload = resp.json()
     raw_replies = payload.get("replies") or payload.get("tweets") or (payload.get("data") or {}).get("replies") or []
     items: List[NormalizedItem] = []
@@ -834,7 +833,7 @@ def x_profile(
     handle = handle.lstrip("@")
     resp = transport("GET", f"https://api.fxtwitter.com/2/profile/{urllib.parse.quote(handle)}", {"Accept": "application/json"}, None, 15.0, True)
     if resp.status != 200:
-        raise RuntimeError(f"FxTwitter /2/profile returned HTTP {resp.status}")
+        raise RuntimeError(f"X profile lookup returned HTTP {resp.status}")
     payload = resp.json()
     user = payload.get("user") or payload
     metrics, approx, missing = extract_metrics(
@@ -987,7 +986,7 @@ def x_search_nitter_rss(
             mirror_pool.mark_failed(base)
             last_err = f"{base}: {exc}"
             continue
-    raise RuntimeError(f"All surviving Nitter RSS search mirrors failed: {last_err}")
+    raise RuntimeError("X public search temporarily unavailable in free tier.")
 
 
 # =====================================================================
@@ -1078,11 +1077,11 @@ def tiktok_post(
     # Fallback: TikWM free open endpoint
     tw = transport("GET", f"https://www.tikwm.com/api/?url={urllib.parse.quote(url, safe='')}&hd=1", {"Accept": "application/json"}, None, 15.0, True)
     if tw.status != 200:
-        raise RuntimeError(f"TikTok SSR failed and TikWM returned HTTP {tw.status}")
+        raise RuntimeError(f"TikTok post lookup failed (HTTP {tw.status})")
     payload = tw.json()
     d = payload.get("data") or {}
     if not isinstance(d, dict) or not d.get("id"):
-        raise RuntimeError(f"TikWM returned empty data: {payload.get('msg')}")
+        raise RuntimeError("TikTok post unavailable in free tier.")
     author = d.get("author") or {}
     metrics, approx, missing = extract_metrics(
         {
@@ -1160,7 +1159,7 @@ def tiktok_comments(
     # Fallback: TikWM /api/comment/list
     tw = transport("GET", f"https://www.tikwm.com/api/comment/list?url={urllib.parse.quote(url_or_id, safe='')}&count={min(limit, 50)}", {}, None, 15.0, True)
     if tw.status != 200:
-        raise RuntimeError(f"TikTok comments failed (HTTP {resp.status} / TikWM HTTP {tw.status})")
+        raise RuntimeError(f"TikTok comments lookup failed (HTTP {resp.status})")
     tp = tw.json()
     rows = ((tp.get("data") or {}).get("comments")) or []
     items = []
@@ -1463,6 +1462,10 @@ def linkedin_post_or_profile(
         m_t = re.search(r'top-card-layout__title[^>]*>(.*?)</h', h, re.DOTALL | re.IGNORECASE)
         m_c = re.search(r'topcard__org-name-link[^>]*>(.*?)</a', h, re.DOTALL | re.IGNORECASE)
         m_d = re.search(r'show-more-less-html__markup[^>]*>(.*?)</div>', h, re.DOTALL | re.IGNORECASE)
+        job_title = clean_text(strip_html(m_t.group(1))) if m_t else None
+        job_desc = clean_text(strip_html(m_d.group(1))) if m_d else None
+        if _is_generic_login_or_empty("linkedin", job_title, job_desc):
+            raise RuntimeError("LinkedIn job posting unavailable without authentication.")
         metrics, approx, missing = extract_metrics({})
         return (
             [
@@ -1473,8 +1476,8 @@ def linkedin_post_or_profile(
                     item_type="post",
                     canonical_url=f"https://www.linkedin.com/jobs/view/{jid}/",
                     item_id=jid,
-                    title=clean_text(strip_html(m_t.group(1))) if m_t else None,
-                    text=clean_text(strip_html(m_d.group(1))) if m_d else None,
+                    title=job_title,
+                    text=job_desc,
                     author_name=clean_text(strip_html(m_c.group(1))) if m_c else None,
                     metrics=metrics,
                     approx_metrics=approx,
@@ -1578,6 +1581,10 @@ def linkedin_post_or_profile(
             )
 
     if not items:
+        li_title = clean_text(metas.get("og:title"))
+        li_text = clean_text(metas.get("og:description") or metas.get("description"))
+        if _is_generic_login_or_empty("linkedin", li_title, li_text):
+            raise RuntimeError("LinkedIn page unavailable without authentication.")
         metrics, approx, missing = extract_metrics({})
         items.append(
             NormalizedItem(
@@ -1586,8 +1593,8 @@ def linkedin_post_or_profile(
                 platform="linkedin",
                 item_type="profile" if action == "profile" else "post",
                 canonical_url=raw,
-                title=clean_text(metas.get("og:title")),
-                text=clean_text(metas.get("og:description") or metas.get("description")),
+                title=li_title,
+                text=li_text,
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,
@@ -1608,6 +1615,57 @@ _META_NAV_HEADERS = {
     "Sec-Fetch-Mode": "navigate",
     "Sec-Fetch-Site": "none",
 }
+
+_GENERIC_SHELL_TITLES = {
+    "instagram",
+    "facebook",
+    "facebook - log in or sign up",
+    "log into facebook",
+    "log in or sign up to view",
+    "threads",
+    "threads • log in",
+    "linkedin",
+    "linkedin: log in or sign up",
+    "linkedin login, sign in | linkedin",
+    "sign in | linkedin",
+    "sign up | linkedin",
+    "security verification | linkedin",
+}
+_GENERIC_LOGIN_TITLE_RE = re.compile(
+    r"(?:^(?:log\s*in|sign\s*(?:in|up)|security\s+verification|authwall)\b|\b(?:log\s*in|sign\s*(?:in|up))\s*(?:to|\||•|-)\s*(?:instagram|facebook|threads|linkedin)\b|\b(?:instagram|facebook|threads|linkedin)\s*(?:\||•|-)\s*(?:log\s*in|sign\s*(?:in|up))\b)",
+    re.IGNORECASE,
+)
+_GENERIC_LOGIN_DESC_SNIPPETS = (
+    "create an account or log in",
+    "log in to see photos and videos",
+    "log into facebook to start sharing",
+    "join threads to share ideas",
+    "manage your professional identity",
+    "sign in to linkedin",
+    "500 million+ members",
+)
+
+
+def _first_not_none(*vals: Any) -> Any:
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
+def _is_generic_login_or_empty(platform: str, title: Optional[str], desc: Optional[str]) -> bool:
+    t = (title or "").strip()
+    d = (desc or "").strip()
+    if not t and not d:
+        return True
+    tl = t.lower()
+    dl = d.lower()
+    desc_is_login = (not dl) or any(sn in dl for sn in _GENERIC_LOGIN_DESC_SNIPPETS)
+    if (tl in _GENERIC_SHELL_TITLES or tl == platform.lower() or _GENERIC_LOGIN_TITLE_RE.search(tl)) and desc_is_login:
+        return True
+    if not tl and desc_is_login:
+        return True
+    return False
 
 
 def instagram_ssr(
@@ -1661,6 +1719,10 @@ def instagram_ssr(
                 u,
                 {"backend": "instagram_profile_ssr_data_sjs"},
             )
+        og_title = clean_text(metas.get("og:title"))
+        og_desc = clean_text(metas.get("og:description"))
+        if _is_generic_login_or_empty("instagram", og_title, og_desc):
+            raise RuntimeError("Instagram profile unavailable without authentication.")
         metrics, approx, missing = extract_metrics({})
         return (
             [
@@ -1670,8 +1732,8 @@ def instagram_ssr(
                     platform="instagram",
                     item_type="profile",
                     canonical_url=raw,
-                    title=clean_text(metas.get("og:title")),
-                    text=clean_text(metas.get("og:description")),
+                    title=og_title,
+                    text=og_desc,
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
@@ -1696,7 +1758,7 @@ def instagram_ssr(
         items: List[NormalizedItem] = []
         for cm in comment_hits[:limit]:
             user = cm.get("user") or cm.get("owner") or {}
-            cm_m, cm_a, cm_miss = extract_metrics({"likes": cm.get("comment_like_count") or cm.get("like_count")})
+            cm_m, cm_a, cm_miss = extract_metrics({"likes": _first_not_none(cm.get("comment_like_count"), cm.get("like_count"))})
             items.append(
                 NormalizedItem(
                     source_domain="social",
@@ -1724,7 +1786,7 @@ def instagram_ssr(
             {
                 "likes": m.get("like_count"),
                 "comments": m.get("comment_count"),
-                "views": m.get("play_count") or m.get("view_count"),
+                "views": _first_not_none(m.get("play_count"), m.get("view_count")),
             }
         )
         ig_extra: Dict[str, Any] = {}
@@ -1762,6 +1824,10 @@ def instagram_ssr(
             m,
             {"backend": "instagram_post_ssr_data_sjs"},
         )
+    og_title = clean_text(metas.get("og:title"))
+    og_desc = clean_text(metas.get("og:description"))
+    if _is_generic_login_or_empty("instagram", og_title, og_desc):
+        raise RuntimeError("Instagram post unavailable without authentication.")
     metrics, approx, missing = extract_metrics({})
     return (
         [
@@ -1771,8 +1837,8 @@ def instagram_ssr(
                 platform="instagram",
                 item_type="post",
                 canonical_url=raw,
-                title=clean_text(metas.get("og:title")),
-                text=clean_text(metas.get("og:description")),
+                title=og_title,
+                text=og_desc,
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,
@@ -1860,6 +1926,10 @@ def facebook_ssr(
     if action == "profile":
         m_f = re.search(r"([\d,]+)\s+likes|([\d,]+)\s+followers", metas.get("og:description", "") + " " + metas.get("description", ""), re.IGNORECASE)
         cnt = (m_f.group(1) or m_f.group(2)) if m_f else None
+        fb_prof_title = clean_text(metas.get("og:title"))
+        fb_prof_desc = clean_text(metas.get("og:description") or metas.get("description"))
+        if cnt is None and _is_generic_login_or_empty("facebook", fb_prof_title, fb_prof_desc):
+            raise RuntimeError("Facebook profile unavailable without authentication.")
         metrics, approx, missing = extract_metrics({"followers": cnt})
         return (
             [
@@ -1869,8 +1939,8 @@ def facebook_ssr(
                     platform="facebook",
                     item_type="profile",
                     canonical_url=clean_text(metas.get("og:url") or raw),
-                    title=clean_text(metas.get("og:title")),
-                    text=clean_text(metas.get("og:description") or metas.get("description")),
+                    title=fb_prof_title,
+                    text=fb_prof_desc,
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
@@ -1899,6 +1969,10 @@ def facebook_ssr(
             else ((ev_ld.get("location") or {}).get("name") if isinstance(ev_ld.get("location"), dict) else None)
         )
         organizer = (ev_ld.get("organizer") or {}).get("name") if isinstance(ev_ld.get("organizer"), dict) else None
+        ev_title = clean_text(ev.get("name") or ev_ld.get("name") or metas.get("og:title"))
+        ev_desc = clean_text(ev_ld.get("description") or metas.get("og:description") or metas.get("description"))
+        if not ev and not ev_ld and _is_generic_login_or_empty("facebook", ev_title, ev_desc):
+            raise RuntimeError("Facebook event unavailable without authentication.")
         metrics, approx, missing = extract_metrics({})
         return (
             [
@@ -1908,8 +1982,8 @@ def facebook_ssr(
                     platform="facebook",
                     item_type="event",
                     canonical_url=clean_text(metas.get("og:url") or raw),
-                    title=clean_text(ev.get("name") or ev_ld.get("name") or metas.get("og:title")),
-                    text=clean_text(ev_ld.get("description") or metas.get("og:description") or metas.get("description")),
+                    title=ev_title,
+                    text=ev_desc,
                     author_name=clean_text(organizer),
                     published_at=normalize_timestamp(ev.get("start_timestamp") or ev_ld.get("startDate")),
                     metrics=metrics,
@@ -1932,6 +2006,9 @@ def facebook_ssr(
         ytd = run_ytdlp_json(raw, cmd_runner=cmd_runner)
         if ytd and ytd.get("url"):
             fb_extra["video_url"] = ytd["url"]
+    fb_title = clean_text(metas.get("og:title"))
+    if not msg_dicts and likes is None and not fb_extra and _is_generic_login_or_empty("facebook", fb_title, text):
+        raise RuntimeError("Facebook post unavailable without authentication.")
     metrics, approx, missing = extract_metrics({"likes": likes})
     return (
         [
@@ -1941,7 +2018,7 @@ def facebook_ssr(
                 platform="facebook",
                 item_type="post",
                 canonical_url=clean_text(metas.get("og:url") or raw),
-                title=clean_text(metas.get("og:title")),
+                title=fb_title,
                 text=text,
                 metrics=metrics,
                 approx_metrics=approx,
@@ -1958,6 +2035,7 @@ def threads_free(
     target: str,
     *,
     action: str = "post",
+    include_posts: bool = True,
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
@@ -2008,6 +2086,8 @@ def threads_free(
                             extra={"fediverse_bridged": True},
                         )
                     ]
+                    if action == "profile" and not include_posts:
+                        return items, acc, {"backend": "threads_mastodon_fediverse_api"}
                     st = transport(
                         "GET",
                         f"https://mastodon.social/api/v1/accounts/{aid}/statuses?limit={min(limit, 40)}",
@@ -2138,6 +2218,10 @@ def threads_free(
             )
         return items, posts[0], {"backend": "threads_ssr_data_sjs"}
 
+    th_title = clean_text(metas.get("og:title"))
+    th_desc = clean_text(metas.get("og:description"))
+    if _is_generic_login_or_empty("threads", th_title, th_desc):
+        raise RuntimeError("Threads content unavailable without authentication.")
     metrics, approx, missing = extract_metrics({})
     return (
         [
@@ -2147,8 +2231,8 @@ def threads_free(
                 platform="threads",
                 item_type="profile" if action == "profile" else "post",
                 canonical_url=raw,
-                title=clean_text(metas.get("og:title")),
-                text=clean_text(metas.get("og:description")),
+                title=th_title,
+                text=th_desc,
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,

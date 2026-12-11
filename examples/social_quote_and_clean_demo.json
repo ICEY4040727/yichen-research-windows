@@ -17,7 +17,7 @@
   },
   "billing": {
     "charged_credits": 20,
-    "charged_usd": 0.01,
+    "charged_usd": 0.002,
     "failed_items_cost_credits": 0
   },
   "hygiene": {

@@ -21,7 +21,9 @@ from ...core.normalize import (
     extract_metrics,
     normalize_timestamp,
 )
-from .client import SocialBatchClient, TransportFn
+from ..social_free.catalog import normalize_platform, to_sba_platform
+from ..social_free.http_utils import redact_secrets, sanitize_public_target
+from .client import SocialBatchClient, SocialBatchError, TransportFn
 from .free_preview import preview_single_url
 
 
@@ -51,10 +53,10 @@ class SocialBatchProvider(ResearchProvider):
             try:
                 pricing = self.client.pricing()
                 for entry in pricing.get("platforms") or []:
-                    slug = str(entry.get("platform") or "").strip()
+                    slug = normalize_platform(str(entry.get("platform") or "").strip())
                     if not slug:
                         continue
-                    if entry.get("available", True):
+                    if entry.get("available", True) and slug not in platforms:
                         platforms.append(slug)
                     for act in entry.get("paused_actions") or []:
                         paused_actions.append(f"{slug}:{act}")
@@ -87,9 +89,10 @@ class SocialBatchProvider(ResearchProvider):
             queries = _coerce_search_queries(targets, default_platform=options.get("platform"))
             raw = self.client.quote("search", queries=queries, limit=options.get("limit"))
         elif act in {"profile", "profiles"}:
+            norm_targets = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
             raw = self.client.quote(
                 "profile",
-                targets=[str(t) for t in targets],
+                targets=norm_targets,
                 include_posts=options.get("include_posts"),
                 limit=options.get("limit"),
             )
@@ -114,20 +117,37 @@ class SocialBatchProvider(ResearchProvider):
             raw=raw,
         )
 
+    def _enforce_paid_allowed(self, options: Dict[str, Any]) -> None:
+        tier = str(options.get("tier", "auto")).strip().lower()
+        if tier in {"free", "official", "local"}:
+            raise SocialBatchError(
+                f"Paid SocialBatchAPI calls are blocked when --tier={tier!r}.",
+                status_code=400,
+                code="tier_conflict",
+            )
+
     def search(self, queries: List[Dict[str, Any]], **options: Any) -> ResearchEnvelope:
+        self._enforce_paid_allowed(options)
         normalized_queries = _coerce_search_queries(queries, default_platform=options.get("platform"))
+        wait = bool(options.get("wait", True))
         status_code, payload = self.client.search(
             normalized_queries,
             limit=int(options.get("limit", 20)),
             sort=str(options.get("sort", "relevance")),
             fields=options.get("fields"),
-            wait=bool(options.get("wait", True)),
+            wait=wait,
             timeout=int(options.get("timeout", 55)),
+            idempotency_key=options.get("idempotency_key"),
         )
-        if status_code == 202 and options.get("poll", True):
-            batch_id = _extract_batch_id(payload)
-            if batch_id:
-                payload = self.client.wait_for_batch(batch_id, max_wait_sec=float(options.get("max_wait_sec", 120.0)))
+        should_poll = bool(options.get("poll", wait))
+        if status_code == 202:
+            if should_poll:
+                batch_id = _extract_batch_id(payload)
+                if batch_id:
+                    payload = self.client.wait_for_batch(batch_id, max_wait_sec=float(options.get("max_wait_sec", 120.0)))
+                payload = self.client.get_all_batch_items(payload)
+        else:
+            payload = self.client.get_all_batch_items(payload)
         return self._to_envelope("search", payload, status_code=status_code)
 
     def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
@@ -137,9 +157,11 @@ class SocialBatchProvider(ResearchProvider):
                 raise ValueError("preview requires a URL.")
             return preview_single_url(targets[0])
 
+        self._enforce_paid_allowed(options)
         wait = bool(options.get("wait", True))
         timeout = int(options.get("timeout", 55))
         fields = options.get("fields")
+        idem = options.get("idempotency_key")
 
         if act in {"post", "posts"}:
             status_code, payload = self.client.posts(
@@ -148,16 +170,19 @@ class SocialBatchProvider(ResearchProvider):
                 fields=fields,
                 wait=wait,
                 timeout=timeout,
+                idempotency_key=idem,
             )
             canonical_action = "post"
         elif act in {"profile", "profiles"}:
+            norm_targets = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
             status_code, payload = self.client.profiles(
-                targets,
+                norm_targets,
                 include_posts=bool(options.get("include_posts", True)),
                 limit=int(options.get("limit", 20)),
                 fields=fields,
                 wait=wait,
                 timeout=timeout,
+                idempotency_key=idem,
             )
             canonical_action = "profile"
         elif act in {"comment", "comments"}:
@@ -168,20 +193,26 @@ class SocialBatchProvider(ResearchProvider):
                 fields=fields,
                 wait=wait,
                 timeout=timeout,
+                idempotency_key=idem,
             )
             canonical_action = "comments"
         else:
             raise ValueError(f"Unsupported social fetch action: {action!r}")
 
-        if status_code == 202 and options.get("poll", True):
-            batch_id = _extract_batch_id(payload)
-            if batch_id:
-                payload = self.client.wait_for_batch(batch_id, max_wait_sec=float(options.get("max_wait_sec", 120.0)))
-
+        should_poll = bool(options.get("poll", wait))
+        if status_code == 202:
+            if should_poll:
+                batch_id = _extract_batch_id(payload)
+                if batch_id:
+                    payload = self.client.wait_for_batch(batch_id, max_wait_sec=float(options.get("max_wait_sec", 120.0)))
+                payload = self.client.get_all_batch_items(payload)
+        else:
+            payload = self.client.get_all_batch_items(payload)
         return self._to_envelope(canonical_action, payload, status_code=status_code)
 
     def fetch_batch(self, batch_id: str, action_hint: str = "batch") -> ResearchEnvelope:
         payload = self.client.get_batch(batch_id)
+        payload = self.client.get_all_batch_items(payload, batch_id=batch_id)
         batch = payload.get("batch") or {}
         action = str(batch.get("action") or action_hint)
         return self._to_envelope(action, payload, status_code=200)
@@ -200,15 +231,19 @@ class SocialBatchProvider(ResearchProvider):
             if not isinstance(entry, dict):
                 continue
             item_status = str(entry.get("status") or "completed").lower()
-            platform = str(entry.get("platform") or "unknown").lower()
+            platform = normalize_platform(str(entry.get("platform") or "unknown").lower()) or "unknown"
             target = entry.get("target") or entry.get("url")
             if item_status == "failed" or entry.get("error"):
+                raw_err = entry.get("error")
+                err_code = raw_err.get("code") if isinstance(raw_err, dict) else "upstream_failed"
+                err_msg = raw_err.get("message") if isinstance(raw_err, dict) else str(raw_err or "failed")
                 errors.append(
                     {
                         "job_id": entry.get("id"),
                         "platform": platform,
-                        "target": target,
-                        "error": entry.get("error") or "failed",
+                        "target": sanitize_public_target(target) if target else None,
+                        "code": err_code or "upstream_failed",
+                        "message": redact_secrets(err_msg),
                     }
                 )
                 continue
@@ -220,12 +255,20 @@ class SocialBatchProvider(ResearchProvider):
             normalized.extend(self._normalize_result(action, platform, target, result))
 
         batch_status = str(batch.get("status") or ("queued" if status_code == 202 else "completed")).lower()
-        if errors and normalized and batch_status == "completed":
+        if payload.get("_pagination_interrupted_offset") is not None:
             batch_status = "partial"
-        elif errors and not normalized and batch_status != "queued":
+            errors.append(
+                {
+                    "code": "pagination_interrupted",
+                    "message": f"Batch read stopped at offset {payload['_pagination_interrupted_offset']}: {payload.get('_pagination_error')}",
+                }
+            )
+        elif errors and normalized and batch_status == "completed":
+            batch_status = "partial"
+        elif errors and not normalized and batch_status not in {"queued", "processing"}:
             batch_status = "failed"
 
-        coverage = {
+        coverage: Dict[str, Any] = {
             "total_targets": batch.get("total", len(raw_items)),
             "completed_targets": batch.get("completed", len(raw_items) - len(errors)),
             "failed_targets": batch.get("failed", len(errors)),
@@ -233,6 +276,8 @@ class SocialBatchProvider(ResearchProvider):
             "processing_targets": batch.get("processing", 0),
             "normalized_items": len(normalized),
         }
+        if payload.get("_pagination_interrupted_offset") is not None:
+            coverage["next_offset"] = payload["_pagination_interrupted_offset"]
         billing = {
             "charged_credits": batch.get("charged_credits"),
             "charged_usd": batch.get("charged_usd"),
@@ -274,7 +319,7 @@ class SocialBatchProvider(ResearchProvider):
                 NormalizedItem(
                     source_domain=self.domain,
                     provider_id=self.provider_id,
-                    platform=str(prof.get("platform") or platform).lower(),
+                    platform=normalize_platform(str(prof.get("platform") or platform).lower()) or platform,
                     item_type="profile",
                     canonical_url=clean_text(prof.get("url") or target),
                     item_id=str(prof.get("id")) if prof.get("id") is not None else None,
@@ -354,7 +399,7 @@ class SocialBatchProvider(ResearchProvider):
         return NormalizedItem(
             source_domain=self.domain,
             provider_id=self.provider_id,
-            platform=str(obj.get("platform") or platform).lower(),
+            platform=normalize_platform(str(obj.get("platform") or platform).lower()) or platform,
             item_type="post",
             canonical_url=clean_text(obj.get("url") or obj.get("canonical_url") or fallback_url),
             item_id=str(obj.get("id")) if obj.get("id") is not None else None,
@@ -380,15 +425,37 @@ def _extract_batch_id(payload: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _coerce_sba_profile_targets(targets: List[Any], default_platform: Optional[str] = None) -> List[str]:
+    """Normalize profile shorthand prefixes (`wechat:@sample` -> `wechat_mp:@sample`, `rednote:x` -> `xiaohongshu:x`)."""
+    out: List[str] = []
+    def_sba = to_sba_platform(default_platform) if default_platform else ""
+    for raw in targets:
+        text = str(raw).strip()
+        if not text or text.lower().startswith(("http://", "https://")):
+            out.append(text)
+            continue
+        if ":" in text:
+            prefix, rest = text.split(":", 1)
+            mapped = to_sba_platform(prefix)
+            if mapped and rest.strip():
+                out.append(f"{mapped}:{rest.strip()}")
+                continue
+        if def_sba:
+            out.append(f"{def_sba}:{text}")
+        else:
+            out.append(text)
+    return out
+
+
 def _coerce_search_queries(
     queries: List[Any],
     default_platform: Optional[str] = None,
 ) -> List[Dict[str, str]]:
-    """Accept ``{platform, query}`` dicts or ``'platform:keyword'`` shorthands."""
+    """Accept ``{platform, query}`` dicts or ``'platform:keyword'`` shorthands (`wechat` -> `wechat_mp`)."""
     out: List[Dict[str, str]] = []
     for raw in queries:
         if isinstance(raw, dict):
-            plat = str(raw.get("platform") or default_platform or "").strip().lower()
+            plat = to_sba_platform(str(raw.get("platform") or default_platform or ""))
             q = str(raw.get("query") or raw.get("keyword") or "").strip()
             if not plat or not q:
                 raise ValueError(f"Search query requires platform and query: {raw!r}")
@@ -396,10 +463,10 @@ def _coerce_search_queries(
         elif isinstance(raw, str):
             text = raw.strip()
             if ":" in text and not default_platform:
-                plat, q = text.split(":", 1)
-                plat, q = plat.strip().lower(), q.strip()
+                plat_raw, q = text.split(":", 1)
+                plat, q = to_sba_platform(plat_raw), q.strip()
             elif default_platform:
-                plat, q = default_platform.strip().lower(), text
+                plat, q = to_sba_platform(default_platform), text
             else:
                 raise ValueError(
                     f"Search query string must be 'platform:keyword' or supply --platform: {raw!r}"

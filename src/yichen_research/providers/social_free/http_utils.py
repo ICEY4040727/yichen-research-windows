@@ -33,6 +33,84 @@ MOBILE_UA = (
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
 )
 
+MAX_HTTP_BYTES = 8 * 1024 * 1024
+MAX_REDIRECT_HOPS = 5
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+# Strict outbound domain allowlist for public platforms, official APIs, CDNs, and discovery endpoints.
+_ALLOWED_OUTBOUND_HOST_RE = re.compile(
+    r"(?:^|\.)(?:"
+    r"bilibili\.com|b23\.tv|hdslb\.com|bilivideo\.com|bilivideo\.cn|"
+    r"weibo\.com|weibo\.cn|t\.cn|sinaimg\.cn|weibocdn\.com|"
+    r"weixin\.qq\.com|qq\.com|qpic\.cn|"
+    r"zhihu\.com|zhimg\.com|"
+    r"douyin\.com|iesdouyin\.com|douyincdn\.com|byteimg\.com|"
+    r"xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com|xhscdn\.com|"
+    r"kuaishou\.com|chenzhongtech\.com|gifshow\.com|yximgs\.com|"
+    r"youtube\.com|youtu\.be|googleapis\.com|googlevideo\.com|ytimg\.com|returnyoutubedislikeapi\.com|"
+    r"reddit\.com|redd\.it|redditmedia\.com|redd\.it|photon-reddit\.com|"
+    r"x\.com|twitter\.com|twimg\.com|fxtwitter\.com|vxtwitter\.com|trends24\.in|"
+    r"nitter\.net|mie\.foundation|poast\.org|privacydev\.net|"
+    r"tiktok\.com|tiktokcdn\.com|tiktokv\.com|tikwm\.com|"
+    r"linkedin\.com|licdn\.com|"
+    r"instagram\.com|cdninstagram\.com|"
+    r"facebook\.com|fb\.com|fb\.watch|fbcdn\.net|"
+    r"threads\.com|threads\.net|mastodon\.social|"
+    r"exa\.ai|you\.com|busiyi\.world|tophub\.today|qnmlgb\.tech|socialbatchapi\.com"
+    r")$",
+    re.IGNORECASE,
+)
+
+_SECRET_QUERY_RE = re.compile(
+    r"((?:[?&]|^)(?:key|api_key|apikey|access_token|token|client_secret|secret|auth|sig|signature)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
+_SECRET_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_SECRET_BASIC_RE = re.compile(r"(Basic\s+)[A-Za-z0-9+/=]+", re.IGNORECASE)
+
+
+def redact_secrets(text: Any) -> str:
+    """Remove query tokens, Bearer/Basic credentials, and URL secrets from error text."""
+    s = str(text or "").strip()
+    if not s:
+        return "Request failed"
+    s = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", s)
+    s = _SECRET_BEARER_RE.sub(r"\1[REDACTED]", s)
+    s = _SECRET_BASIC_RE.sub(r"\1[REDACTED]", s)
+    return s
+
+
+def safe_url_for_log(url: str) -> str:
+    """Return scheme://host/path with query string, fragment, and userinfo stripped."""
+    try:
+        p = urllib.parse.urlparse(url)
+        host = p.hostname or ""
+        port = f":{p.port}" if p.port and p.port not in {80, 443} else ""
+        return f"{p.scheme}://{host}{port}{p.path}"
+    except Exception:
+        return "<url>"
+
+
+def sanitize_public_target(value: Any) -> str:
+    """Sanitize a target/URL before exposing it in public error envelopes or Markdown."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith(("http://", "https://")):
+        return safe_url_for_log(raw)
+    return redact_secrets(raw)
+
+
+def _url_origin(url: str) -> Tuple[str, str, int]:
+    p = urllib.parse.urlparse(url)
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").lower().rstrip(".")
+    try:
+        port = p.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
 
 @dataclass
 class HttpResponse:
@@ -55,27 +133,65 @@ HttpTransport = Callable[
 CmdRunner = Callable[[List[str], float], Tuple[int, str, str]]
 
 
-def validate_public_url(url: str) -> str:
-    """Reject non-HTTP(S) schemes and obvious local/private hosts (anti-SSRF guard)."""
+def _is_forbidden_resolved_ip(ip: ipaddress._BaseAddress, *, allow_tun_fake_ip: bool = False) -> bool:
+    if allow_tun_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
+        return False
+    return not ip.is_global
+
+
+def validate_public_url(
+    url: str,
+    *,
+    enforce_allowlist: bool = False,
+    check_dns: bool = False,
+) -> str:
+    """Reject non-HTTP(S) schemes, non-standard ports, userinfo, and private/non-public hosts."""
     raw = (url or "").strip()
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme not in {"http", "https"}:
-        raise ValueError(f"Only public http/https URLs are allowed: {url!r}")
-    host = (parsed.hostname or "").strip().lower()
+        raise ValueError("Only public http/https URLs are allowed.")
+    if parsed.username or parsed.password:
+        raise ValueError("URLs containing credentials are not allowed.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid URL port.") from exc
+    if port not in {None, 80, 443}:
+        raise ValueError(f"Blocked non-standard port: {port}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
-        raise ValueError(f"URL is missing a hostname: {url!r}")
-    if host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal")):
+        raise ValueError("URL is missing a hostname.")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal", ".localhost")):
         raise ValueError(f"Blocked non-public host: {host!r}")
+    is_literal_ip = False
     try:
         ip = ipaddress.ip_address(host)
+        is_literal_ip = True
         if not ip.is_global:
             raise ValueError(f"Blocked non-public IP address: {host!r}")
     except ValueError as exc:
         if "Blocked non-public" in str(exc):
             raise
-        # Domain name: verify it does not look like bare integer IPv4
-        if host.isdigit():
+        if host.isdigit() or re.fullmatch(r"0x[0-9a-f]+", host):
             raise ValueError(f"Blocked numeric host: {host!r}")
+
+    if enforce_allowlist:
+        if is_literal_ip or not _ALLOWED_OUTBOUND_HOST_RE.search(host):
+            raise ValueError(f"Blocked unapproved outbound host: {host!r}")
+
+    if check_dns and not is_literal_ip:
+        eff_port = port or (443 if parsed.scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, eff_port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise RuntimeError(f"DNS lookup failed for {host}") from exc
+        if not infos:
+            raise RuntimeError(f"DNS returned no addresses for {host}")
+        for info in infos:
+            addr_str = info[4][0].split("%", 1)[0]
+            resolved_ip = ipaddress.ip_address(addr_str)
+            if _is_forbidden_resolved_ip(resolved_ip, allow_tun_fake_ip=True):
+                raise ValueError(f"Blocked non-public DNS resolution for {host!r}")
     return raw
 
 
@@ -84,7 +200,37 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _decompress_body(raw: bytes, headers: Dict[str, str]) -> bytes:
+def _read_bounded(stream: Any, max_bytes: int = MAX_HTTP_BYTES) -> bytes:
+    chunk = stream.read(max_bytes + 1)
+    if len(chunk) > max_bytes:
+        raise RuntimeError("Upstream response exceeded size limit.")
+    return chunk
+
+
+def _decompress_bounded_gzip(raw: bytes, max_bytes: int) -> bytes:
+    import io
+
+    out = bytearray()
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+        while True:
+            buf = gz.read(65536)
+            if not buf:
+                break
+            out.extend(buf)
+            if len(out) > max_bytes:
+                raise RuntimeError("Decompressed response exceeded size limit.")
+    return bytes(out)
+
+
+def _decompress_bounded_zlib(raw: bytes, wbits: int, max_bytes: int) -> bytes:
+    decomp = zlib.decompressobj(wbits)
+    out = decomp.decompress(raw, max_bytes + 1)
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        raise RuntimeError("Decompressed response exceeded size limit.")
+    return out
+
+
+def _decompress_body(raw: bytes, headers: Dict[str, str], max_bytes: int = MAX_HTTP_BYTES) -> bytes:
     enc = ""
     for k, v in headers.items():
         if k.lower() == "content-encoding":
@@ -92,16 +238,13 @@ def _decompress_body(raw: bytes, headers: Dict[str, str]) -> bytes:
             break
     if not raw or not enc:
         return raw
-    try:
-        if "gzip" in enc:
-            return gzip.decompress(raw)
-        if "deflate" in enc:
-            try:
-                return zlib.decompress(raw)
-            except zlib.error:
-                return zlib.decompress(raw, -zlib.MAX_WBITS)
-    except Exception:
-        return raw
+    if "gzip" in enc:
+        return _decompress_bounded_gzip(raw, max_bytes)
+    if "deflate" in enc:
+        try:
+            return _decompress_bounded_zlib(raw, zlib.MAX_WBITS, max_bytes)
+        except zlib.error:
+            return _decompress_bounded_zlib(raw, -zlib.MAX_WBITS, max_bytes)
     return raw
 
 
@@ -113,29 +256,50 @@ def default_http_transport(
     timeout: float,
     follow_redirects: bool = True,
 ) -> HttpResponse:
-    """Pure stdlib HTTP transport with gzip/deflate decoding and redirect control."""
-    safe_url = validate_public_url(url)
-    merged_headers = {
+    """Pure stdlib HTTP transport with per-hop SSRF validation, bounded reads, and secret redaction."""
+    cur_method = method.upper()
+    cur_url = url
+    cur_body = body
+    cur_headers = {
         "User-Agent": DEFAULT_UA,
         "Accept-Encoding": "gzip, deflate",
     }
-    merged_headers.update(headers)
-    req = urllib.request.Request(safe_url, data=body, headers=merged_headers, method=method.upper())
-    opener = urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedirectHandler())
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw = _decompress_body(resp.read(), resp_headers)
-            return HttpResponse(status=int(resp.status), url=resp.geturl(), headers=resp_headers, body=raw)
-    except urllib.error.HTTPError as exc:
-        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+    cur_headers.update(headers)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    for _hop in range(MAX_REDIRECT_HOPS + 1):
+        safe_url = validate_public_url(cur_url, enforce_allowlist=True, check_dns=True)
+        req = urllib.request.Request(safe_url, data=cur_body, headers=cur_headers, method=cur_method)
         try:
-            raw = _decompress_body(exc.read(), resp_headers)
-        except Exception:
-            raw = b""
-        return HttpResponse(status=int(exc.code), url=str(exc.geturl() or safe_url), headers=resp_headers, body=raw)
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
-        raise RuntimeError(f"Network error calling {safe_url}: {exc}") from exc
+            with opener.open(req, timeout=timeout) as resp:
+                status = int(resp.status)
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                raw = _decompress_body(_read_bounded(resp), resp_headers)
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            try:
+                raw = _decompress_body(_read_bounded(exc), resp_headers) if exc.fp else b""
+            except Exception:
+                raw = b""
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
+            raise RuntimeError(f"Network error contacting {safe_url_for_log(safe_url)}: {redact_secrets(exc)}") from exc
+
+        if follow_redirects and status in {301, 302, 303, 307, 308} and resp_headers.get("location"):
+            next_url = urllib.parse.urljoin(safe_url, resp_headers["location"])
+            validate_public_url(next_url, enforce_allowlist=True, check_dns=True)
+            if _url_origin(safe_url) != _url_origin(next_url):
+                for hdr_key in [k for k in list(cur_headers) if k.lower() in {"authorization", "cookie"}]:
+                    cur_headers.pop(hdr_key, None)
+            if status == 303 or (status in {301, 302} and cur_method == "POST"):
+                cur_method = "GET"
+                cur_body = None
+            cur_url = next_url
+            continue
+
+        return HttpResponse(status=status, url=safe_url, headers=resp_headers, body=raw)
+
+    raise RuntimeError(f"Too many redirects calling {safe_url_for_log(cur_url)}")
 
 
 def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str, str]:
@@ -178,6 +342,15 @@ def run_ytdlp_json(
     timeout: float = 30.0,
 ) -> Optional[Dict[str, Any]]:
     """Invoke local yt-dlp safely (--ignore-config --no-cookies --dump-single-json)."""
+    clean_target = (target or "").strip()
+    if clean_target.lower().startswith(("http://", "https://")):
+        validate_public_url(
+            clean_target,
+            enforce_allowlist=True,
+            check_dns=(cmd_runner is default_cmd_runner),
+        )
+    elif clean_target.startswith("-"):
+        raise ValueError("Invalid yt-dlp target.")
     if cmd_runner is default_cmd_runner:
         yt_bin = resolve_binary("yt-dlp")
         if not yt_bin:
@@ -191,10 +364,12 @@ def run_ytdlp_json(
         "--skip-download",
         "--dump-single-json",
         "--no-warnings",
+        "--socket-timeout",
+        "15",
     ]
     if extra_args:
         argv.extend(extra_args)
-    argv.extend(["--", target])
+    argv.extend(["--", clean_target])
     rc, stdout, _stderr = cmd_runner(argv, timeout)
     if rc != 0 or not stdout.strip():
         return None
