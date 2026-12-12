@@ -6,6 +6,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
+from ... import __version__
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
 from .catalog import detect_platform_from_url
@@ -26,7 +27,7 @@ _REDLIB = "redlib.hbubli.cc"
 def _get(transport: HttpTransport, url: str, accept: str) -> Any:
     headers = {"Accept": accept}
     if "application/rss+xml" in accept:
-        headers["User-Agent"] = "yichen-research/0.5.0 (public RSS reader)"
+        headers["User-Agent"] = f"yichen-research/{__version__} (public RSS reader)"
     resp = transport("GET", url, headers, None, 12.0, False)
     if resp.status == 429:
         raise PublicSourceError("public_search_limited", "Public feed rate limited.", delay=retry_after(resp.headers))

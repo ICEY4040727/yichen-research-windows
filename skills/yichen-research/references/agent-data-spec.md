@@ -66,6 +66,8 @@ For one public query, run `--plan` offline. Supply its `input` object alone to `
 {"platform":"weibo","mode":"user","query":"央视新闻","results":[{"url":"https://weibo.com/cctvxinwen","title":"央视新闻"}]}
 ```
 
+For LinkedIn, the default content search discovers jobs. Use `--tier free --search-type posts` for public posts and articles. Keep this mode for both planning and importing. Only jobs accept a location. Bilibili and YouTube imports preserve the snippet if the video ID or description cannot be confirmed. `video_description` indicates verified public description text. Request a direct transcript separately. On X, `repost_original` keeps the repost URL in `source_post_url` and points the canonical URL and metrics to the original.
+
 A result needs a valid HTTPS object URL and public descriptive information. Optional fields are `title`, `description`, `author` and `published`. Do not include passwords, cookies, access tokens, signed links, metrics or provider payloads. Limit the file to 256 KiB and 50 entries. Keep a record of the original source separately. Imports deduplicate and validate the platform, object type and any author or community restriction. Search can optionally read up to `--read-limit` public objects (default two, maximum ten). Set it to zero to process imported search results offline. Imports always preserve their source restriction. Collections accept only a Weibo UID or a Reddit community.
 
 Use the host's independent public search or a permitted existing export. `optional_quota_sources` lists potential exporters only. TinyFish, Firecrawl, Tavily and account-based AnySearch are never invoked by the importer. Confirm access and a no-charge allowance separately. A locally present key does not establish either.

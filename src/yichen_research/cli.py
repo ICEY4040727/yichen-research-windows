@@ -213,7 +213,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch = sub.add_parser("search", parents=[shared_opts], help="Cross-platform keyword, creator, company, job, or ad search")
     p_srch.add_argument("--query", action="append", required=True, help="Format: platform:keyword (or pair with --platform)")
     p_srch.add_argument("--platform", default=None)
-    p_srch.add_argument("--search-type", default="content", choices=["content", "user", "topic", "company", "ads"])
+    p_srch.add_argument("--search-type", default="content", choices=["content", "user", "topic", "company", "ads", "posts"],
+                        help="LinkedIn defaults to jobs. Use posts for free public posts and articles.")
     p_srch.add_argument("--read-limit", type=int, default=2, help="Optional public body reads per query, 0 to 10")
     p_srch.add_argument("--within", action="append", metavar="TYPE:TARGET",
                         help="Filter 1–3 post:, profile: or collection: sources. Use article: for embedded Channels leads")
@@ -279,6 +280,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.tier != "free" or args.command not in
                 {"search", "collection", "doctor", "posts", "profiles", "comments", "preview", "hot"}):
             raise ValueError("Recovery options require --tier free on a read or doctor command.")
+        if getattr(args, "search_type", None) == "posts" and args.tier != "free":
+            raise ValueError("LinkedIn public post discovery requires --tier free.")
         if within and (offline_plan or supplied is not None or cache_hours or args.state_file or len(args.query) != 1
                        or args.sort != "relevance" or args.search_type != "content" or args.location or args.region):
             raise ValueError("Use --within with one public content query and no location, plan, import, history or cursor.")

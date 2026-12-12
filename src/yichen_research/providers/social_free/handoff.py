@@ -51,7 +51,7 @@ def plan(args: Any) -> Dict[str, Any]:
         else:
             raise ValueError("Only Reddit and Weibo support public link imports for collections.")
     elif (mode == "user" and "search_user" not in cov.tier1_native + cov.tier1_limited
-          or mode == "topic" and platform != "xiaohongshu" or mode == "company" and platform != "linkedin"
+          or mode == "topic" and platform != "xiaohongshu" or mode in {"company", "posts"} and platform != "linkedin"
           or "://" in query or "site:" in query.lower()):
         raise ValueError("Unsupported public search mode or keyword. Use a plain term.")
     effective = "jobs" if platform == "linkedin" and mode == "content" else mode

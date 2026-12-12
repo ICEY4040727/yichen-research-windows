@@ -179,7 +179,7 @@ class SocialFreeProvider(ResearchProvider):
                 errors.append({"platform": plat, "query": qtext, "code": "unsupported_filter",
                                "message": "Location is for LinkedIn jobs. Region is for official ads."})
                 continue
-            if search_type == "ads" or (search_type == "company" and plat != "linkedin") or (
+            if search_type == "ads" or (search_type in {"company", "posts"} and plat != "linkedin") or (
                 search_type in {"user", "profile", "account"} and not self.can_handle_free(plat, "search_user")
             ) or (search_type == "topic" and plat not in {"tiktok", "zhihu", "xiaohongshu"}):
                 errors.append({"platform": plat, "query": qtext, "code": "unsupported_filter",
@@ -234,7 +234,8 @@ class SocialFreeProvider(ResearchProvider):
 
         incomplete = any(w in {"public_read_limited", "body_unavailable", "profile_unavailable", "fresh_share_required",
                                "exact_user_only", "query_match_unconfirmed", "feed_only", "exact_topic_only",
-                               "scoped_feed_only", "within_only", "historical_links_only", "supplied_links_only"}
+                               "scoped_feed_only", "within_only", "historical_links_only", "supplied_links_only",
+                               "original_post_only"}
                          for w in warnings)
         status = "completed" if all_items and not errors and not incomplete else ("partial" if all_items else "failed")
         return ResearchEnvelope(
@@ -273,9 +274,31 @@ class SocialFreeProvider(ResearchProvider):
                     break
         return warnings
 
+    @staticmethod
+    def _video_matches(platform: str, url: str, payload: Any) -> bool:
+        """Verify the response's ID, not an item ID inferred from the requested URL."""
+        if not isinstance(payload, dict):
+            return False
+        path = urllib.parse.urlsplit(url).path.rstrip("/")
+        if platform == "bilibili":
+            data = payload.get("data")
+            view = data.get("View") if isinstance(data, dict) else None
+            if not isinstance(view, dict):
+                return False
+            expected = path.rsplit("/", 1)[-1]
+            if re.fullmatch(r"BV[0-9A-Za-z]{10}", expected):
+                return view.get("bvid") == expected
+            return bool(re.fullmatch(r"av[0-9]+", expected, re.I)
+                        and str(view.get("aid")) == expected[2:])
+        from .discovery import _content_identity
+        expected = _content_identity(url, "youtube")[1]
+        return bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", expected)
+                    and (payload.get("videoId") or payload.get("id")) == expected)
+
     def _read_public_bodies(self, plat: str, items: List[NormalizedItem], read_limit: int,
                             attempts: Optional[List[dict]] = None) -> List[str]:
-        if plat not in {"wechat", "wechat_channels", "zhihu", "xiaohongshu", "linkedin",
+        video = plat in {"bilibili", "youtube"}
+        if not video and plat not in {"wechat", "wechat_channels", "zhihu", "xiaohongshu", "linkedin",
                         "weibo", "reddit", "tiktok", "douyin", "kuaishou", "threads", "instagram", "facebook", "x"}:
             return []
         warnings = []
@@ -283,7 +306,9 @@ class SocialFreeProvider(ResearchProvider):
                       if i.item_type == "search_hit" and detect_platform_from_url(i.canonical_url or "") == plat]
         for hit in candidates:
             hit.extra.setdefault("content_scope", "snippet")
-        if candidates and plat == "linkedin" and self.discovery_pool.limited("linkedin_public"):
+        jobs = plat == "linkedin" and any(is_deep_platform_content_url(
+            hit.canonical_url or "", "linkedin", "jobs") for hit in candidates)
+        if jobs and self.discovery_pool.limited("linkedin_public"):
             record(attempts, "body", "cooldown", wait=self.discovery_pool.remaining("linkedin_public"))
             return ["public_read_limited"]
         for hit in candidates:
@@ -293,31 +318,42 @@ class SocialFreeProvider(ResearchProvider):
                 record(attempts, "body", "fresh_share_required")
                 continue
             try:
-                body, _, _ = self._fetch_one("post", plat, url, options={"limit": 1})
+                body, payload, _ = self._fetch_one("post", plat, url, options={"limit": 1})
                 if (not body or body[0].item_type != "post" or not body[0].text
                         or body[0].extra.get("content_scope") == "snippet"):
                     warnings.append("body_unavailable")
                     record(attempts, "body", "body_unavailable")
                     continue
                 item = body[0]
-                if (item.platform != plat or (hit.item_id and item.item_id and hit.item_id != item.item_id)):
+                if (item.platform != plat or (hit.item_id and item.item_id and hit.item_id != item.item_id)
+                        or (video and not self._video_matches(plat, url, payload))):
                     warnings.append("body_unavailable")
                     record(attempts, "body", "public_identity_mismatch")
                     continue
                 record(attempts, "body", "ok", 1)
+                if plat == "x" and item.extra.get("content_scope") == "repost_original":
+                    # Do not combine original-post metrics with a repost URL or the index title.
+                    warnings.append("original_post_only")
+                    hit.canonical_url = item.canonical_url
+                    hit.extra["source_post_url"] = item.extra["source_post_url"]
+                    hit.title, hit.author_name, hit.published_at = None, None, None
                 hit.item_id = item.item_id or hit.item_id
+                hit.author_handle = item.author_handle or hit.author_handle
+                hit.author_id = item.author_id or hit.author_id
                 hit.text = item.text
                 hit.title = item.title or hit.title
                 hit.author_name = item.author_name or hit.author_name
                 hit.published_at = item.published_at or hit.published_at
-                hit.extra["content_scope"] = item.extra.get("content_scope") or "body"
+                hit.extra["content_scope"] = ("video_description" if video
+                                              else item.extra.get("content_scope") or "body")
                 hit.metrics.update({key: val for key, val in item.metrics.items() if val is not None})
                 hit.approx_metrics.update(item.approx_metrics)
+                hit.missing_fields = [k for k in hit.missing_fields if hit.metrics.get(k.removeprefix("metrics.")) is None]
             except OPTIONAL_ERRORS as exc:
                 failure = classify(exc)
                 record(attempts, "body", failure.code, wait=failure.delay or 0)
                 if isinstance(exc, PublicSourceError) and exc.code == "public_read_limited":
-                    if plat == "linkedin":
+                    if jobs:
                         self.discovery_pool.mark_limited("linkedin_public", exc.delay)
                     warnings.append(exc.code)
                     break

@@ -12,7 +12,7 @@ from ..providers.social_free.catalog import (
 _PUBLIC = {
     "bilibili": (
         "站内视频和用户搜索、热门视频、热词、作者名片、分集、投稿与回复。热词可回退 NewsNow。",
-        "查作品用 BV 号或详情链接。查完整合集要提供具体合集链接。仅给作者 ID 可能只得到预览。"
+        "查作品用 BV 号或详情链接。导入链接补读时核对 BV 或 AV 号，video_description 为视频简介。查完整合集要提供具体合集链接。仅给作者 ID 可能只得到预览。"
         "热门视频用 --board popular，排行用 ranking，热词用 hotword。热词编号不代表播放量。",
         "hot bilibili --board popular --limit 3"),
     "weibo": (
@@ -62,7 +62,7 @@ _PUBLIC = {
         "collection kuaishou:brilliant --limit 3"),
     "youtube": (
         "yt-dlp、频道与播放列表 Atom、视频页、字幕、社区、oEmbed、Return YouTube Dislike 辅助统计和网页索引。",
-        "安装可在 PATH 找到的 yt-dlp 可提高搜索和详情覆盖。频道用 @名称或 UC 标识。"
+        "安装可在 PATH 找到的 yt-dlp 可提高搜索和详情覆盖。频道用 @名称或 UC 标识。补读会核对视频 ID，video_description 只表示简介。"
         "部分频道无短视频或直播订阅源。字幕须由平台公开。公开层缺少热榜和评论，可单独配置官方通道。",
         "profiles youtube:@3blue1brown --no-posts"),
     "reddit": (
@@ -83,8 +83,8 @@ _PUBLIC = {
         "评论用 --include-replies 时父评论和回复共用 --limit。站点可能按地区限制内容。",
         "search --query 'tiktok:tiktok' --search-type user --limit 3"),
     "linkedin": (
-        "公开职位检索与详情、公司联想、职位和个人索引、动态与公司页 JSON-LD、精选评论。",
-        "默认搜索职位，可加 --location。公司用 --search-type company，个人用 user。"
+        "公开职位检索与详情、公司联想、动态与文章检索、职位和个人索引、动态与公司页 JSON-LD、精选评论。",
+        "默认搜索职位，可加 --location。公司用 --search-type company，个人用 user。免费层搜索公开动态与文章用 --search-type posts，不能加工作地点。"
         "评论须给公开动态链接。职位不支持评论。主页返回一份资料，--limit 单独限制附带动态。"
         "搜索或补读遇到 429 时，跨进程暂停相关请求，优先遵守 Retry-After，无有效提示时默认 15 分钟。"
         "索引可能仍有结果。限定工作地点时不改查其他地区。",

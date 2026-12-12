@@ -176,3 +176,36 @@ class PublicHandoffTests(unittest.TestCase):
                       ["--within", "profile:youtube:@demo", "--state-file", "unused", "--stream", "case"]):
             with patch("yichen_research.cli.default_registry", side_effect=AssertionError):
                 self.assertEqual(cli(["--tier", "free", "search", "--query", "youtube:demo", *extra])[0], 2)
+
+    def test_linkedin_post_recovery_does_not_switch_to_jobs_or_people(self):
+        base = ["--tier", "free", "search", "--query", "linkedin:science", "--search-type", "posts"]
+        with patch("yichen_research.cli.default_registry", side_effect=AssertionError("no registry for plans")):
+            rc, info = cli(base + ["--plan"])
+            self.assertEqual(rc, 0)
+            self.assertIn("site:linkedin.com/posts", info["site_query"])
+            self.assertNotIn("jobs", info["site_query"])
+            self.assertEqual(info["input"]["mode"], "posts")
+        valid = ["https://www.linkedin.com/posts/acme_science-123456789",
+                 "https://www.linkedin.com/pulse/science-story"]
+        invalid = ["https://www.linkedin.com/jobs/view/123456789",
+                   "https://www.linkedin.com/company/science", "https://www.linkedin.com/in/scientist"]
+        data = info["input"]
+        data["results"] = [{"url":url,"title":"science"} for url in valid + invalid]
+        rc, hits = cli(base + ["--read-limit","0","--candidates","-"], data)
+        self.assertEqual(rc, 0)
+        self.assertEqual([i["canonical_url"] for i in hits["items"]], valid)
+        data["mode"] = "content"
+        rc, jobs = cli(base[:-2] + ["--read-limit","0","--candidates","-"],data)
+        self.assertEqual(rc, 0)
+        self.assertEqual([i["canonical_url"] for i in jobs["items"]], invalid[:1])
+
+    def test_post_discovery_is_explicitly_free_and_not_a_job_location_filter(self):
+        with patch("yichen_research.cli.default_registry", side_effect=AssertionError("no external lookup")):
+            for extra in ([],["--tier","sba"],["--tier","auto"],["--tier","official"]):
+                self.assertEqual(cli(extra+["search","--query","linkedin:demo","--search-type","posts"])[0],2)
+            for query, rest in (("facebook:term",[]), ("linkedin:term",["--location","Los Angeles"])):
+                self.assertEqual(cli(["--tier","free","search","--query",query,"--search-type","posts",*rest,"--plan"])[0],2)
+        rc, res = cli(["--tier","free","search","--query","linkedin:demo","--search-type","posts","--no-index","--explain"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(res["errors"][0]["code"],"public_index_disabled")
+        self.assertFalse(any(x["route"] == "jobs" for x in res["attempts"]))

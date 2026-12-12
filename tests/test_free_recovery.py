@@ -469,3 +469,113 @@ class Recovery(unittest.TestCase):
         self.assertEqual([i.item_id for i in result.items], ["222222222222"])
         self.assertFalse(any("anysearch" in url for url in urls))
         self.assertEqual(result.status, "partial")
+
+
+class CandidateReadBack(unittest.TestCase):
+    """A supplied preview can become a verified description, never a transcript."""
+
+    @staticmethod
+    def import_one(platform, url, wire, budget=1, runner=None):
+        p = SocialFreeProvider(transport=wire, cmd_runner=runner or Mock(side_effect=AssertionError("command")))
+        p.candidates = [{"url": url, "title": "Demo from the index", "description": "index hint"}]
+        return p.search([platform + ":Demo"], limit=1, read_limit=budget, explain=True, no_index=True)
+
+    def test_bili_bv_and_av_have_to_match_the_returned_video(self):
+        for code, identifier in [("BV1GJ411x7h7", "bvid=BV1GJ411x7h7"), ("av321", "aid=321")]:
+            for good in [True, False]:
+                view = {"title": "Demo video", "desc": "Demo description", "stat": {"view": 8},
+                        "aid": 321 if good else 123, "bvid": "BV1GJ411x7h7" if good else "BV1xx411c7mD"}
+                wire = Mock(return_value=reply({"code": 0, "data": {"View": view}}))
+                env = self.import_one("bilibili", "https://www.bilibili.com/video/" + code, wire)
+                self.assertEqual(wire.call_count, 1)
+                self.assertIn(identifier, wire.call_args.args[1])
+                self.check_video(env, good)
+
+    def test_youtube_watch_and_short_links_verify_returned_video_id(self):
+        for path in ("www.youtube.com/watch?v=abcdefghijk", "youtu.be/abcdefghijk", "www.youtube.com/shorts/abcdefghijk"):
+            for actual in ["abcdefghijk", "zzzzzzzzzzz", None]:
+                def read(method, url, *_):
+                    if url.startswith("https://returnyoutubedislikeapi.com/"):
+                        return reply({"likes": 3})
+                    self.assertEqual(url, "https://www.youtube.com/watch?v=abcdefghijk")
+                    player = {"videoDetails": {"title": "Demo", "shortDescription": "Demo description", "videoId": actual}}
+                    return reply("<script>var ytInitialPlayerResponse = " + json.dumps(player) + ";</script>")
+                self.check_video(self.import_one("youtube", "https://" + path, read), actual == "abcdefghijk")
+
+    def test_youtube_local_metadata_id_checked_and_no_text_preserves_preview(self):
+        for actual, text in [("abcdefghijk", "Demo description"), ("zzzzzzzzzzz", "Demo description"), ("abcdefghijk", "")]:
+            cmd = Mock(return_value=(0, json.dumps({"id":actual, "title":"Demo", "description":text}), ""))
+            result = self.import_one("youtube", "https://youtu.be/abcdefghijk", lambda *_: reply(""), runner=cmd)
+            self.check_video(result, actual == "abcdefghijk" and bool(text))
+            self.assertEqual(cmd.call_count, 1)
+
+    def check_video(self, result, good):
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(len(result.items), 1)
+        row = result.items[0]
+        self.assertEqual(row.extra["content_scope"], "video_description" if good else "snippet")
+        self.assertEqual(row.text, "Demo description" if good else "index hint")
+        self.assertIsNone(row.transcript)
+        if not good:
+            self.assertIn("body_unavailable", result.coverage["warnings"])
+            self.assertFalse(row.item_id)
+            self.assertFalse(any(v is not None for v in row.metrics.values()))
+
+    def test_zero_budget_still_means_no_video_requests(self):
+        bad = Mock(side_effect=AssertionError("no reads"))
+        for p, link in [("youtube", "https://youtu.be/abcdefghijk"), ("bilibili","https://www.bilibili.com/video/av321")]:
+            env = self.import_one(p,link,bad,0)
+            self.assertEqual(env.items[0].extra["content_scope"], "snippet")
+        bad.assert_not_called()
+
+    def test_x_import_retains_repost_source_but_attributes_the_body_to_original(self):
+        payload={"status":{"id":"111","text":"Demo from author","author":{"screen_name":"origin"},
+                           "reposted_by":{"screen_name":"demo"},"reposts":3}}
+        target = "https://x.com/demo/status/222"
+        env=self.import_one("x", target, lambda *_: reply(payload))
+        self.assertEqual(len(env.items),1)
+        row = env.items[0]
+        self.assertEqual(row.canonical_url,"https://x.com/origin/status/111")
+        self.assertEqual(row.item_id,"111")
+        self.assertEqual(row.extra["source_post_url"],target)
+        self.assertEqual(row.extra["content_scope"],"repost_original")
+        self.assertIn("original_post_only", env.coverage["warnings"])
+        self.assertEqual(row.metrics["shares"],3)
+        self.assertNotEqual(row.title,"Demo from the index")
+
+    def test_watch_page_rate_limit_stops_download_helpers_and_further_video_probes(self):
+        wire = Mock(return_value=reply("", 429, {"Retry-After":"75"}))
+        helper = Mock(side_effect=AssertionError("do not retry a throttled video via yt-dlp"))
+        p = SocialFreeProvider(transport=wire, cmd_runner=helper)
+        p.candidates = [{"url":"https://youtu.be/"+vid, "title":"Demo"} for vid in ("abcdefghijk","zzzzzzzzzzz")]
+        result = p.search(["youtube:Demo"], limit=2, read_limit=2, explain=True)
+        self.assertEqual(len(result.items),2)
+        self.assertEqual(wire.call_count,1)
+        helper.assert_not_called()
+        self.assertIn("public_read_limited",result.coverage["warnings"])
+        self.assertTrue(any(step.get("retry_after_seconds")==75 for step in result.coverage["attempts"]))
+
+    def test_guest_job_limit_does_not_prevent_reading_an_unrelated_public_post(self):
+        p = SocialFreeProvider(transport=Mock(side_effect=AssertionError))
+        p.discovery_pool.mark_limited("linkedin_public", 20)
+        url = "https://www.linkedin.com/posts/demo_science-123456789"
+        p.candidates = [{"url":url,"title":"Demo"}]
+        from yichen_research.core.interface import NormalizedItem
+        post = NormalizedItem("social","social_free","linkedin","post",url,text="Demo from post")
+        with patch.object(p, "_fetch_one", return_value=([post],{},{})) as lookup:
+            env=p.search(["linkedin:Demo"],search_type="posts",read_limit=1)
+        lookup.assert_called_once()
+        self.assertEqual(env.items[0].text, "Demo from post")
+        self.assertTrue(p.discovery_pool.limited("linkedin_public"))
+
+    def test_mismatched_video_is_rejected_on_direct_reads_too(self):
+        for url, body in [
+            ("https://www.bilibili.com/video/BV1GJ411x7h7", {"code":0, "data":{"View":{"bvid":"BV1xx411c7mD","title":"wrong"}}}),
+            ("https://www.bilibili.com/video/av321", {"code":0, "data":{"View":{"aid":765,"title":"wrong"}}}),
+            ("https://www.youtube.com/watch?v=abcdefghijk",
+             '<script>var ytInitialPlayerResponse = {"videoDetails":{"title":"wrong","videoId":"zzzzzzzzzzz"}};</script>')]:
+            wire = Mock(return_value=reply(body))
+            env = SocialFreeProvider(transport=wire).fetch("post",[url])
+            self.assertFalse(env.items)
+            self.assertEqual(wire.call_count,1)
+            self.assertEqual(env.errors[0]["code"],"public_identity_mismatch")

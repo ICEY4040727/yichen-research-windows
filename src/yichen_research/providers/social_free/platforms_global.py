@@ -199,11 +199,16 @@ def youtube_post(
         True,
     )
     transcript: Optional[str] = None
+    if watch_resp.status == 429:
+        raise PublicSourceError("public_read_limited", "YouTube watch page rate limited.",
+                                delay=retry_after(watch_resp.headers))
     if watch_resp.status == 200 and watch_resp.body:
         html_text = watch_resp.text()
         player = extract_assigned_json(html_text, "var ytInitialPlayerResponse =") or {}
         vd = player.get("videoDetails") or {}
         micro = ((player.get("microformat") or {}).get("playerMicroformatRenderer")) or {}
+        if vd.get("videoId") and vd["videoId"] != vid:
+            raise PublicSourceError("public_identity_mismatch", "YouTube returned a different video.")
         if vd.get("title") or vd.get("videoId"):
             if include_transcript:
                 with suppress(*OPTIONAL_ERRORS):
@@ -252,6 +257,8 @@ def youtube_post(
     # Fallback: optional local yt-dlp, then oEmbed
     ytd = run_ytdlp_json(canonical, cmd_runner=cmd_runner)
     if ytd:
+        if ytd.get("id") and ytd["id"] != vid:
+            raise PublicSourceError("public_identity_mismatch", "YouTube metadata belongs to a different video.")
         metrics, approx, missing = extract_metrics(
             {
                 "views": ytd.get("view_count"),

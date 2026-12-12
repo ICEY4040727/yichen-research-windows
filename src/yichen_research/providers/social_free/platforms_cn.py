@@ -263,6 +263,8 @@ def bilibili_post(
         raise ValueError(f"Could not parse Bilibili BV/AV ID from {url_or_id!r}")
     qs = f"bvid={bvid}" if bvid else f"aid={aid}"
     resp = transport("GET", f"https://api.bilibili.com/x/web-interface/view/detail?{qs}", _BILI_HEADERS, None, 15.0, True)
+    if resp.status == 429:
+        raise PublicSourceError("public_read_limited", "Bilibili detail rate limited.", delay=retry_after(resp.headers))
     if resp.status != 200:
         raise RuntimeError(f"Bilibili view/detail returned HTTP {resp.status}")
     payload = resp.json()
@@ -270,6 +272,9 @@ def bilibili_post(
         raise RuntimeError(f"Bilibili view/detail error code={payload.get('code')}: {payload.get('message')}")
     data = payload.get("data") or {}
     view = data.get("View") or {}
+    if ((bvid and view.get("bvid") and view["bvid"] != bvid) or
+            (aid and view.get("aid") is not None and str(view["aid"]) != str(aid))):
+        raise PublicSourceError("public_identity_mismatch", "Bilibili returned a different video.")
     stat = view.get("stat") or {}
     owner = view.get("owner") or {}
     tags = [t.get("tag_name") for t in (data.get("Tags") or []) if isinstance(t, dict) and t.get("tag_name")]
