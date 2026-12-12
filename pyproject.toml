@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yichen-research-skill"
-version = "0.1.0"
-description = "Pluggable multi-source research skill and Agent-ready cleaned data framework (Social Media provider live via SocialBatchAPI; extensible to web, ecommerce, SEO, and more)."
+version = "0.3.0"
+description = "Free-first social research with public, official, local and budgeted batch providers."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"

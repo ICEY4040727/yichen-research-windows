@@ -78,29 +78,47 @@ class QuoteResult:
             out["estimated_usd"] = self.estimated_usd
         if self.covered_by_signup_bonus is not None:
             out["covered_by_signup_bonus"] = self.covered_by_signup_bonus
-        invalid_raw = [it for it in self.items if isinstance(it, dict) and not it.get("valid", True)]
-        if invalid_raw:
+        # A caption quote may be only a lower bound. Preserve server-supplied
+        # amounts rather than recomputing per-platform caps from page size.
+        for key in (
+            "estimate_is_minimum", "estimate_may_be_lower", "lowest_possible_total_credits",
+            "lowest_possible_total_usd", "max_total_credits_free_tier", "max_total_usd_free_tier",
+            "max_total_credits_paid_tier", "max_total_usd_paid_tier", "reserved_total_usd",
+            "signup_bonus_coverage", "duplicate_items", "unexpanded_links",
+        ):
+            if key in self.raw and isinstance(self.raw[key], (int, float, bool, str)):
+                out[key] = self.raw[key]
+        pricing = self.raw.get("transcript_pricing")
+        if isinstance(pricing, dict):
+            out["transcript_pricing"] = {
+                k: pricing[k] for k in (
+                    "caption_addon_credits", "caption_addon_credits_by_platform",
+                    "caption_addon_varies_by_platform", "speech_to_text_per_minute_credits",
+                    "free_tier_max_minutes_per_item", "paid_tier_max_minutes_per_item",
+                    "speech_to_text_per_minute_usd", "caption_addon_usd",
+                ) if k in pricing
+            }
+            if pricing.get("speech_to_text_per_minute_credits"):
+                out["transcript_pricing"]["when_no_captions"] = "Speech recognition may be billed per minute instead of the caption add-on."
+        if self.invalid_items:
             from ..providers.social_free.http_utils import redact_secrets, sanitize_public_target
 
-            clean_invalid: List[Dict[str, Any]] = []
-            for it in invalid_raw:
-                entry: Dict[str, Any] = {}
-                if it.get("index") is not None:
-                    entry["index"] = it["index"]
-                if it.get("platform"):
-                    entry["platform"] = it["platform"]
-                for tk in ("target", "url", "query"):
-                    if it.get(tk) not in (None, ""):
-                        entry[tk] = sanitize_public_target(it[tk])
-                if it.get("code"):
-                    entry["code"] = str(it["code"])
-                msg_val = it.get("message") or it.get("error")
-                if msg_val not in (None, ""):
-                    entry["message"] = redact_secrets(msg_val)
-                if entry:
-                    clean_invalid.append(entry)
-            if clean_invalid:
-                out["invalid_details"] = clean_invalid
+            details = []
+            for index, it in enumerate(self.items):
+                if not isinstance(it, dict) or it.get("valid", True):
+                    continue
+                entry = {"index": it["index"] if isinstance(it.get("index"), int) else index}
+                for key in ("input", "target", "url", "query", "platform"):
+                    if it.get(key) not in (None, ""):
+                        entry[key] = sanitize_public_target(it[key])
+                if it.get("error_code") or it.get("code"):
+                    entry["code"] = redact_secrets(it.get("error_code") or it["code"])
+                msg = it.get("message") or it.get("error")
+                if msg:
+                    entry["message"] = redact_secrets(msg)
+                details.append(entry)
+            if details:
+                out["invalid_details"] = details
         return out
 
 
@@ -165,6 +183,7 @@ class NormalizedItem:
             "video_url",
             "audio_url",
             "audio_urls",
+            "embedded_audio_count",
             "image_urls",
             "live_photo_urls",
             "live_streams",
@@ -173,6 +192,9 @@ class NormalizedItem:
             "length_seconds",
             "subreddit",
             "non_commercial_only",
+            "content_scope",
+            "parent_id",
+            "transcript_source",
             "event_time_text",
             "event_place",
             "embedded_video_ids",
@@ -229,11 +251,10 @@ class ResearchEnvelope:
             out["batch_id"] = self.batch_id
         credits = self.billing.get("charged_credits") if self.billing else None
         settlement_unknown = bool(self.billing.get("settlement_unknown")) if self.billing else False
-        if (
-            credits not in (None, 0, 0.0)
-            or settlement_unknown
-            or (self.status in {"queued", "processing"} and self.batch_id)
-        ):
+        pending = self.billing.get("settlement_pending") or (
+            self.status in {"queued", "processing"} and self.batch_id
+        )
+        if (credits is not None and self.batch_id) or credits not in (None, 0, 0.0) or settlement_unknown or pending:
             b_out = {
                 k: v
                 for k, v in self.billing.items()
@@ -241,11 +262,16 @@ class ResearchEnvelope:
             }
             if settlement_unknown:
                 b_out["charged_credits"] = None
+                b_out.pop("charged_usd", None)
                 b_out["settlement"] = "unknown"
-            elif not b_out and self.status in {"queued", "processing"}:
-                b_out["charged_credits"] = None
+            elif pending:
+                b_out.setdefault("charged_credits", None)
                 b_out["settlement"] = "pending"
             out["billing"] = b_out
+        if self.coverage.get("resume_offset"):
+            out["resume_offset"] = self.coverage["resume_offset"]
+        if self.coverage.get("warnings"):
+            out["warnings"] = list(self.coverage["warnings"])
         if self.coverage.get("incremental_stream"):
             out["incremental"] = {
                 "stream": self.coverage.get("incremental_stream"),

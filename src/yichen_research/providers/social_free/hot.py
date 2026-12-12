@@ -22,7 +22,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem, ResearchEnvelope
 from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
-from .catalog import normalize_platform
+from .catalog import normalize_platform, detect_platform_from_url
+from .enrichment import OPTIONAL_ERRORS
 from .http_utils import (
     DEFAULT_UA,
     HttpTransport,
@@ -98,6 +99,8 @@ def fetch_hot(
         )
     try:
         items, raw_payload, _meta = fn(limit=max(1, min(limit, 100)), board=board, region=region, transport=transport)
+        if not items:
+            raise RuntimeError("The public chart returned no entries.")
     except Exception as exc:
         from .http_utils import redact_secrets
 
@@ -134,18 +137,26 @@ def _newsnow_fallback(
     transport: HttpTransport,
     primary_err: str = "",
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    nn = transport(
-        "GET",
-        f"https://newsnow.busiyi.world/api/s?id={urllib.parse.quote(newsnow_id)}",
-        {"Accept": "application/json"},
-        None,
-        15.0,
-        True,
-    )
-    if nn.status != 200:
-        raise RuntimeError(f"{platform} primary hot failed ({primary_err}) and NewsNow fallback returned HTTP {nn.status}")
-    nn_payload = nn.json()
-    nn_rows = nn_payload.get("items") or []
+    try:
+        nn = transport("GET", f"https://newsnow.busiyi.world/api/s?id={urllib.parse.quote(newsnow_id)}",
+                       {"Accept": "application/json"}, None, 10.0, True)
+        nn_payload = nn.json() if nn.status == 200 else {}
+        nn_rows = [x for x in nn_payload.get("items") or [] if isinstance(x, dict) and x.get("title")]
+    except OPTIONAL_ERRORS:
+        nn_rows = []
+    if not nn_rows:
+        # Do not substitute unrelated charts (e.g. daily videos for hot search terms).
+        board_id = {"zhihu": "mproPpoq6O", "douyin": "DpQvNABoNE", "weibo": "KqndgxeLl9"}.get(platform)
+        if not board_id:
+            raise RuntimeError(f"No alternative public chart for {platform} ({primary_err}).")
+        resp = transport("GET", f"https://tophub.today/n/{board_id}", {"User-Agent": DEFAULT_UA}, None, 10.0, True)
+        rows = re.findall(r'<td[^>]*class="al"[^>]*>.*?<a\s[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                          resp.text(), re.DOTALL | re.IGNORECASE) if resp.status == 200 else []
+        nn_rows = [{"title": strip_html(title), "url": url} for url, title in rows
+                   if detect_platform_from_url(url) == platform and strip_html(title)]
+        if not nn_rows:
+            raise RuntimeError(f"The primary and secondary charts are unavailable for {platform}.")
+        nn_payload = {"items": nn_rows}
     items: List[NormalizedItem] = []
     for idx, row in enumerate(nn_rows[:limit], 1):
         extra_obj = row.get("extra") if isinstance(row.get("extra"), dict) else {}
@@ -490,34 +501,7 @@ def _hot_zhihu(
         if items:
             return items, payload, {"backend": "zhihu_open_hot_list", "max_available": 30}
 
-    # Zero-login edge-cached fallback: NewsNow public Zhihu hot feed
-    nn = transport("GET", "https://newsnow.busiyi.world/api/s?id=zhihu", {"Accept": "application/json"}, None, 15.0, True)
-    if nn.status != 200:
-        raise RuntimeError(f"Zhihu hot-list returned HTTP {resp.status} and NewsNow fallback HTTP {nn.status}")
-    nn_payload = nn.json()
-    nn_rows = nn_payload.get("items") or []
-    items = []
-    for idx, row in enumerate(nn_rows[:limit], 1):
-        extra_obj = row.get("extra") if isinstance(row.get("extra"), dict) else {}
-        heat_raw = str(extra_obj.get("info") or "").replace("热度", "").strip()
-        metrics, approx, missing = extract_metrics({"views": heat_raw or None})
-        items.append(
-            NormalizedItem(
-                source_domain="social",
-                provider_id="social_free",
-                platform="zhihu",
-                item_type="hot_topic",
-                canonical_url=clean_text(row.get("url")),
-                item_id=str(row.get("id") or idx),
-                title=clean_text(row.get("title")),
-                text=clean_text(extra_obj.get("hover"), max_chars=400),
-                metrics=metrics,
-                approx_metrics=approx,
-                missing_fields=missing,
-                extra={"hot_rank": idx, "detail_text": clean_text(extra_obj.get("info"))},
-            )
-        )
-    return items, nn_payload, {"backend": "zhihu_newsnow_fallback"}
+    return _newsnow_fallback("zhihu", "zhihu", limit=limit, transport=transport, primary_err=f"HTTP {resp.status}")
 
 
 def _hot_kuaishou(

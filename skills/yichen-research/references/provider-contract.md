@@ -32,6 +32,12 @@
 4. Register the provider inside `default_registry()` in `src/yichen_research/core/registry.py`.
 5. Keep external runtime dependencies at zero (Python 3.9+ stdlib) whenever possible, and inject a callable HTTP `transport` into the client constructor so unit tests run 100% offline.
 
-## Dynamic Platform Expansion
+## Routing and live status
 
-Providers should never hardcode platform lists when the upstream service exposes a live catalog. For example, `SocialBatchProvider` dynamically reads platforms and `paused_actions` from `GET /v1/pricing`, so adding new platforms upstream takes effect immediately with zero client edits.
+`matrix` uses the local adapter catalog. Live paid actions and pauses come from `GET /v1/status`. An omitted platform is unknown. `GET /v1/pricing` reports rates. Use the quote endpoint for the requested operation and options. New targets need catalog entries, parsers and tests before they should be advertised.
+
+Private adapters can run first when explicitly enabled. `--tier local` confines a request to those adapters. The default path tries matching public and official routes. Paid fallback is possible only with a configured paid key. Never silently replace an ad, company, user or filtered query with a paid keyword search. Empty public results and missing optional fields must not initiate paid retries.
+
+`doctor` distinguishes configuration from authorization and successful data retrieval. Live public probes sample one action for each platform. Official checks require their own permissions. The Douyin CLI status check does not enumerate a person's videos. A separate user-authorized sample is required for transcript verification.
+
+The CLI enables preflight and a local SQLite receipt journal by default. Direct Python provider calls should set `receipt_dir` and request `preflight=True` or pass a per-call `max_credits` when using paid methods. Test failure paths with controlled transports before using real quotas.

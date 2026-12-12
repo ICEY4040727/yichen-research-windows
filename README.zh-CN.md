@@ -1,45 +1,55 @@
 # yichen-research-skill
 
-[English](README.md)
+[English](README.md) · [Skill 使用说明](skills/yichen-research/SKILL.md) · [输出字段](skills/yichen-research/references/agent-data-spec.md)
 
-面向 AI Agent 的 16 大社媒研究 CLI 与 Skill（零第三方 Python 依赖，免费优先）。
+面向社媒调研的 Python 3.9+ 命令行工具。核心只使用标准库。部分采集方式需要本地 `yt-dlp`、平台 API 或已授权的官方 CLI。平台包括 `bilibili`、`weibo`、`wechat`、`zhihu`、`douyin`、`xiaohongshu`（含 RedNote）、`wechat_channels`、`kuaishou`、`youtube`、`reddit`、`x`、`tiktok`、`linkedin`、`instagram`、`facebook`、`threads`。
 
-覆盖平台：`bilibili`、`weibo`、`wechat`、`zhihu`、`douyin`、`xiaohongshu`（含 RedNote）、`wechat_channels`、`kuaishou`、`youtube`、`reddit`、`x`、`tiktok`、`linkedin`、`instagram`、`facebook`、`threads`。
+## 构建和验证
 
-## 安装
+在仓库根目录运行。构建脚本要求使用一个尚不存在的输出目录，打包范围只含运行代码、Skill、参考文档和许可。可把构建目录交给统一的 Skill 同步工具。单独使用命令行时，可用 `python3 -m pip install -e .`，也可以始终通过 `scripts/run.py` 启动。
 
-```bash
-python3 -m pip install -e .
-# Skill 目录：将 skills/yichen-research 复制或软链至 Agent 的 skills 目录
+```sh
+python3 -IB skills/yichen-research/scripts/run.py matrix
+python3 -IB scripts/test_offline.py
+python3 -IB scripts/package_skill.py work/build-1/yichen-research
+python3 -IB work/build-1/yichen-research/scripts/run.py --version
 ```
 
-## 常用命令（开箱即用，`$0` 免 Key）
+## 不使用付费服务的查询
 
-```bash
-# 1. 状态自检与 16 平台能力表
-yichen-research doctor --format markdown
+```sh
+yichen-research --version
 yichen-research matrix --format markdown
-
-# 2. 实时热榜
-yichen-research hot xiaohongshu --limit 10 --format markdown
-yichen-research hot bilibili --limit 10 --format markdown
-
-# 3. 帖子详情、字幕、媒体直链、评论、主页与合集
-yichen-research posts "https://www.youtube.com/watch?v=dQw4w9WgXcQ" --include-transcript --format markdown
-yichen-research comments "https://www.bilibili.com/video/BV1GJ411x7h7/" --limit 10 --format markdown
-yichen-research collection "zhihu:daily" --limit 5 --format markdown
-yichen-research search --query "xiaohongshu:东京攻略" --limit 5 --format markdown
+yichen-research --tier free doctor --live --format markdown
+yichen-research --tier free hot bilibili --limit 10
+yichen-research --tier free profiles youtube:@3blue1brown --no-posts
+yichen-research --tier free posts 'https://youtu.be/dQw4w9WgXcQ' --include-transcript
+yichen-research --tier free collection zhihu:daily --limit 5
+yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-limit 2 --limit 5
 ```
 
-## 可选密钥（按需接入）
+`matrix` 区分公开原生、公开受限、官方授权和付费操作。`doctor` 默认只看配置，`doctor --live` 逐平台抽查一项，并按配置读取官方接口和付费账户。抖音只核实登录状态，需另用有权访问的视频验证文案。免费样本通过仅代表本次操作成功。
 
-1. **官方免费钥匙（`$0`）**：复制 `.env.example` 为 `.env`（或 `export` 环境变量），按需填入 `YOUTUBE_API_KEY`、`REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET`、`THREADS_ACCESS_TOKEN`、`META_GRAPH_ACCESS_TOKEN`、`ZHIHU_OPEN_TOKEN` 即可自动解锁对应官方免费额度。
-2. **批量加速 Key**：配置 `SOCIALBATCH_API_KEY`（[SocialBatchAPI](https://socialbatchapi.com/pricing)）。默认 `--tier auto` 始终免费层优先；调用批量付费层前可用 `yichen-research quote` 零成本预估积分，用 `--tier free` 可强制零扣费。
+- `--tier free` 只走公开渠道。部分搜索会向第三方检索服务发送关键词。每个查询默认尝试补读前两条公开内容，`--read-limit 0` 关闭补读，上限 10。B 站合集预览、微博索引、Reddit 归档及网页摘要不能代表完整历史。TikTok 的 `--include-replies` 与顶层评论共用条数上限。
+- `--tier official` 只走已授权的平台通道。密钥名见 [.env.example](.env.example)，也可使用已授权的抖音或知乎工具。权限、审核和额度由平台决定。Meta 广告搜索要指定 `--search-type ads` 和适用的 `--region`，普通内容不会被算作广告。
+- `--tier local` 可读取已配置的本地工具或公众号导出。用 `collection wechat:archive` 读文章归档，可用 `YICHEN_WECHAT_ARCHIVE` 指定目录、索引或 JSONL。默认不把本地扩展加入自动模式。私有检索请明确选择本地层，防止失败后把查询发送到外部。
 
-## 测试
+## 费用和断点恢复
 
-```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+默认 `--tier auto` 会按能力尝试公开与官方渠道。设置 `SOCIALBATCH_API_KEY` 后，部分失败或不支持的目标可能自动提交到付费服务。需要禁止付费时指定上面的单一层级。请在可信目录运行，优先通过密钥管理器注入变量，当前目录的 `.env` 可补充缺失项。
+
+以下命令会向 [SocialBatchAPI](https://socialbatchapi.com/pricing) 查询状态或发送目标询价，不会提交作业。
+
+```sh
+yichen-research matrix --live
+yichen-research quote --action search --target 'youtube:3blue1brown' --limit 2
+yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --include-transcript
 ```
 
-MIT License — `@gengdaJ`
+- 先检查无效项、估算下限、预留和字幕附加费用。无原生字幕时，识别语音可能按分钟计费。免费账户的上限仅适用于该服务对应账户档位。分页以实际报价为准。
+- 明确同意消费后，才执行类似 `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait` 的命令。提交前会再检查服务状态与报价。`--max-credits` 是每次调用的本地预算检查，无法估算上限时拒绝提交。最终费用以服务端结算为准。
+- 收到批次号后，用 `batch <id> --wait` 查询。翻页中断时保留已有数据，按 `batch <id> --offset <next_offset>` 续读。重查同一批的总费用只计算一次。混合请求需同时保存首次返回的免费结果。
+- 命令行在 `.research-state/` 记录未完成请求的指纹、操作编号和批次号。可设 `YICHEN_RESEARCH_STATE_DIR` 跨目录共用。保持相同账户、请求内容和幂等键，未结批次会复用原编号。提交状态不明且缺批次号时请先对账。已结算的同参数调用可以开启新任务。
+- 结果请检查 `status`、`warnings`、`errors` 和 `extra.content_scope`。`pending` 与 `unknown` 均不能按零费用处理。长结果保存为 JSON 后可用 `aggregate` 汇总。
+
+[MIT License](LICENSE)

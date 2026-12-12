@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
+from ... import __version__
 from ...core.interface import NormalizedItem, ResearchEnvelope
 from ...core.normalize import (
     clean_text,
@@ -31,7 +32,7 @@ def _get_json(url: str, timeout: float = 12.0) -> Dict[str, Any]:
     resp = default_http_transport(
         "GET",
         url,
-        {"User-Agent": "yichen-research-skill/0.2.0", "Accept": "application/json"},
+        {"User-Agent": f"yichen-research-skill/{__version__}", "Accept": "application/json"},
         None,
         timeout,
         True,

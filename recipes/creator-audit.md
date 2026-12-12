@@ -13,19 +13,19 @@ yichen-research quote \
   --limit 20
 ```
 
-Verify `invalid_items == 0` and confirm `covered_by_signup_bonus` or exact `estimated_credits`.
+Verify `invalid_items == 0`. Inspect estimates, upper bounds and reservations. Use a paid tier only with explicit consent and a per-run `--max-credits` budget. The examples below use public sources. YouTube comments require an authorized official or paid route.
 
 ## Step 2: Fetch Profiles & Recent 20 Posts
 
 ```bash
-yichen-research profiles \
+yichen-research --tier free profiles \
   "youtube:@creator_a" \
   "tiktok:@creator_b" \
   "x:@creator_c" \
   --limit 20 > work_creators.json
 ```
 
-For recurring weekly tracking of the same roster, add `--state-file .research_state.json --stream creator_roster` so subsequent runs output only newly published posts.
+For recurring weekly tracking of the same roster, add `--state-file .research_state.json --stream creator_roster` so subsequent runs skip previously seen records. Check timestamps and content coverage before inferring publishing cadence.
 
 ## Step 3: Local Outlier & Median Analysis (0 credits)
 
@@ -36,7 +36,7 @@ yichen-research aggregate work_creators.json --token-budget 8000 --top-n 20
 Inspect:
 - `median_views` and `median_likes` (far more reliable than arithmetic mean when one viral post skews averages).
 - `views_vs_median` per post to spot repeatable formats vs. one-off spikes.
-- `approx_metrics` and `missing_fields` so approximate display counts (e.g. `"1.2万"` -> `12000*`) or hidden counters (`null`) are never misreported as exact zeros.
+- `approx_metrics` and omitted metrics so approximate display counts (e.g. `"1.2万"` -> `12000*`) or hidden counters (`null`) are never misreported as exact zeros.
 
 ## Step 4: Spot-Check Comment Quality on Top Posts
 
@@ -44,7 +44,7 @@ Pick 2–3 highest-engagement posts and pull top 20 popular comments to inspect 
 
 ```bash
 yichen-research quote --action comments --target "<post_url_1>" --target "<post_url_2>" --limit 20
-yichen-research comments "<post_url_1>" "<post_url_2>" --limit 20 --sort popular --format markdown
+yichen-research --tier free comments "<post_url_1>" "<post_url_2>" --limit 20 --sort popular --format markdown
 ```
 
 ## Evaluation Checklist

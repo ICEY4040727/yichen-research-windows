@@ -38,11 +38,11 @@ def clean_text(value: Any, max_chars: Optional[int] = None) -> Optional[str]:
         return None
     text = str(value)
     text = _INVISIBLE_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     # Remove non-whitespace ASCII/Unicode control chars (Cc) while keeping \n and \t.
     text = "".join(
         ch for ch in text if ch in ("\n", "\t") or unicodedata.category(ch) != "Cc"
     )
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = _MULTI_SPACE_RE.sub(" ", text)
     text = _MULTI_NEWLINE_RE.sub("\n\n", text).strip()
     if not text:
@@ -231,11 +231,13 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
     if envelope.billing:
         credits = envelope.billing.get("charged_credits")
         usd = envelope.billing.get("charged_usd")
-        if credits not in (None, 0, 0.0):
-            header_bits.append(f"credits: `{credits}` (`${usd}`)" if usd is not None else f"credits: `{credits}`")
-        elif envelope.billing.get("settlement_unknown"):
+        if envelope.billing.get("settlement_unknown"):
             header_bits.append("credits: `unknown`")
-        elif envelope.status in {"queued", "processing"} and envelope.batch_id:
+        elif credits not in (None, 0, 0.0):
+            header_bits.append(f"credits: `{credits}` (`${usd}`)" if usd is not None else f"credits: `{credits}`")
+        if envelope.billing.get("settlement_pending") or (
+            envelope.status in {"queued", "processing"} and envelope.batch_id and not envelope.billing.get("settlement_unknown")
+        ):
             header_bits.append("credits: `pending`")
     if envelope.coverage.get("next_offset") is not None:
         header_bits.append(f"next_offset: `{envelope.coverage['next_offset']}`")
@@ -245,6 +247,8 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         "- " + " | ".join(header_bits),
     ]
 
+    for warning in envelope.coverage.get("warnings", []):
+        lines.append(f"- {warning}")
     shown = envelope.items if max_items is None else envelope.items[:max_items]
     for idx, item in enumerate(shown, 1):
         head = item.title or (item.text[:80] if item.text else item.canonical_url or item.item_id or "item")
@@ -259,6 +263,10 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
             meta_bits.append(f"published: {item.published_at}")
         if item.canonical_url:
             meta_bits.append(f"url: {item.canonical_url}")
+        if item.extra.get("content_scope"):
+            meta_bits.append(f"scope: {item.extra['content_scope']}")
+        if item.extra.get("parent_id"):
+            meta_bits.append(f"reply to {item.extra['parent_id']}")
         if item.extra.get("non_commercial_only"):
             meta_bits.append("usage: non-commercial archive")
         if meta_bits:

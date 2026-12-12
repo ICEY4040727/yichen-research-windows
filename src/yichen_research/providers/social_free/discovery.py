@@ -141,10 +141,16 @@ def build_site_discovery_query(platform: str, query: str, search_type: str = "co
     plat = normalize_platform(platform)
     templates = SITE_QUERY_TEMPLATES.get(plat) or {}
     st = (search_type or "content").lower()
+    if plat == "reddit" and st == "collection" and re.fullmatch(r"r/[A-Za-z0-9_]+", query):
+        return f"site:reddit.com/{query}/comments/"
+    if plat == "weibo" and st == "collection" and query.isdecimal():
+        return f"site:weibo.com/{query}/"
     if st in {"user", "account", "profile"} and "profile" in templates:
         prefix = templates["profile"]
     elif st == "company" and "company" in templates:
         prefix = templates["company"]
+    elif st == "jobs" and "jobs" in templates:
+        prefix = templates["jobs"]
     elif st == "topic" and "topic" in templates:
         prefix = templates["topic"]
     elif plat == "xiaohongshu":
@@ -369,6 +375,20 @@ def discover_platform_links(
                 continue
             if not is_deep_platform_content_url(url, plat):
                 continue
+            path = urllib.parse.urlparse(url).path
+            if plat == "threads" and search_type == "content" and "/post/" not in path:
+                continue
+            if plat == "linkedin":
+                kind = {"company": "/company/", "jobs": "/jobs/view/", "user": "/in/",
+                        "account": "/in/", "profile": "/in/"}.get(search_type)
+                if kind and not path.startswith(kind):
+                    continue
+            if plat == "weibo" and search_type in {"user", "account", "profile"} and not re.match(r"^/u/\d+", path):
+                continue
+            if plat == "weibo" and search_type == "collection" and not path.startswith(f"/{query}/"):
+                continue
+            if plat == "reddit" and search_type == "collection" and not path.lower().startswith(f"/{query.lower()}/comments/"):
+                continue
             seen_urls.add(url)
             metrics, approx, missing = extract_metrics({})
             matched_items.append(
@@ -380,6 +400,7 @@ def discover_platform_links(
                     canonical_url=url,
                     title=clean_text(row.get("title")),
                     text=clean_text(row.get("description"), max_chars=500),
+                    extra={"content_scope": "snippet"},
                     author_name=clean_text(row.get("author")),
                     published_at=normalize_timestamp(row.get("published")),
                     metrics=metrics,

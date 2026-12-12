@@ -6,7 +6,7 @@ Use this recipe to map a competitor's positioning, breakout content hooks, and a
 
 - Active provider: `social` (free-first; escalates to paid batch only when `SOCIALBATCH_API_KEY` is configured)
 - Default page size: `--limit 20`
-- Run `quote` before paid `--tier sba` steps to inspect exact credit cost.
+- Inspect the quote and reservations before paid work. Only enable a paid route with approval and a per-run `--max-credits` ceiling. Public examples below may yield limited results. YouTube comments require an authorized official or paid route.
 
 ## Step 1: Check Platform Availability (0 credits)
 
@@ -31,7 +31,7 @@ yichen-research quote \
   --limit 20
 
 # Execute and save full normalized JSON for local aggregation
-yichen-research search \
+yichen-research --tier free search \
   --query "youtube:<brand or category>" \
   --query "tiktok:<brand or category>" \
   --query "x:<brand or category>" \
@@ -50,7 +50,7 @@ yichen-research quote \
   --target "youtube:@<competitor_channel>" \
   --limit 20
 
-yichen-research profiles \
+yichen-research --tier free profiles \
   "x:@<competitor_handle>" \
   "youtube:@<competitor_channel>" \
   --limit 20 > work_profiles.json
@@ -69,7 +69,7 @@ yichen-research quote \
   --target "<top_post_url_2>" \
   --include-transcript
 
-yichen-research posts \
+yichen-research --tier free posts \
   "<top_post_url_1>" \
   "<top_post_url_2>" \
   --include-transcript \
@@ -85,7 +85,7 @@ yichen-research quote \
   --target "<top_post_url_2>" \
   --limit 20
 
-yichen-research comments \
+yichen-research --tier free comments \
   "<top_post_url_1>" \
   "<top_post_url_2>" \
   --limit 20 \
@@ -98,5 +98,5 @@ yichen-research aggregate work_comments.json --token-budget 6000 --top-n 20
 
 Ask the Agent to output:
 1. **Positioning & Hook Matrix**: recurring opening hooks from transcripts of outlier posts (`views_vs_median`).
-2. **Channel Distribution**: posting cadence and median engagement per platform (citing `missing_fields` where a platform omits view counts).
+2. **Channel Distribution**: posting cadence and median engagement per platform (flag omitted counts, excerpt-only results and incomplete history).
 3. **Unmet Audience Pain Points**: top recurring questions, pricing objections, and feature gaps clustered from comments, with canonical URLs as evidence.

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Any, Dict, List
 
-from ..providers.social_free.catalog import ALL_SOCIAL_PLATFORMS
-from ..providers.social_free.discovery import discover_platform_links
-from ..providers.social_free.http_utils import HttpTransport, default_http_transport, has_binary, redact_secrets
+from ..providers.social_free.catalog import ALL_SOCIAL_PLATFORMS, paid_availability
+from ..providers.social_free.http_utils import HttpTransport, default_http_transport, has_binary
 from .registry import ProviderRegistry
 
 _OFFICIAL_LABELS: List[tuple[str, str]] = [
@@ -20,96 +20,141 @@ _OFFICIAL_LABELS: List[tuple[str, str]] = [
 ]
 
 
+# One sample is evidence for that operation only.
+_FREE_SAMPLES = {
+    "wechat": ("search", "人工智能"), "wechat_channels": ("search", "腾讯"),
+    "youtube": ("profile", "@3blue1brown"), "reddit": ("collection", "r/MachineLearning"),
+    "linkedin": ("search", "OpenAI"), "instagram": ("search", "OpenAI"),
+    "facebook": ("search", "OpenAI"), "threads": ("search", "OpenAI"),
+}
+_OFFICIAL_SAMPLES = {
+    "threads_api": ("threads", "search", "technology"),
+    "youtube_data_api_v3": ("youtube", "hot", ""),
+    "reddit_official_oauth": ("reddit", "hot", ""),
+    "meta_graph_and_ads": ("facebook", "search", "technology"),
+    "zhihu_open_cli": ("zhihu", "search", "人工智能"),
+}
+
+
+def _probe(provider: Any, platform: str, action: str, value: str, **options: Any) -> Dict[str, Any]:
+    started = time.monotonic()
+    result: Dict[str, Any] = {"platform": platform, "action": action, "target": f"{platform}_{action}",
+                              "ok": False, "items": 0}
+    try:
+        target = f"{platform}:{value}" if value else platform
+        if action == "search":
+            env = provider.search([target], limit=2, read_limit=0, **options)
+        else:
+            env = provider.fetch(action, [target], limit=2, include_posts=False, **options)
+        expected = {"profile": {"profile"}, "hot": {"hot_topic", "post", "topic"}}
+        good = [it for it in env.items if it.platform == platform and (it.title or it.text or it.author_name)
+                and (action not in expected or it.item_type in expected[action])]
+        result.update(ok=bool(good) and env.status != "failed", status=env.status, items=len(good),
+                      warnings=env.coverage.get("warnings", []),
+                      types=sorted({it.item_type for it in good}))
+        if not result["ok"]:
+            result["reason"] = env.errors[0].get("code") if env.errors else "no_usable_items"
+    except Exception:
+        result["reason"] = "probe_failed"
+    result["latency_ms"] = int((time.monotonic() - started) * 1000)
+    return result
+
+
 def run_doctor(
-    reg: ProviderRegistry,
-    *,
-    live: bool = False,
+    reg: ProviderRegistry, *, live: bool = False, tier: str = "auto",
     transport: HttpTransport = default_http_transport,
 ) -> Dict[str, Any]:
-    """Return a concise, zero-leak health report across Free, Official, and Paid tiers."""
+    """Run only explicit read-only probes. No raw account or sample data leaves this function."""
     tiered = reg.get("social_tiered")
-    free_p = getattr(tiered, "free", reg.get("social_free"))
-    off_p = getattr(tiered, "official", reg.get("social_official"))
-    sba_p = getattr(tiered, "sba", reg.get("social_sba"))
-
-    off_ch = off_p.configured_channels()
-    official_status = {key: bool(off_ch.get(key)) for key, _ in _OFFICIAL_LABELS}
-
+    free, official, client = tiered.free, tiered.official, tiered.sba.client
+    if transport is not default_http_transport:
+        from ..providers.social_free.adapter import SocialFreeProvider
+        free = SocialFreeProvider(transport=transport)
+    channels = official.configured_channels()
+    configured = {key: bool(channels.get(key)) for key, _ in _OFFICIAL_LABELS}
+    checks = {key: {"configured": flag, "authorized": None, "data_ok": None} for key, flag in configured.items()}
+    paid: Dict[str, Any] = {"configured": client.has_api_key, "authorized": None, "status_ok": None}
     report: Dict[str, Any] = {
-        "ok": True,
-        "free_tier": {
-            "ready": True,
-            "platforms": len(ALL_SOCIAL_PLATFORMS),
-            "yt_dlp": has_binary("yt-dlp"),
-        },
-        "official_keys": {
-            "configured": sum(1 for v in official_status.values() if v),
-            "total": len(official_status),
-            "channels": official_status,
-        },
-        "paid_api": {
-            "configured": bool(sba_p.client.has_api_key),
-        },
+        "ok": True, "live": live, "tier": tier,
+        "free_tier": {"ready": None, "platforms": len(ALL_SOCIAL_PLATFORMS), "yt_dlp": has_binary("yt-dlp")},
+        "official_keys": {"configured": sum(configured.values()), "total": len(configured),
+                          "channels": configured, "checks": checks},
+        "paid_api": paid,
     }
-
-    if live:
-        probes: List[Dict[str, Any]] = []
-
-        def _probe(target: str, fn: Any) -> None:
-            t0 = time.monotonic()
-            try:
-                count = int(fn())
-                probes.append(
-                    {
-                        "target": target,
-                        "ok": count > 0,
-                        "items": count,
-                        "latency_ms": round((time.monotonic() - t0) * 1000, 1),
-                    }
-                )
-            except Exception as exc:
-                probes.append(
-                    {
-                        "target": target,
-                        "ok": False,
-                        "items": 0,
-                        "error": redact_secrets(exc),
-                        "latency_ms": round((time.monotonic() - t0) * 1000, 1),
-                    }
-                )
-
-        _probe("zhihu_search", lambda: len(discover_platform_links("zhihu", "AI Agent", limit=2, transport=transport)[0]))
-        _probe("xiaohongshu_hot", lambda: len(free_p.fetch("hot", ["xiaohongshu"], limit=3).items))
-        _probe("bilibili_hot", lambda: len(free_p.fetch("hot", ["bilibili"], limit=3).items))
+    if not live:
+        return report
+    if tier == "local":
+        raise ValueError("Live checks are available for free, official, sba and auto tiers.")
+    if tier in {"auto", "free"}:
+        def public_sample(platform: str) -> Dict[str, Any]:
+            action, value = _FREE_SAMPLES.get(platform, ("hot", ""))
+            options = {"search_type": "company"} if platform == "linkedin" else {}
+            return _probe(free, platform, action, value, **options)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            probes = list(pool.map(public_sample, ALL_SOCIAL_PLATFORMS))
+        passed = sum(row["ok"] for row in probes)
         report["live_probes"] = probes
-        report["ok"] = all(p["ok"] for p in probes)
-
+        partial = sum(row.get("status") == "partial" for row in probes)
+        report["free_tier"].update(ready=passed == len(probes) and not partial, passed=passed, partial=partial)
+        report["ok"] = report["free_tier"]["ready"]
+    if tier in {"auto", "official"}:
+        if tier == "official" and not any(configured.values()):
+            report["ok"] = False
+        for key, check in checks.items():
+            if not check["configured"]:
+                continue
+            if key == "douyin_open_cli":
+                try:
+                    check["authorized"] = official.douyin_authorized()
+                except Exception:
+                    check["authorized"] = False
+                if not check["authorized"]:
+                    report["ok"] = False
+                continue
+            options = {"search_type": "ads", "region": "DE"} if key == "meta_graph_and_ads" else {}
+            probe = _probe(official, *_OFFICIAL_SAMPLES[key], **options)
+            check.update(authorized=True if probe["ok"] else None, data_ok=probe["ok"], sample=probe)
+            if not probe["ok"]:
+                report["ok"] = False
+    if tier in {"auto", "sba"}:
+        try:
+            matrix = paid_availability(client.status())
+            count = sum(len(row["paid_available"] or []) for row in matrix.values())
+            paid.update(status_ok=count == sum(len(row["paid"]) for row in matrix.values()), available_actions=count)
+        except Exception:
+            paid["status_ok"] = False
+        if client.has_api_key:
+            try:
+                paid["authorized"] = "balance_credits" in client.account()
+            except Exception:
+                paid["authorized"] = False
+        if not paid["status_ok"] or paid["authorized"] is False or (tier == "sba" and not client.has_api_key):
+            report["ok"] = False
     return report
 
 
 def render_doctor_markdown(report: Dict[str, Any]) -> str:
-    """Render a minimal plain-Chinese health summary (<16 lines, zero local paths or internal plumbing)."""
-    ft = report["free_tier"]
-    ok_keys = report["official_keys"]
-    paid = report["paid_api"]
+    ft, official, paid = report["free_tier"], report["official_keys"], report["paid_api"]
 
-    active_names = [label for key, label in _OFFICIAL_LABELS if ok_keys["channels"].get(key)]
-    active_str = "、".join(active_names) if active_names else "未配置（按需可选）"
+    def mark(value: Any) -> str:
+        return "未验证" if value is None else "通过" if value else "未通过"
 
+    public = f"{ft['passed']}/{ft['platforms']} 个样本有数据，其中 {ft['partial']} 个为部分结果" if ft["ready"] is not None else "未联网实测"
     lines = [
-        "# yichen-research 状态自检",
-        "",
-        f"- **免费层**：{ft['platforms']} 个平台就绪 | 视频组件 `yt-dlp`：{'已就绪' if ft['yt_dlp'] else '未安装'}",
-        f"- **官方免费钥匙**（{ok_keys['configured']}/{ok_keys['total']}）：{active_str}",
-        f"- **批量加速 Key**（`SOCIALBATCH_API_KEY`）：{'已配置' if paid['configured'] else '未配置（免费层照常可用）'}",
+        "# yichen-research 状态自检", "",
+        f"- 免费层覆盖 {ft['platforms']} 个平台，{public}。每个平台只抽测一项操作。",
+        f"- 官方通道已发现 {official['configured']}/{official['total']} 项配置。",
+        f"- 付费通道{'已配置' if paid['configured'] else '未配置'}，服务状态{mark(paid['status_ok'])}，账户读取{mark(paid['authorized'])}。自检不提交任务。",
+        "", "| 官方通道 | 配置 | 授权 | 取数 |", "|---|---|---|---|",
     ]
-
+    for key, label in _OFFICIAL_LABELS:
+        ch = official["checks"][key]
+        lines.append(f"| {label} | {'有' if ch['configured'] else '无'} | {mark(ch['authorized'])} | {mark(ch['data_ok'])} |")
     if "live_probes" in report:
-        lines.append("")
-        for p in report["live_probes"]:
-            mark = "✅" if p["ok"] else "⚠️"
-            detail = f"{p['items']} 条，{p['latency_ms']} ms" if p["ok"] else p.get("error", "失败")
-            lines.append(f"- {mark} `{p['target']}`：{detail}")
-
-    lines.append("")
-    return "\n".join(lines)
+        lines += ["", "| 免费平台 | 操作 | 有效记录 | 耗时 |", "|---|---|---|---|"]
+        for row in report["live_probes"]:
+            result = f"{row['items']} 条" if row["ok"] else row.get("reason", "失败")
+            if row.get("warnings"):
+                result += " (" + ", ".join(row["warnings"]) + ")"
+            lines.append(f"| {row['platform']} | {row['action']} | {result} | {row['latency_ms']} ms |")
+    return "\n".join(lines) + "\n"

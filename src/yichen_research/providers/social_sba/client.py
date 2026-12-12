@@ -6,8 +6,10 @@ Never stores, logs, or prints secret tokens.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -16,11 +18,12 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
+from ... import __version__
 from ..social_free.http_utils import MAX_HTTP_BYTES, redact_secrets, safe_url_for_log, validate_public_url
 
 
 DEFAULT_BASE_URL = "https://socialbatchapi.com"
-DEFAULT_USER_AGENT = "yichen-research-skill/0.2.0"
+DEFAULT_USER_AGENT = f"yichen-research-skill/{__version__}"
 
 
 class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -143,7 +146,10 @@ class SocialBatchClient:
             headers["Content-Type"] = "application/json"
             body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
 
-        status, _, raw_bytes = self._transport(method, url, headers, body_bytes, self.timeout)
+        try:
+            status, _, raw_bytes = self._transport(method, url, headers, body_bytes, self.timeout)
+        except (OSError, http.client.HTTPException) as exc:
+            raise SocialBatchError("Network read interrupted", code="read_interrupted") from exc
         text = raw_bytes.decode("utf-8", errors="replace").strip()
         if 300 <= status < 400:
             raise SocialBatchError(f"Unexpected redirect HTTP {status} from SocialBatchAPI", status_code=status, code="unexpected_redirect")
@@ -361,10 +367,20 @@ class SocialBatchClient:
         offset: int = 0,
         fields: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", batch_id) or int(offset) < 0:
+            raise ValueError("Invalid batch ID or offset.")
         params: Dict[str, Any] = {"format": "json", "limit": int(limit), "offset": int(offset)}
         if fields:
             params["fields"] = ",".join(fields)
         _, data = self._request("GET", f"/v1/batches/{batch_id}", params=params, require_auth=True)
+        batch = data.get("batch", {})
+        rows = data.get("items", [])
+        if (not isinstance(batch, dict) or not isinstance(rows, list) or
+                not (batch.get("status") or rows or data.get("result")) or
+                (batch.get("total") is not None and not str(batch["total"]).isdecimal())):
+            raise SocialBatchError("Invalid batch response.", code="invalid_batch")
+        if batch.get("id", batch_id) != batch_id or data.get("batch_id", batch_id) != batch_id:
+            raise SocialBatchError("Unexpected batch in response.", code="unexpected_batch")
         return data
 
     def get_all_batch_items(
@@ -373,58 +389,46 @@ class SocialBatchClient:
         *,
         batch_id: Optional[str] = None,
         page_size: int = 200,
+        start_offset: int = 0,
     ) -> Dict[str, Any]:
-        """Fetch remaining pages when a completed/partial batch has more than 200 items."""
+        """Keep every unique job, even when a later page is unreadable."""
         batch = initial_payload.get("batch") or {}
         bid = batch_id or batch.get("id") or initial_payload.get("batch_id")
-        raw_items = list(initial_payload.get("items") or [])
-        total = int(batch.get("total") or len(raw_items))
-        state = str(batch.get("status") or "").lower()
-        if not bid or total <= len(raw_items) or state in {"queued", "processing"}:
+        rows = initial_payload.get("items") or []
+        total = int(batch.get("total") or (start_offset + len(rows)))
+        if not bid or str(batch.get("status")).lower() in {"queued", "processing"}:
             return initial_payload
+        merged: List[Any] = []
+        seen = set()
+        out = dict(initial_payload, items=merged)
+        offset = start_offset
 
-        seen_ids = {str(it.get("id")) for it in raw_items if isinstance(it, dict) and it.get("id")}
-        merged_items: List[Any] = list(raw_items)
-        offset = len(raw_items)
-        while offset < total:
+        def interrupted(reason: str) -> Dict[str, Any]:
+            out["_pagination_interrupted_offset"] = start_offset + len(merged)
+            out["_pagination_error"] = redact_secrets(reason)
+            return out
+
+        while True:
+            previous = len(merged)
+            for job in rows:
+                if not isinstance(job, dict):
+                    continue
+                jid = job.get("id")
+                if jid is not None:
+                    if str(jid) in seen:
+                        continue
+                    seen.add(str(jid))
+                merged.append(job)
+            offset += len(rows)
+            if start_offset + len(merged) >= total:
+                return out
+            if offset >= total or len(merged) == previous:
+                return interrupted(f"Incomplete batch: expected {total} jobs, stopped after {start_offset + len(merged)}")
             try:
                 page = self.get_batch(str(bid), limit=page_size, offset=offset)
             except SocialBatchError as exc:
-                out = dict(initial_payload)
-                out["items"] = merged_items
-                out["_pagination_interrupted_offset"] = len(merged_items)
-                out["_pagination_error"] = redact_secrets(exc)
-                return out
-            page_items = page.get("items") or []
-            if not page_items:
-                out = dict(initial_payload)
-                out["items"] = merged_items
-                out["_pagination_interrupted_offset"] = len(merged_items)
-                out["_pagination_error"] = f"Incomplete batch page: expected {total} items, got {len(merged_items)}"
-                return out
-            added_in_page = 0
-            for it in page_items:
-                jid = str(it.get("id")) if isinstance(it, dict) and it.get("id") else None
-                if jid:
-                    if jid in seen_ids:
-                        continue
-                    seen_ids.add(jid)
-                merged_items.append(it)
-                added_in_page += 1
-            if added_in_page == 0:
-                out = dict(initial_payload)
-                out["items"] = merged_items
-                out["_pagination_interrupted_offset"] = len(merged_items)
-                out["_pagination_error"] = f"Duplicate batch page items at offset {offset}: expected {total}, got {len(merged_items)}"
-                return out
-            offset += len(page_items)
-
-        out = dict(initial_payload)
-        out["items"] = merged_items
-        if len(merged_items) < total:
-            out["_pagination_interrupted_offset"] = len(merged_items)
-            out["_pagination_error"] = f"Incomplete batch items: expected {total}, got {len(merged_items)}"
-        return out
+                return interrupted(str(exc))
+            rows = page.get("items") or []
 
     def wait_for_batch(
         self,
@@ -432,18 +436,27 @@ class SocialBatchClient:
         *,
         poll_interval: float = 2.0,
         max_wait_sec: float = 120.0,
+        initial: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Poll GET /v1/batches/{batch_id} until completed/failed or timeout."""
         deadline = time.monotonic() + max_wait_sec
-        last: Dict[str, Any] = {}
+        last = initial or {}
         while True:
-            last = self.get_batch(batch_id)
-            batch = last.get("batch") or {}
+            try:
+                current = self.get_batch(batch_id)
+            except SocialBatchError as exc:
+                return dict(last, batch_id=batch_id, _poll_interrupted=redact_secrets(exc))
+            batch = current.get("batch") or {}
             state = str(batch.get("status") or "").lower()
-            queued = int(batch.get("queued") or 0)
-            processing = int(batch.get("processing") or 0)
-            if state in {"completed", "failed", "partial"} or (queued == 0 and processing == 0 and state):
+            # A status-only poll must not discard rows already delivered in this batch.
+            if not current.get("items") and last.get("items") and (
+                    state in {"queued", "processing"} or batch.get("queued") or batch.get("processing")):
+                current = dict(current, items=last["items"])
+            last = dict(current, batch_id=batch_id)
+            if state in {"completed", "failed", "cancelled", "canceled", "partial"} and not (
+                batch.get("queued") or batch.get("processing")
+            ):
                 return last
             if time.monotonic() >= deadline:
-                return last
+                return dict(last, _poll_interrupted="Polling deadline reached")
             time.sleep(max(0.2, poll_interval))

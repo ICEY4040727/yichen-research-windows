@@ -1,24 +1,12 @@
-"""Tier-2 Official Free BYOK Provider (6 official zero-cost, zero-ban-risk channels).
-
-Automatically activates individual channels ONLY when the user has configured the
-corresponding official free credential or CLI; silently skips unconfigured ones.
-
-Supported official free channels:
-1. THREADS_ACCESS_TOKEN -> Meta Threads API (2,200/day keyword search, hourly trending,
-   >=100-follower public profile lookup & posts).
-2. YOUTUBE_API_KEY -> Google YouTube Data API v3 (10,000 units/day free: mostPopular
-   hot chart 1u, channels+playlistItems+videos 2u/50 items, commentThreads 1u/100 items).
-3. REDDIT_CLIENT_ID + REDDIT_CLIENT_SECRET -> Reddit Official OAuth2 API (100 QPM free,
-   real-time global keyword search, r/popular hot list, user profile & comment trees).
-4. META_GRAPH_ACCESS_TOKEN (+ optional META_IG_USER_ID) -> Instagram Business Discovery
-   & Meta Ad Library API (/ads_archive).
-5. zhihu-cli (local official runtime) -> Zhihu Open Platform search (5,000/day free).
-6. douyin-open-cli (local official runtime) -> ByteDance official video text/transcript.
+"""Optional official APIs for Threads, YouTube, Reddit, Meta ads and business
+profiles, Zhihu search and Douyin video text. Access depends on each account's
+permissions, quota and platform approval.
 """
 
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 import json
 import os
 import re
@@ -26,6 +14,7 @@ import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
+from ... import __version__
 from ...core.interface import (
     NormalizedItem,
     ProviderCapabilities,
@@ -34,6 +23,8 @@ from ...core.interface import (
 )
 from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
 from ..social_free.catalog import detect_platform_from_url, normalize_platform, parse_target_with_platform
+from ..social_free.enrichment import OPTIONAL_ERRORS
+from ..social_free.platforms_cn import douyin_video_id
 from ..social_free.http_utils import (
     CmdRunner,
     HttpTransport,
@@ -46,7 +37,7 @@ from ..social_free.http_utils import (
 
 
 class SocialOfficialProvider(ResearchProvider):
-    """Tier-2 official free BYOK provider (strictly compliant, zero ban risk)."""
+    """Use configured official credentials and CLIs for supported actions."""
 
     provider_id = "social_official"
     domain = "social"
@@ -75,8 +66,8 @@ class SocialOfficialProvider(ResearchProvider):
         self._reddit_ua = (
             reddit_user_agent
             if reddit_user_agent is not None
-            else os.environ.get("REDDIT_USER_AGENT", "python:yichen-research-skill:v0.2")
-        ).strip() or "python:yichen-research-skill:v0.2"
+            else os.environ.get("REDDIT_USER_AGENT", "")
+        ).strip() or f"python:yichen-research-skill:v{__version__}"
         self._reddit_token_cache: Tuple[str, float] = ("", 0.0)
         self._meta_token = (meta_graph_token if meta_graph_token is not None else os.environ.get("META_GRAPH_ACCESS_TOKEN", "")).strip()
         self._meta_ig_uid = (meta_ig_user_id if meta_ig_user_id is not None else os.environ.get("META_IG_USER_ID", "")).strip()
@@ -94,6 +85,17 @@ class SocialOfficialProvider(ResearchProvider):
 
     def _has_douyin_cli(self) -> bool:
         return bool(self._douyin_bin) or has_binary("douyin-open-cli")
+
+    def douyin_authorized(self) -> bool:
+        """Check only local official CLI status. Do not enumerate personal videos."""
+        binary = self._douyin_bin or resolve_binary("douyin-open-cli")
+        if not binary:
+            return False
+        rc, stdout, _ = self.cmd_runner([binary, "auth", "status"], 12.0)
+        result = json.loads(stdout)
+        data = result.get("data") or {}
+        return (rc == 0 and result.get("ok") is True and data.get("logged_in") is True
+                and data.get("credential_status") == "valid" and not data.get("reauthorization_required"))
 
     def configured_channels(self) -> Dict[str, bool]:
         return {
@@ -114,6 +116,9 @@ class SocialOfficialProvider(ResearchProvider):
             act = "profile"
         elif act == "comment":
             act = "comments"
+
+        if act == "search" and search_type not in {None, "content"}:
+            return bool(search_type == "ads" and plat in {"facebook", "instagram"} and self._meta_token)
 
         if plat == "threads" and self._threads_token and act in {"search", "hot", "profile"}:
             return True
@@ -177,7 +182,17 @@ class SocialOfficialProvider(ResearchProvider):
                 qtext = str(raw_q.get("query") or "").strip()
             else:
                 plat, qtext = parse_target_with_platform(str(raw_q), default_platform=default_platform)
+            if not qtext:
+                errors.append({"platform": plat, "query": qtext, "code": "invalid_query",
+                               "message": "Provide a nonempty search query."})
+                continue
+            if options.get("location") or (options.get("region") and options.get("search_type") != "ads"):
+                errors.append({"platform": plat, "query": qtext, "code": "unsupported_filter",
+                               "message": "Only ad search accepts an official country filter."})
+                continue
             try:
+                if not self.can_handle(plat, "search", search_type=options.get("search_type")):
+                    raise RuntimeError(f"No configured official channel for this search type on '{plat}'.")
                 if plat == "threads" and self._threads_token:
                     items, raw, meta = self._threads_search(qtext, limit=limit)
                 elif plat == "youtube" and self._youtube_key:
@@ -185,11 +200,14 @@ class SocialOfficialProvider(ResearchProvider):
                 elif plat == "reddit" and self._has_reddit_oauth():
                     items, raw, meta = self._reddit_oauth_search(qtext, limit=limit, sort=str(options.get("sort", "relevance")))
                 elif plat in {"facebook", "instagram"} and self._meta_token:
-                    items, raw, meta = self._meta_ads_search(plat, qtext, limit=limit, country=str(options.get("region", "EU")))
+                    items, raw, meta = self._meta_ads_search(plat, qtext, limit=limit, country=str(options.get("region") or "US"))
                 elif plat == "zhihu" and self._has_zhihu_official():
                     items, raw, meta = self._zhihu_official_search(qtext, limit=limit)
                 else:
                     raise RuntimeError(f"No configured official free search channel for platform '{plat}'.")
+                if not items:
+                    errors.append({"platform": plat, "query": qtext, "code": "empty_result", "message": "Official search returned no matching items."})
+                    continue
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:official")
@@ -226,6 +244,7 @@ class SocialOfficialProvider(ResearchProvider):
         all_items: List[NormalizedItem] = []
         raw_blobs: List[Any] = []
         errors: List[Dict[str, Any]] = []
+        warnings: List[str] = []
         backends: List[str] = []
 
         for target in targets:
@@ -236,6 +255,11 @@ class SocialOfficialProvider(ResearchProvider):
                 plat, val = parse_target_with_platform(target, default_platform=default_platform)
                 if not plat and val.startswith(("http://", "https://")):
                     plat = detect_platform_from_url(val)
+            if (options.get("include_replies") or options.get("feed_kind", "all") != "all"
+                    or options.get("include_media") or options.get("expand_thread")):
+                errors.append({"platform": plat, "target": target, "code": "unsupported_filter",
+                               "message": "This option is unavailable on the official channel."})
+                continue
             try:
                 if act == "hot" and plat == "threads" and self._threads_token:
                     items, raw, meta = self._threads_trending(limit=limit)
@@ -259,20 +283,35 @@ class SocialOfficialProvider(ResearchProvider):
                     items, raw, meta = self._douyin_open_cli_text(val)
                 else:
                     raise RuntimeError(f"No configured official channel for ({plat}, {act}).")
+                if act == "profile":
+                    if not include_posts:
+                        items = [item for item in items if item.item_type == "profile"]
+                    if not any(item.item_type == "profile" for item in items):
+                        raise RuntimeError("Official data did not contain a profile.")
+                if not items:
+                    errors.append({"platform": plat, "target": target, "code": "empty_result", "message": "Official lookup returned no matching items."})
+                    continue
+                if (act == "profile" and options.get("include_posts", True)
+                        and not any(item.item_type == "post" for item in items)
+                        and items[0].metrics.get("posts") != 0):
+                    warnings.append("recent_posts_unavailable")
+                if act == "post" and options.get("include_transcript") and not any(it.transcript for it in items):
+                    warnings.append("transcript_unavailable")
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:official")
             except Exception as exc:
                 errors.append({"platform": plat, "target": target, "code": "official_channel_failed", "message": redact_secrets(exc)})
 
-        status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
+        status = "completed" if all_items and not errors and not warnings else ("partial" if all_items else "failed")
         return ResearchEnvelope(
             provider_id=self.provider_id,
             domain=self.domain,
             action=act,
             status=status,
             items=all_items,
-            coverage={"tier": "tier2_official_free", "returned_items": len(all_items), "backends": backends},
+            coverage={"tier": "tier2_official_free", "returned_items": len(all_items), "backends": backends,
+                      "warnings": list(dict.fromkeys(warnings))},
             billing={"charged_credits": 0, "charged_usd": 0.0},
             hygiene=compute_hygiene_stats(raw_blobs, all_items),
             errors=errors,
@@ -355,6 +394,8 @@ class SocialOfficialProvider(ResearchProvider):
         if resp.status != 200:
             raise RuntimeError(f"Threads profile_lookup returned HTTP {resp.status}")
         prof = resp.json()
+        if not (prof.get("username") or prof.get("name")):
+            raise RuntimeError("Threads response has no profile.")
         metrics, approx, missing = extract_metrics({"followers": prof.get("follower_count")})
         return (
             [
@@ -497,34 +538,35 @@ class SocialOfficialProvider(ResearchProvider):
             )
         ]
         if uploads_pl and include_posts:
-            pl_qs = urllib.parse.urlencode(
-                {"part": "snippet", "playlistId": uploads_pl, "maxResults": min(limit, 50), "key": self._youtube_key}
-            )
-            pl_resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/playlistItems?{pl_qs}", {}, None, 15.0, True)
-            if pl_resp.status == 200:
-                for row in (pl_resp.json().get("items") or [])[:limit]:
-                    psn = row.get("snippet") or {}
-                    vid = ((psn.get("resourceId") or {}).get("videoId")) or ""
-                    pm, pa, pmiss = extract_metrics({})
-                    out.append(
-                        NormalizedItem(
-                            source_domain="social",
-                            provider_id=self.provider_id,
-                            platform="youtube",
-                            item_type="post",
-                            canonical_url=f"https://www.youtube.com/watch?v={vid}" if vid else None,
-                            item_id=vid or None,
-                            title=clean_text(psn.get("title")),
-                            text=clean_text(psn.get("description"), max_chars=300),
-                            author_name=clean_text(sn.get("title")),
-                            author_id=cid or None,
-                            published_at=normalize_timestamp(psn.get("publishedAt")),
-                            metrics=pm,
-                            approx_metrics=pa,
-                            missing_fields=pmiss,
+            with suppress(*OPTIONAL_ERRORS):
+                pl_qs = urllib.parse.urlencode(
+                    {"part": "snippet", "playlistId": uploads_pl, "maxResults": min(limit, 50), "key": self._youtube_key}
+                )
+                pl_resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/playlistItems?{pl_qs}", {}, None, 15.0, True)
+                if pl_resp.status == 200:
+                    for row in (pl_resp.json().get("items") or [])[:limit]:
+                        psn = row.get("snippet") or {}
+                        vid = ((psn.get("resourceId") or {}).get("videoId")) or ""
+                        pm, pa, pmiss = extract_metrics({})
+                        out.append(
+                            NormalizedItem(
+                                source_domain="social",
+                                provider_id=self.provider_id,
+                                platform="youtube",
+                                item_type="post",
+                                canonical_url=f"https://www.youtube.com/watch?v={vid}" if vid else None,
+                                item_id=vid or None,
+                                title=clean_text(psn.get("title")),
+                                text=clean_text(psn.get("description"), max_chars=300),
+                                author_name=clean_text(sn.get("title")),
+                                author_id=cid or None,
+                                published_at=normalize_timestamp(psn.get("publishedAt")),
+                                metrics=pm,
+                                approx_metrics=pa,
+                                missing_fields=pmiss,
+                            )
                         )
-                    )
-        return out, ch_data, {"backend": "youtube_data_api_v3_efficient_channel", "quota_units": 2}
+        return out, ch_data, {"backend": "youtube_data_api_v3_efficient_channel", "quota_units": 2 if uploads_pl and include_posts else 1}
 
     def _youtube_comments(self, url_or_id: str, *, limit: int, sort: str = "popular") -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url_or_id)
@@ -620,9 +662,12 @@ class SocialOfficialProvider(ResearchProvider):
         return items, payload, {"backend": "meta_ig_business_discovery"}
 
     def _meta_ads_search(self, platform: str, query: str, *, limit: int, country: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        if not re.fullmatch("[a-zA-Z]{2}", country):
+            raise ValueError("Ad searches require a two-letter country code.")
         qs = urllib.parse.urlencode(
             {
-                "ad_reached_countries": json.dumps([country if len(country) == 2 else "DE"]),
+                "ad_reached_countries": json.dumps([country.upper()]),
+                "publisher_platforms": json.dumps([platform]),
                 "search_terms": query,
                 "ad_active_status": "ALL",
                 "fields": "id,page_name,ad_snapshot_url,ad_creative_bodies,ad_delivery_start_time,eu_total_reach",
@@ -659,13 +704,14 @@ class SocialOfficialProvider(ResearchProvider):
     def _zhihu_official_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         q_clean = query.lstrip("-").strip() or query.strip()
         if self._zhihu_token:
-            qs = urllib.parse.urlencode({"Query": q_clean, "Count": min(limit, 20)})
+            qs = urllib.parse.urlencode({"Query": q_clean, "Count": min(limit, 10)})
             resp = self.transport(
                 "GET",
                 f"https://developer.zhihu.com/api/v1/content/zhihu_search?{qs}",
                 {
                     "Authorization": f"Bearer {self._zhihu_token}",
                     "X-Request-Timestamp": str(int(time.time())),
+                    "Content-Type": "application/json",
                     "Accept": "application/json",
                 },
                 None,
@@ -683,7 +729,7 @@ class SocialOfficialProvider(ResearchProvider):
             if rc != 0 or not stdout.strip():
                 raise RuntimeError("zhihu-cli search returned non-zero status")
             payload = json.loads(stdout)
-        rows = payload.get("items") or payload.get("data") or (payload if isinstance(payload, list) else [])
+        rows = payload if isinstance(payload, list) else payload.get("items") or payload.get("data") or []
         items: List[NormalizedItem] = []
         for row in rows[:limit]:
             if not isinstance(row, dict):
@@ -710,15 +756,22 @@ class SocialOfficialProvider(ResearchProvider):
         return items, payload, {"backend": "zhihu_open_platform_cli"}
 
     def _douyin_open_cli_text(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        clean_tgt = target.strip()
-        if clean_tgt.startswith("-"):
-            raise ValueError("Invalid target starting with '-'.")
+        video_id = douyin_video_id(target, transport=self.transport)
         binary = self._douyin_bin or (resolve_binary("douyin-open-cli") if self.cmd_runner is default_cmd_runner else "douyin-open-cli") or "douyin-open-cli"
-        rc, stdout, _stderr = self.cmd_runner([binary, "video", "text", clean_tgt, "--json"], 25.0)
+        rc, stdout, _stderr = self.cmd_runner([binary, "video", "text", "--video-id", video_id], 25.0)
         if rc != 0 or not stdout.strip():
             raise RuntimeError("douyin-open-cli video text failed or requires authorization")
         payload = json.loads(stdout)
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        data = payload
+        for _ in range(3):
+            if data.get("ok") is False or data.get("err_no") not in (None, 0, "0"):
+                raise RuntimeError("Douyin could not return text for this video. Verify account and video access.")
+            if not isinstance(data.get("data"), dict):
+                break
+            data = data["data"]
+        text = data.get("high_quality_text") or data.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError("Douyin returned no transcript for this video.")
         metrics, approx, missing = extract_metrics({})
         return (
             [
@@ -727,10 +780,10 @@ class SocialOfficialProvider(ResearchProvider):
                     provider_id=self.provider_id,
                     platform="douyin",
                     item_type="post",
-                    canonical_url=target if target.startswith("http") else None,
-                    item_id=str(data.get("item_id") or target),
+                    canonical_url=f"https://www.douyin.com/video/{video_id}",
+                    item_id=video_id,
                     title=clean_text(data.get("title")),
-                    transcript=clean_text(data.get("high_quality_text") or data.get("text")),
+                    transcript=clean_text(text),
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
@@ -850,15 +903,17 @@ class SocialOfficialProvider(ResearchProvider):
         return items, payload, {"backend": f"reddit_official_oauth_hot({sub_slug})"}
 
     def _reddit_oauth_profile(self, target: str, *, limit: int, include_posts: bool = True) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        username = re.sub(r"^https?://(?:www\.)?reddit\.com/(?:user|u)/", "", target.strip()).strip("/").lstrip("u/").lstrip("@")
+        username = re.sub(r"^(?:https?://(?:www\.)?reddit\.com/)?(?:user|u)/", "", target.strip().strip("/"), flags=re.I).strip("/").lstrip("@")
         hdrs = self._reddit_oauth_headers()
         about_resp = self.transport("GET", f"https://oauth.reddit.com/user/{urllib.parse.quote(username)}/about.json?raw_json=1", hdrs, None, 15.0, True)
         if about_resp.status != 200:
             raise RuntimeError(f"Reddit OAuth2 user about returned HTTP {about_resp.status}")
         about = (about_resp.json().get("data")) or {}
+        if not (about.get("name") or about.get("id")):
+            raise RuntimeError("Reddit response has no profile.")
         sub_Info = about.get("subreddit") or {}
         metrics, approx, missing = extract_metrics(
-            {"followers": sub_Info.get("subscribers"), "likes": (about.get("link_karma") or 0) + (about.get("comment_karma") or 0)}
+            {"followers": sub_Info.get("subscribers")}
         )
         out: List[NormalizedItem] = [
             NormalizedItem(
@@ -873,18 +928,20 @@ class SocialOfficialProvider(ResearchProvider):
                 author_name=username,
                 author_handle=username,
                 published_at=normalize_timestamp(about.get("created_utc")),
+                extra={key: about[key] for key in ("link_karma", "comment_karma") if key in about},
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,
             )
         ]
         if include_posts:
-            posts_qs = urllib.parse.urlencode({"limit": min(limit, 100), "raw_json": 1})
-            posts_resp = self.transport("GET", f"https://oauth.reddit.com/user/{urllib.parse.quote(username)}/submitted.json?{posts_qs}", hdrs, None, 15.0, True)
-            if posts_resp.status == 200:
-                for ch in (((posts_resp.json().get("data") or {}).get("children")) or [])[:limit]:
-                    if isinstance(ch, dict) and isinstance(ch.get("data"), dict):
-                        out.append(self._reddit_child_to_item(ch["data"], item_type="post"))
+            with suppress(*OPTIONAL_ERRORS):
+                posts_qs = urllib.parse.urlencode({"limit": min(limit, 100), "raw_json": 1})
+                posts_resp = self.transport("GET", f"https://oauth.reddit.com/user/{urllib.parse.quote(username)}/submitted.json?{posts_qs}", hdrs, None, 15.0, True)
+                if posts_resp.status == 200:
+                    for ch in (((posts_resp.json().get("data") or {}).get("children")) or [])[:limit]:
+                        if isinstance(ch, dict) and isinstance(ch.get("data"), dict):
+                            out.append(self._reddit_child_to_item(ch["data"], item_type="post"))
         return out, about, {"backend": "reddit_official_oauth_profile"}
 
     def _reddit_oauth_comments(self, url_or_id: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:

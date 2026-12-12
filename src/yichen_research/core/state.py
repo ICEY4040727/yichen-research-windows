@@ -186,12 +186,16 @@ def aggregate_for_agent(
         entry = {k: v for k, v in entry.items() if v is not None and v != {}}
         if it.approx_metrics:
             entry["approx_metrics"] = dict(it.approx_metrics)
-        if it.extra.get("non_commercial_only"):
-            entry["non_commercial_only"] = True
+        for field in ("content_scope", "transcript_source", "parent_id", "non_commercial_only"):
+            if it.extra.get(field):
+                entry[field] = it.extra[field]
         tok = estimate_tokens(entry)
         if used_tokens + tok > token_budget:
             if not selected and token_budget >= 35:
-                slim = {k: entry[k] for k in ("platform", "item_type", "url", "title", "metrics", "views_vs_median") if k in entry}
+                slim = {k: entry[k] for k in (
+                    "platform", "item_type", "url", "title", "metrics", "approx_metrics", "views_vs_median",
+                    "content_scope", "non_commercial_only", "parent_id",
+                ) if k in entry}
                 slim_tok = estimate_tokens(slim)
                 if slim_tok <= token_budget:
                     selected.append(slim)

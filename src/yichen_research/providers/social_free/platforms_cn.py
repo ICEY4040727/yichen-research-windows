@@ -17,7 +17,9 @@ Covered platforms:
 
 from __future__ import annotations
 
+from contextlib import suppress
 import hashlib
+from html.parser import HTMLParser
 import json
 import re
 import time
@@ -27,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
 from .discovery import GLOBAL_PACER
+from .enrichment import OPTIONAL_ERRORS, _caption_text
 from .http_utils import (
     DEFAULT_UA,
     MOBILE_UA,
@@ -36,6 +39,7 @@ from .http_utils import (
     default_cmd_runner,
     default_http_transport,
     extract_assigned_json,
+    extract_script_by_id,
     run_ytdlp_json,
     strip_html,
 )
@@ -284,63 +288,65 @@ def bilibili_post(
     transcript: Optional[str] = None
     subtitle_langs: List[str] = []
     # Inline CC subtitle metadata from View.subtitle.list or /x/player/v2
-    sub_list = ((view.get("subtitle") or {}).get("list")) or []
-    if include_transcript and resolved_aid and cid:
-        if not sub_list:
-            p2 = transport(
+    with suppress(*OPTIONAL_ERRORS):
+        sub_list = ((view.get("subtitle") or {}).get("list")) or []
+        if include_transcript and resolved_aid and cid:
+            if not sub_list:
+                p2 = transport(
+                    "GET",
+                    f"https://api.bilibili.com/x/player/v2?aid={resolved_aid}&cid={cid}",
+                    _BILI_HEADERS,
+                    None,
+                    10.0,
+                    True,
+                )
+                if p2.status == 200:
+                    try:
+                        sub_list = (((p2.json().get("data") or {}).get("subtitle")) or {}).get("subtitles") or []
+                    except ValueError:
+                        sub_list = []
+            for sub in sub_list:
+                if not isinstance(sub, dict):
+                    continue
+                if sub.get("lan_doc") or sub.get("lan"):
+                    subtitle_langs.append(str(sub.get("lan_doc") or sub.get("lan")))
+                s_url = str(sub.get("subtitle_url") or "")
+                if s_url and not transcript:
+                    if s_url.startswith("//"):
+                        s_url = "https:" + s_url
+                    sr = transport("GET", s_url, _BILI_HEADERS, None, 10.0, True)
+                    if sr.status == 200:
+                        try:
+                            body_rows = sr.json().get("body") or []
+                            lines = [str(r.get("content") or "").strip() for r in body_rows if isinstance(r, dict) and r.get("content")]
+                            transcript = clean_text(" ".join(lines))
+                        except ValueError:
+                            pass
+
+    audio_url: Optional[str] = None
+    video_url: Optional[str] = None
+    with suppress(*OPTIONAL_ERRORS):
+        if (include_media or include_transcript) and resolved_bv and cid:
+            pu = transport(
                 "GET",
-                f"https://api.bilibili.com/x/player/v2?aid={resolved_aid}&cid={cid}",
+                f"https://api.bilibili.com/x/player/playurl?bvid={resolved_bv}&cid={cid}&fnval=16",
                 _BILI_HEADERS,
                 None,
                 10.0,
                 True,
             )
-            if p2.status == 200:
+            if pu.status == 200:
                 try:
-                    sub_list = (((p2.json().get("data") or {}).get("subtitle")) or {}).get("subtitles") or []
+                    pdata = pu.json().get("data") or {}
+                    dash = pdata.get("dash") or {}
+                    audio_url = _bili_pick_stable_media_url(dash.get("audio") or [])
+                    video_url = _bili_pick_stable_media_url(dash.get("video") or [])
+                    if not video_url:
+                        durl = pdata.get("durl") or []
+                        if durl and isinstance(durl[0], dict):
+                            video_url = durl[0].get("url")
                 except ValueError:
-                    sub_list = []
-        for sub in sub_list:
-            if not isinstance(sub, dict):
-                continue
-            if sub.get("lan_doc") or sub.get("lan"):
-                subtitle_langs.append(str(sub.get("lan_doc") or sub.get("lan")))
-            s_url = str(sub.get("subtitle_url") or "")
-            if s_url and not transcript:
-                if s_url.startswith("//"):
-                    s_url = "https:" + s_url
-                sr = transport("GET", s_url, _BILI_HEADERS, None, 10.0, True)
-                if sr.status == 200:
-                    try:
-                        body_rows = sr.json().get("body") or []
-                        lines = [str(r.get("content") or "").strip() for r in body_rows if isinstance(r, dict) and r.get("content")]
-                        transcript = clean_text(" ".join(lines))
-                    except ValueError:
-                        pass
-
-    audio_url: Optional[str] = None
-    video_url: Optional[str] = None
-    if (include_media or include_transcript) and resolved_bv and cid:
-        pu = transport(
-            "GET",
-            f"https://api.bilibili.com/x/player/playurl?bvid={resolved_bv}&cid={cid}&fnval=16",
-            _BILI_HEADERS,
-            None,
-            10.0,
-            True,
-        )
-        if pu.status == 200:
-            try:
-                pdata = pu.json().get("data") or {}
-                dash = pdata.get("dash") or {}
-                audio_url = _bili_pick_stable_media_url(dash.get("audio") or [])
-                video_url = _bili_pick_stable_media_url(dash.get("video") or [])
-                if not video_url:
-                    durl = pdata.get("durl") or []
-                    if durl and isinstance(durl[0], dict):
-                        video_url = durl[0].get("url")
-            except ValueError:
-                pass
+                    pass
 
     extra_info: Dict[str, Any] = {
         "aid": resolved_aid,
@@ -443,6 +449,105 @@ def _first_not_none(*vals: Any) -> Any:
     return None
 
 
+def _bili_upload(row: Dict[str, Any], mid: str, name: Optional[str] = None) -> NormalizedItem:
+    bvid = str(row.get("bvid") or "")
+    stats = row.get("stat") or {}
+    metrics, approx, missing = extract_metrics({
+        "views": row.get("play", stats.get("view")), "comments": row.get("comment", stats.get("reply")),
+        "likes": stats.get("like"),
+    })
+    return NormalizedItem(
+        "social", "social_free", "bilibili", "post",
+        f"https://www.bilibili.com/video/{bvid}/" if bvid else None,
+        item_id=bvid or str(row.get("aid") or ""), title=clean_text(row.get("title")),
+        text=clean_text(row.get("description"), max_chars=300), author_name=name, author_id=mid,
+        published_at=normalize_timestamp(row.get("created") or row.get("pubdate")),
+        metrics=metrics, approx_metrics=approx, missing_fields=missing, extra={"length": row.get("length")},
+    )
+
+
+def _season_preview(mid: str, season_id: str, limit: int, transport: HttpTransport) -> List[NormalizedItem]:
+    posts: Dict[str, NormalizedItem] = {}
+    size = 15
+    for page in range(1, 6):
+        url = (f"https://api.bilibili.com/x/polymer/web-space/seasons_series_list?mid={mid}"
+               f"&page_num={page}&page_size={size}")
+        try:
+            resp = transport("GET", url, {**_BILI_HEADERS, "Referer": f"https://space.bilibili.com/{mid}"}, None, 10.0, True)
+            if resp.status != 200:
+                break
+            data = ((resp.json().get("data") or {}).get("items_lists")) or {}
+            seasons = data.get("seasons_list") or []
+            for season in seasons:
+                if season_id and str((season.get("meta") or {}).get("season_id")) != season_id:
+                    continue
+                for row in season.get("archives") or []:
+                    item = _bili_upload(row, mid)
+                    if item.item_id:
+                        item.extra["content_scope"] = "season_preview"
+                        posts[item.item_id] = item
+                    if len(posts) >= limit:
+                        return list(posts.values())
+                if season_id:
+                    return list(posts.values())
+            if not seasons or page * size >= int((data.get("page") or {}).get("total") or 0):
+                break
+        except OPTIONAL_ERRORS:
+            break
+    return list(posts.values())
+
+
+def bilibili_collection(
+    target: str, *, limit: int = 20, transport: HttpTransport = default_http_transport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    parsed = urllib.parse.urlparse(target)
+    match = re.fullmatch(r"/(\d+)/lists/(\d+)/?", parsed.path)
+    if not match:
+        if not re.fullmatch(r"(?:https?://space\.bilibili\.com/)?\d+/?", target):
+            raise ValueError("Expected a Bilibili creator ID or a public season URL.")
+        items, raw, meta = bilibili_profile(target, include_posts=True, limit=limit, transport=transport)
+        return [item for item in items if item.item_type == "post"][:limit], raw, meta
+    if urllib.parse.parse_qs(parsed.query).get("type", ["season"])[0] != "season":
+        raise ValueError("Only Bilibili season lists are supported.")
+    mid, season_id = match.groups()
+    posts: Dict[str, NormalizedItem] = {}
+    warnings = []
+    for page in range(1, (limit + 29) // 30 + 1):
+        query = urllib.parse.urlencode({"mid": mid, "season_id": season_id, "page_num": page, "page_size": 30})
+        url = "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?" + query
+        try:
+            resp = transport("GET", url, {**_BILI_HEADERS, "Referer": target}, None, 12.0, True)
+            payload = resp.json() if resp.status == 200 else {}
+            if payload.get("code") != 0:
+                raise RuntimeError("Bilibili season contents unavailable.")
+            data = payload.get("data") or {}
+            if str((data.get("meta") or {}).get("season_id", season_id)) != season_id:
+                raise RuntimeError("Bilibili returned a different season.")
+            start = len(posts)
+            for row in data.get("archives") or []:
+                item = _bili_upload(row, mid)
+                if item.item_id:
+                    posts[item.item_id] = item
+                if len(posts) >= limit:
+                    break
+            total = (data.get("page") or {}).get("total")
+            if len(posts) >= limit or (total is not None and len(posts) >= int(total)):
+                break
+            if len(posts) == start:
+                if posts and total:
+                    warnings.append("incomplete_collection")
+                break
+        except (OSError, ValueError, TypeError, RuntimeError):
+            if not posts:
+                preview = _season_preview(mid, season_id, limit, transport)
+                if not preview:
+                    raise
+                return preview, {}, {"backend": "bilibili_season_preview", "warnings": ["season_preview_only"]}
+            warnings.append("incomplete_collection")
+            break
+    return list(posts.values()), {"season_id": season_id}, {"backend": "bilibili_season", "warnings": warnings}
+
+
 def bilibili_profile(
     target: str,
     *,
@@ -495,11 +600,11 @@ def bilibili_profile(
             extra={"official_title": clean_text((card.get("Official") or {}).get("title"))},
         )
     ]
-    # Step-2 Upgrade: Try anonymous w_webid + WBI space/wbi/arc/search for full creator uploads first;
-    # seamlessly fall back to seasons_series_list when space page withholds w_webid or returns -352.
+    # Preserve creator metadata if recent uploads are unavailable.
     if not include_posts:
         return items, payload, {"backend": "bilibili_card"}
-    added_posts = 0
+    uploads: Dict[str, NormalizedItem] = {}
+    warnings = []
     if transport is default_http_transport:
         try:
             buvid3, buvid4, img_key, sub_key = _bili_anon_ctx(transport)
@@ -513,68 +618,44 @@ def bilibili_profile(
                 arc_params: Dict[str, Any] = {"mid": mid, "ps": min(limit, 30), "pn": 1, "order": "pubdate"}
                 if m_webid:
                     arc_params["w_webid"] = m_webid.group(1)
-                signed_arc = _bili_wbi_sign(arc_params, img_key, sub_key)
-                arc_url = "https://api.bilibili.com/x/space/wbi/arc/search?" + urllib.parse.urlencode(signed_arc)
-                arc_resp = transport("GET", arc_url, {**sp_headers, "Accept": "application/json"}, None, 10.0, True)
-                if arc_resp.status == 200 and arc_resp.json().get("code") == 0:
-                    vlist = (((arc_resp.json().get("data") or {}).get("list")) or {}).get("vlist") or []
-                    for v in vlist[:limit]:
-                        bvid = str(v.get("bvid") or "")
-                        vm, va, vmiss = extract_metrics({"views": v.get("play"), "comments": v.get("comment")})
-                        items.append(
-                            NormalizedItem(
-                                source_domain="social",
-                                provider_id="social_free",
-                                platform="bilibili",
-                                item_type="post",
-                                canonical_url=f"https://www.bilibili.com/video/{bvid}/" if bvid else None,
-                                item_id=bvid or str(v.get("aid") or ""),
-                                title=clean_text(v.get("title")),
-                                text=clean_text(v.get("description"), max_chars=300),
-                                author_name=clean_text(card.get("name")),
-                                author_id=mid,
-                                published_at=normalize_timestamp(v.get("created")),
-                                metrics=vm,
-                                approx_metrics=va,
-                                missing_fields=vmiss,
-                                extra={"length": v.get("length")},
-                            )
-                        )
-                        added_posts += 1
-        except Exception:
-            pass
-
-    if added_posts == 0:
-        s_url = f"https://api.bilibili.com/x/polymer/web-space/seasons_series_list?mid={mid}&page_num=1&page_size=5"
-        s_resp = transport("GET", s_url, _BILI_HEADERS, None, 10.0, True)
-        if s_resp.status == 200:
-            try:
-                s_data = ((s_resp.json().get("data") or {}).get("items_lists")) or {}
-                for season in (s_data.get("seasons_list") or [])[:3]:
-                    for arc in (season.get("archives") or [])[:limit]:
-                        bvid = str(arc.get("bvid") or "")
-                        st = arc.get("stat") or {}
-                        am, aa, amiss = extract_metrics({"views": st.get("view")})
-                        items.append(
-                            NormalizedItem(
-                                source_domain="social",
-                                provider_id="social_free",
-                                platform="bilibili",
-                                item_type="post",
-                                canonical_url=f"https://www.bilibili.com/video/{bvid}/" if bvid else None,
-                                item_id=bvid or str(arc.get("aid") or ""),
-                                title=clean_text(arc.get("title")),
-                                author_name=clean_text(card.get("name")),
-                                author_id=mid,
-                                published_at=normalize_timestamp(arc.get("pubdate")),
-                                metrics=am,
-                                approx_metrics=aa,
-                                missing_fields=amiss,
-                            )
-                        )
-            except ValueError:
-                pass
-    return items, payload, {"backend": "bilibili_card_and_space_uploads" if added_posts else "bilibili_card_and_seasons"}
+                for page in range(1, (limit + 29) // 30 + 1):
+                    arc_params["pn"] = page
+                    signed_arc = _bili_wbi_sign(arc_params, img_key, sub_key)
+                    arc_url = "https://api.bilibili.com/x/space/wbi/arc/search?" + urllib.parse.urlencode(signed_arc)
+                    arc_resp = transport("GET", arc_url, {**sp_headers, "Accept": "application/json"}, None, 10.0, True)
+                    arc = arc_resp.json() if arc_resp.status == 200 else {}
+                    if arc.get("code") != 0:
+                        raise RuntimeError("Bilibili public creator uploads unavailable.")
+                    part = arc.get("data") or {}
+                    vlist = (part.get("list") or {}).get("vlist") or []
+                    before = len(uploads)
+                    for row in vlist:
+                        item = _bili_upload(row, mid, clean_text(card.get("name")))
+                        if item.item_id:
+                            uploads[item.item_id] = item
+                        if len(uploads) >= limit:
+                            break
+                    if len(uploads) >= limit or len(vlist) < arc_params["ps"]:
+                        break
+                    if len(uploads) == before:
+                        warnings.append("incomplete_collection")
+                        break
+        except OPTIONAL_ERRORS:
+            if uploads:
+                warnings.append("incomplete_collection")
+    if uploads:
+        items.extend(uploads.values())
+    else:
+        try:
+            preview = _season_preview(mid, "", limit, transport)
+            for item in preview:
+                item.author_name = clean_text(card.get("name"))
+            items.extend(preview)
+            if preview:
+                warnings.append("season_preview_only")
+        except OPTIONAL_ERRORS:
+            warnings.append("recent_posts_unavailable")
+    return items, payload, {"backend": "bilibili_card", "warnings": warnings}
 
 
 # =====================================================================
@@ -729,22 +810,23 @@ def weibo_post(
     if payload.get("ok") == -100:
         raise RuntimeError("Weibo anonymous gate hit (ok=-100)")
     text_raw = payload.get("text_raw") or strip_html(payload.get("text"))
-    if payload.get("isLongText") and payload.get("mblogid"):
-        lt = transport(
-            "GET",
-            f"https://weibo.com/ajax/statuses/longtext?id={urllib.parse.quote(str(payload['mblogid']))}",
-            headers,
-            None,
-            10.0,
-            True,
-        )
-        if lt.status == 200:
-            try:
-                long_txt = ((lt.json().get("data") or {}).get("longTextContent"))
-                if long_txt:
-                    text_raw = long_txt
-            except ValueError:
-                pass
+    with suppress(*OPTIONAL_ERRORS):
+        if payload.get("isLongText") and payload.get("mblogid"):
+            lt = transport(
+                "GET",
+                f"https://weibo.com/ajax/statuses/longtext?id={urllib.parse.quote(str(payload['mblogid']))}",
+                headers,
+                None,
+                10.0,
+                True,
+            )
+            if lt.status == 200:
+                try:
+                    long_txt = ((lt.json().get("data") or {}).get("longTextContent"))
+                    if long_txt:
+                        text_raw = long_txt
+                except ValueError:
+                    pass
     user = payload.get("user") or {}
     real_mid = str(payload.get("idstr") or payload.get("id") or mid)
     metrics, approx, missing = extract_metrics(
@@ -909,6 +991,31 @@ def weibo_profile(
 # =====================================================================
 
 
+class _ArticleAudio(HTMLParser):
+    """Keep only public audio sources declared in article markup."""
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.urls: List[str] = []
+        self.count = 0
+        self.in_audio = False
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if tag in {"mpvoice", "audio", "mp-common-mpaudio"}:
+            self.count += 1
+            self.in_audio = tag == "audio"
+        elif tag != "source" or not self.in_audio:
+            return
+        for name, value in attrs:
+            if name in {"src", "data-src"} and value and re.fullmatch(
+                r"https://(?:mp\.weixin\.qq\.com|mpaudio\.qpic\.cn)/[^\s]+", value
+            ) and value not in self.urls:
+                self.urls.append(value)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "audio":
+            self.in_audio = False
+
+
 def wechat_post(
     url: str,
     *,
@@ -939,15 +1046,18 @@ def wechat_post(
     if not m_body:
         m_body = re.search(r'<div[^>]+id=["\']js_content["\'][^>]*>(.*?)</div>', html_text, re.DOTALL | re.IGNORECASE)
     body_text = clean_text(strip_html(m_body.group(1))) if m_body else None
+    scope = "body" if body_text else "snippet"
     if not body_text:
         # Fallback for Xiaolvshu / picture-post (`item_show_type = 8`)
         m_desc = re.search(r'msg_desc\s*=\s*["\']([^"\']+)["\']', html_text)
         body_text = clean_text(m_desc.group(1)) if m_desc else None
     m_album = re.search(r'album_id\s*[:=]\s*["\'](\d+)["\']', html_text)
-    # Step-2 Upgrade: extract embedded HD images, voice MP3 clips (getvoice), wxv_ videos, and embedded WeChat Channels cards
+    # Extract public article images, audio sources, video IDs and Channels cards.
     img_urls = list(dict.fromkeys(re.findall(r'data-src=["\'](https?://mmbiz\.qpic\.cn/[^"\']+)["\']', html_text)))
-    voice_ids = list(dict.fromkeys(re.findall(r'voice_encode_fileid=["\']([A-Za-z0-9_-]+)["\']', html_text)))
-    audio_urls = [f"https://res.wx.qq.com/voice/getvoice?mediaid={vid}" for vid in voice_ids]
+    audio = _ArticleAudio()
+    with suppress(*OPTIONAL_ERRORS):
+        audio.feed(m_body.group(1) if m_body else html_text)
+        audio.close()
     wxv_ids = list(dict.fromkeys(re.findall(r'\b(wxv_[A-Za-z0-9]{10,})\b', html_text)))
     channels_cards: List[Dict[str, str]] = []
     for snap_tag in re.findall(r"<mp-common-videosnap\b([^>]+)>", html_text, re.IGNORECASE):
@@ -963,13 +1073,18 @@ def wechat_post(
                 }
             )
 
+    if not title and not body_text and not img_urls:
+        raise RuntimeError("No public article body, title or images returned.")
     wx_extra: Dict[str, Any] = {
+        "content_scope": scope,
         "album_id": m_album.group(1) if m_album else None,
     }
     if img_urls:
         wx_extra["image_urls"] = img_urls[:25]
-    if audio_urls:
-        wx_extra["audio_urls"] = audio_urls
+    if audio.count:
+        wx_extra["embedded_audio_count"] = audio.count
+    if audio.urls:
+        wx_extra["audio_urls"] = audio.urls[:25]
     if wxv_ids:
         wx_extra["embedded_video_ids"] = wxv_ids
     if channels_cards:
@@ -1110,38 +1225,39 @@ def zhihu_profile(
     if not include_posts:
         return items, member, {"backend": "zhihu_v4_members"}
     # Fetch recent pins (open pagination endpoint verified HTTP 200)
-    pins_url = f"https://www.zhihu.com/api/v4/members/{urllib.parse.quote(token)}/pins?limit={min(limit, 20)}&offset=0"
-    p_resp = transport("GET", pins_url, {"Accept": "application/json"}, None, 10.0, True)
-    if p_resp.status == 200:
-        try:
-            for pin in (p_resp.json().get("data") or [])[:limit]:
-                pid = str(pin.get("id") or "")
-                pm, pa, pmiss = extract_metrics(
-                    {
-                        "likes": pin.get("like_count"),
-                        "comments": pin.get("comment_count"),
-                        "shares": pin.get("repin_count"),
-                    }
-                )
-                items.append(
-                    NormalizedItem(
-                        source_domain="social",
-                        provider_id="social_free",
-                        platform="zhihu",
-                        item_type="post",
-                        canonical_url=f"https://www.zhihu.com/pin/{pid}" if pid else None,
-                        item_id=pid,
-                        text=clean_text(strip_html(pin.get("content_html")) or pin.get("excerpt_title")),
-                        author_name=clean_text(member.get("name")),
-                        author_handle=token,
-                        published_at=normalize_timestamp(pin.get("created")),
-                        metrics=pm,
-                        approx_metrics=pa,
-                        missing_fields=pmiss,
+    with suppress(*OPTIONAL_ERRORS):
+        pins_url = f"https://www.zhihu.com/api/v4/members/{urllib.parse.quote(token)}/pins?limit={min(limit, 20)}&offset=0"
+        p_resp = transport("GET", pins_url, {"Accept": "application/json"}, None, 10.0, True)
+        if p_resp.status == 200:
+            try:
+                for pin in (p_resp.json().get("data") or [])[:limit]:
+                    pid = str(pin.get("id") or "")
+                    pm, pa, pmiss = extract_metrics(
+                        {
+                            "likes": pin.get("like_count"),
+                            "comments": pin.get("comment_count"),
+                            "shares": pin.get("repin_count"),
+                        }
                     )
-                )
-        except ValueError:
-            pass
+                    items.append(
+                        NormalizedItem(
+                            source_domain="social",
+                            provider_id="social_free",
+                            platform="zhihu",
+                            item_type="post",
+                            canonical_url=f"https://www.zhihu.com/pin/{pid}" if pid else None,
+                            item_id=pid,
+                            text=clean_text(strip_html(pin.get("content_html")) or pin.get("excerpt_title")),
+                            author_name=clean_text(member.get("name")),
+                            author_handle=token,
+                            published_at=normalize_timestamp(pin.get("created")),
+                            metrics=pm,
+                            approx_metrics=pa,
+                            missing_fields=pmiss,
+                        )
+                    )
+            except ValueError:
+                pass
     return items, member, {"backend": "zhihu_v4_members_and_pins"}
 
 
@@ -1234,7 +1350,32 @@ def zhihu_collection_or_post(
     GLOBAL_PACER.wait("zhihu", enabled=(transport is default_http_transport))
     raw = url_or_slug.strip()
 
-    # Zhihu Daily latest feed or single story (zero anti-bot, full HTML + extra counts)
+    # Match the requested entity, never the first unrelated recommendation on the page.
+    match = re.search(r"zhihu\.com/(p|question/\d+/answer|question)/(\d+)(?:[/?#]|$)", raw)
+    if match:
+        resp = transport("GET", raw, {"User-Agent": DEFAULT_UA}, None, 12.0, True)
+        if resp.status != 200:
+            raise RuntimeError(f"Zhihu content returned HTTP {resp.status}")
+        root = extract_script_by_id(resp.text(), "js-initialData") or {}
+        entities = (root.get("initialState") or {}).get("entities") or {}
+        kind = {"p": "articles", "question": "questions"}.get(match.group(1), "answers")
+        ident = match.group(2)
+        entry = (entities.get(kind) or {}).get(ident) or {}
+        text = clean_text(strip_html(entry.get("content") or entry.get("detail")))
+        title = clean_text(entry.get("title") or (entry.get("question") or {}).get("title"))
+        if not text and not (title and kind == "questions"):
+            raise RuntimeError("No public full text for this Zhihu item.")
+        author = entry.get("author") or {}
+        metrics, approx, missing = extract_metrics({"likes": entry.get("voteupCount"),
+                                                   "comments": entry.get("commentCount")})
+        return [NormalizedItem(
+            "social", "social_free", "zhihu", "post", raw, item_id=ident, title=title, text=text,
+            author_name=clean_text(author.get("name")), published_at=normalize_timestamp(entry.get("createdTime")),
+            metrics=metrics, approx_metrics=approx, missing_fields=missing,
+            extra={"content_scope": "body" if text else "title"},
+        )], entry, {"backend": "zhihu_public_article"}
+
+    # Zhihu Daily latest feed or single story.
     if raw.lower() in {"daily", "zhihu_daily"} or "daily.zhihu.com" in raw.lower():
         m_story = re.search(r"daily\.zhihu\.com/story/(\d+)", raw)
         if m_story:
@@ -1243,8 +1384,10 @@ def zhihu_collection_or_post(
             if resp.status != 200:
                 raise RuntimeError(f"Zhihu Daily story returned HTTP {resp.status}")
             st = resp.json()
-            ex_resp = transport("GET", f"https://daily.zhihu.com/api/4/story-extra/{sid}", {"Accept": "application/json"}, None, 8.0, True)
-            ex = ex_resp.json() if ex_resp.status == 200 else {}
+            ex: Dict[str, Any] = {}
+            with suppress(*OPTIONAL_ERRORS):
+                ex_resp = transport("GET", f"https://daily.zhihu.com/api/4/story-extra/{sid}", {"Accept": "application/json"}, None, 8.0, True)
+                ex = dict(ex_resp.json()) if ex_resp.status == 200 else {}
             metrics, approx, missing = extract_metrics({"likes": ex.get("popularity"), "comments": ex.get("comments")})
             return (
                 [
@@ -1377,39 +1520,49 @@ def zhihu_collection_or_post(
 # =====================================================================
 
 
-def douyin_post(
-    url: str,
-    *,
-    transport: HttpTransport = default_http_transport,
-    cmd_runner: CmdRunner = default_cmd_runner,
-) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+def douyin_video_id(url: str, *, transport: HttpTransport = default_http_transport) -> str:
+    """Resolve a numeric ID or Douyin video/note URL for either public or official reads."""
     from .catalog import detect_platform_from_url
     from .http_utils import validate_public_url
 
     resolved = url.strip()
-    check_dns = transport is default_http_transport
-    validate_public_url(resolved, enforce_allowlist=True, check_dns=check_dns)
+    if re.fullmatch(r"[0-9]{1,24}", resolved):
+        return resolved
+    # A canonical URL is parsed to digits only. Real short-link requests validate
+    # the hostname and its DNS answer in the transport on every network hop.
+    validate_public_url(resolved, enforce_allowlist=True)
     if detect_platform_from_url(resolved) != "douyin":
         raise ValueError("Target URL is not a Douyin domain.")
 
     # Resolve Douyin shortlinks hop-by-hop with strict domain & SSRF checks before invoking yt-dlp.
     for _ in range(3):
-        if "v.douyin.com" not in resolved.lower() and re.search(r"/(?:video|note)/(\d+)", resolved):
+        parsed = urllib.parse.urlparse(resolved)
+        match = re.search(r"/(?:video|note)/([0-9]{1,24})(?:/|$)", parsed.path)
+        video_id = match.group(1) if match else urllib.parse.parse_qs(parsed.query).get("modal_id", [""])[0]
+        if re.fullmatch(r"[0-9]{1,24}", video_id):
+            return video_id
+        if parsed.hostname != "v.douyin.com":
             break
         r = transport("GET", resolved, {"User-Agent": MOBILE_UA}, None, 10.0, False)
         loc = r.headers.get("location")
         if not loc:
             break
         cand = urllib.parse.urljoin(resolved, loc)
-        validate_public_url(cand, enforce_allowlist=True, check_dns=check_dns)
+        validate_public_url(cand, enforce_allowlist=True)
         if detect_platform_from_url(cand) != "douyin":
             raise ValueError("Short link redirected outside Douyin domain.")
         resolved = cand
 
-    m_vid = re.search(r"(?:/(?:video|note)/|modal_id=)(\d{10,24})", resolved)
-    if m_vid:
-        resolved = f"https://www.douyin.com/video/{m_vid.group(1)}"
+    raise ValueError("Douyin requires a numeric video ID or a video/note link.")
 
+
+def douyin_post(
+    url: str,
+    *,
+    transport: HttpTransport = default_http_transport,
+    cmd_runner: CmdRunner = default_cmd_runner,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    resolved = "https://www.douyin.com/video/" + douyin_video_id(url, transport=transport)
     data = run_ytdlp_json(resolved, cmd_runner=cmd_runner)
     if data:
         metrics, approx, missing = extract_metrics(
@@ -1534,14 +1687,10 @@ def xiaohongshu_post(
     if cap_hits:
         subtitle_url = str(cap_hits[0].get("srtUrl") or cap_hits[0].get("subtitleUrl") or cap_hits[0].get("captionUrl") or "") or None
     if include_transcript and subtitle_url:
-        sr = transport("GET", subtitle_url, {"User-Agent": MOBILE_UA}, None, 10.0, True)
-        if sr.status == 200 and sr.body:
-            lines = [
-                ln.strip()
-                for ln in sr.text().splitlines()
-                if ln.strip() and "-->" not in ln and not ln.strip().isdigit() and not ln.strip().startswith("WEBVTT")
-            ]
-            transcript = clean_text(" ".join(lines))
+        with suppress(*OPTIONAL_ERRORS):
+            sr = transport("GET", subtitle_url, {"User-Agent": MOBILE_UA}, None, 10.0, True)
+            if sr.status == 200 and sr.body:
+                transcript = _caption_text(sr.text(), "vtt")
 
     xhs_extra: Dict[str, Any] = {
         "type": note.get("type"),
@@ -1808,6 +1957,8 @@ def kuaishou_live(
     user_hits = deep_find_dicts(state, lambda d: "user_name" in d or ("name" in d and "fansCount" in d), max_hits=2)
     u = user_hits[0] if user_hits else {}
     caption_hits = deep_find_dicts(state, lambda d: "caption" in d and isinstance(d.get("caption"), str), max_hits=1)
+    if not (streams or u.get("name") or u.get("user_name") or caption_hits):
+        raise RuntimeError("Kuaishou did not return a public room or creator.")
     title = clean_text((caption_hits[0].get("caption") if caption_hits else None) or u.get("user_name") or u.get("name") or uid)
     metrics, approx, missing = extract_metrics({"followers": u.get("fansCount")})
     item = NormalizedItem(
@@ -1888,6 +2039,7 @@ def kuaishou_post(
     ks_extra: Dict[str, Any] = {
         "duration_ms": photo.get("duration"),
         "mp4_url": mp4_url,
+        "video_url": mp4_url,
         "author_photo_count": counts.get("photoCount"),
     }
     if image_urls:
@@ -1925,7 +2077,7 @@ def kuaishou_collection(
             "query": (
                 "query brilliantData($page: String) {"
                 "  brilliantData(page: $page) {"
-                "    feeds { photo { id caption timestamp viewCount likeCount photoUrl } author { id name } }"
+                "    feeds { photo { ... on PhotoEntity { id caption timestamp viewCount likeCount photoUrl } } author { id name } }"
                 "  }"
                 "}"
             ),
@@ -1944,8 +2096,14 @@ def kuaishou_collection(
     payload = resp.json()
     feeds = (((payload.get("data") or {}).get("brilliantData") or {}).get("feeds")) or []
     items: List[NormalizedItem] = []
-    for feed in feeds[:limit]:
+    if payload.get("errors") and not feeds:
+        raise RuntimeError("Kuaishou rejected the public collection query.")
+    for feed in feeds:
+        if len(items) >= limit:
+            break
         photo = feed.get("photo") or {}
+        if not photo.get("id"):
+            continue
         author = feed.get("author") or {}
         pid = str(photo.get("id") or "")
         metrics, approx, missing = extract_metrics(

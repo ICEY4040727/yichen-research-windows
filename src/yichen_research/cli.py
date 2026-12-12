@@ -5,16 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import __version__
 from .core.doctor import render_doctor_markdown, run_doctor
 from .core.interface import NormalizedItem, ResearchEnvelope
 from .core.normalize import render_envelope_markdown
 from .core.registry import default_registry
 from .core.state import IncrementalCursorStore, aggregate_for_agent
-from .providers.social_free.catalog import PLATFORM_FUNCTION_MATRIX
+from .providers.social_free.catalog import PLATFORM_FUNCTION_MATRIX, paid_availability
 from .providers.social_free.http_utils import redact_secrets as _redact_secrets
 from .providers.social_sba.client import SocialBatchError
 
@@ -55,19 +57,22 @@ def _emit(payload: Any, as_markdown: bool = False, *, full_markdown: bool = Fals
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
-def _render_matrix_markdown() -> str:
+def _render_matrix_markdown(matrix: Dict[str, Any]) -> str:
     lines = [
         "# 16 Social Platforms — Capability Matrix",
         "",
-        "| Platform | Free ($0) | Official Free Key | Paid Batch |",
-        "|---|---|---|---|",
+        "| Platform | Public | Limited | Official (authorization) | Paid | Paused |",
+        "|---|---|---|---|---|---|",
     ]
-    for slug, row in PLATFORM_FUNCTION_MATRIX.items():
-        free_s = ", ".join(row["free"]) or "-"
-        off_s = ", ".join(row["official"]) or "-"
-        paid_s = ", ".join(row["paid"]) or "-"
-        lines.append(f"| `{slug}` ({row['name']}) | {free_s} | {off_s} | {paid_s} |")
-    lines.append("")
+    for slug, row in matrix.items():
+        def cell(key: str) -> str:
+            return "unknown" if row.get(key) is None else ", ".join(row[key]) or "-"
+        paid = "paid_available" if "paid_available" in row else "paid"
+        paused = cell("paid_paused") if "paid_paused" in row else "unchecked"
+        lines.append(f"| `{slug}` ({row['name']}) | {cell('native')} | {cell('limited')} | {cell('official')} | {cell(paid)} | {paused} |")
+    lines.extend(["", "Limited results can be excerpts, indexed links or previews. "
+                  "Meta ad search requires explicit ads mode and authorized access. "
+                  "Use doctor --live for per-platform samples.", ""])
     return "\n".join(lines)
 
 
@@ -110,6 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="yichen-research",
         description="Multi-platform social media research CLI for AI Agents (16 platforms, free-first).",
     )
+    parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     parser.add_argument("--provider", default="social", help="Provider ID or domain (default: social)")
     parser.add_argument("--tier", choices=["auto", "free", "official", "local", "sba"], default="auto", help="Routing tier (default: auto)")
     parser.add_argument("--base-url", default=None, help="Override API base URL")
@@ -133,7 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov = sub.add_parser("providers", parents=[shared_opts], help="List active research providers")
     p_prov.add_argument("--offline", action="store_true", help="Skip live capability refresh")
 
-    sub.add_parser("matrix", parents=[shared_opts], help="Show 16-platform capability matrix")
+    p_matrix = sub.add_parser("matrix", parents=[shared_opts], help="Show 16-platform capability matrix")
+    p_matrix.add_argument("--live", action="store_true", help="Overlay current paid availability from public status")
     sub.add_parser("pricing", parents=[shared_opts], help="Fetch public credit pricing table (no key required)")
     sub.add_parser("status", parents=[shared_opts], help="Fetch platform availability status (no key required)")
     sub.add_parser("balance", parents=[shared_opts], help="Check credit balance and rate limits")
@@ -187,6 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comm.add_argument("--platform", default=None)
     p_comm.add_argument("--limit", type=int, default=20)
     p_comm.add_argument("--sort", default="popular", choices=["popular", "latest"])
+    p_comm.add_argument("--include-replies", action="store_true", help="Expand TikTok replies within the same item limit")
     p_comm.add_argument("--no-wait", action="store_true")
     p_comm.add_argument("--idempotency-key", default=None)
 
@@ -194,15 +202,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch.add_argument("--query", action="append", required=True, help="Format: platform:keyword (or pair with --platform)")
     p_srch.add_argument("--platform", default=None)
     p_srch.add_argument("--search-type", default="content", choices=["content", "user", "topic", "company", "ads"])
+    p_srch.add_argument("--read-limit", type=int, default=2, help="Optional public body reads per query, 0 to 10")
     p_srch.add_argument("--location", default="", help="Optional location filter (e.g. LinkedIn jobs)")
-    p_srch.add_argument("--region", default="US")
+    p_srch.add_argument("--region", default=None, help="Country for official ad searches")
     p_srch.add_argument("--limit", type=int, default=20)
     p_srch.add_argument("--sort", default="relevance", choices=["relevance", "latest", "popular"])
     p_srch.add_argument("--no-wait", action="store_true")
     p_srch.add_argument("--idempotency-key", default=None)
 
+    for command in (p_posts, p_prof, p_comm, p_srch):
+        command.add_argument("--max-credits", type=int, help="Reject paid work above this credit ceiling")
+
     p_bat = sub.add_parser("batch", parents=[shared_opts], help="Retrieve a queued/completed batch by batch_id")
     p_bat.add_argument("batch_id")
+    p_bat.add_argument("--offset", type=int, default=0, help="Resume at next_offset instead of reading earlier pages")
+    p_bat.add_argument("--wait", action="store_true", help="Wait for an accepted job to finish")
 
     p_agg = sub.add_parser("aggregate", parents=[shared_opts], help="Compress saved results JSON within an Agent token budget")
     p_agg.add_argument("input_json", help="Path to a saved JSON file")
@@ -227,11 +241,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     has_cursor = bool(args.state_file and args.stream)
 
     try:
+        args.provider = args.provider.strip().lower()
+        explicit_tiers = {"social_free": "free", "social_official": "official",
+                          "social_local": "local", "social_sba": "sba"}
+        forced = explicit_tiers.get(args.provider)
+        if forced:
+            if args.tier not in {"auto", forced}:
+                raise SocialBatchError(f"Conflicting options: --provider {args.provider} and --tier {args.tier}.",
+                                       status_code=400, code="tier_conflict")
+            args.tier = forced
+        if not 0 <= getattr(args, "read_limit", 0) <= 10:
+            raise ValueError("read-limit must be between 0 and 10.")
+        if getattr(args, "limit", 1) < 1 or getattr(args, "offset", 0) < 0:
+            raise ValueError("Limit must be positive and offset non-negative.")
+        if getattr(args, "max_credits", None) is not None and args.max_credits < 0:
+            raise ValueError("Credit ceiling must be non-negative.")
+        if bool(args.state_file) != bool(args.stream):
+            raise ValueError("Use --state-file and --stream together.")
         if args.command == "matrix":
+            matrix = PLATFORM_FUNCTION_MATRIX
+            if args.live:
+                if args.tier in {"free", "official", "local"}:
+                    raise ValueError("matrix --live reads the paid service's public status. Omit --live for offline use.")
+                client = default_registry(base_url=args.base_url, include_local=False).get("social_sba").client
+                matrix = paid_availability(client.status())
             if as_md:
-                sys.stdout.write(_render_matrix_markdown())
+                sys.stdout.write(_render_matrix_markdown(matrix))
             else:
-                _emit({"platforms": PLATFORM_FUNCTION_MATRIX})
+                _emit({"platforms": matrix})
             return 0
 
         if args.command == "aggregate":
@@ -239,14 +276,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
                 raise ValueError("Input JSON must be an object containing an 'items' list.")
             items = [_item_from_dict(it) for it in raw["items"] if isinstance(it, dict)]
-            _emit(aggregate_for_agent(items, token_budget=args.token_budget, top_n=args.top_n))
+            summary = aggregate_for_agent(items, token_budget=args.token_budget, top_n=args.top_n)
+            # Keep evidence gaps and recovery information when shortening a public result.
+            source = {key: raw[key] for key in ("status", "batch_id", "next_offset", "warnings")
+                      if key in raw}
+            if isinstance(raw.get("billing"), dict):
+                source["billing"] = {k: raw["billing"][k] for k in ("charged_credits", "charged_usd", "settlement")
+                                     if k in raw["billing"]}
+            if isinstance(raw.get("errors"), list) and raw["errors"]:
+                source["error_count"] = len(raw["errors"])
+            if source:
+                summary["source"] = source
+            _emit(summary)
             return 0
 
         # Public discovery never exposes optional private local bridge IDs.
         reg = default_registry(base_url=args.base_url, include_local=False)
 
+        reg.get("social_sba").receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state")
+
         if args.command == "doctor":
-            rep = run_doctor(reg, live=bool(args.live))
+            rep = run_doctor(reg, live=bool(args.live), tier=args.tier)
             if as_md:
                 sys.stdout.write(render_doctor_markdown(rep))
             else:
@@ -262,22 +312,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "configured": c.configured,
                     "requires_api_key": c.requires_api_key,
                     "platforms": c.platforms,
+                    "paused_actions": c.paused_actions,
                 }
-                for c in reg.list_capabilities(refresh=not args.offline)
+                for c in reg.list_capabilities(refresh=not args.offline and args.tier in {"auto", "sba"})
             ]
             _emit({"active_providers": caps})
             return 0
 
         provider = reg.get("social_tiered" if args.provider == "social_local" else args.provider)
-        eff_tier = "local" if args.provider == "social_local" else args.tier
-
-        if args.provider == "social_sba" and eff_tier in {"free", "official", "local"}:
-            raise SocialBatchError(
-                f"Conflicting options: --provider social_sba cannot be combined with --tier {eff_tier}.",
-                status_code=400,
-                code="tier_conflict",
-            )
-        if args.command in {"pricing", "status", "balance", "quote"} and eff_tier in {"free", "official", "local"}:
+        eff_tier = args.tier
+        if args.command in {"pricing", "status", "balance", "quote", "batch"} and eff_tier in {"free", "official", "local"}:
             raise SocialBatchError(
                 f"Conflicting options: '{args.command}' queries paid batch service and cannot be used with --tier {eff_tier}.",
                 status_code=400,
@@ -288,7 +332,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             data = _require_client(provider, "pricing").pricing()
             slim = {
                 k: data[k]
-                for k in ("currency", "credit_usd", "credits_per_usd", "page_size", "signup_bonus_credits", "platforms")
+                for k in ("currency", "credit_usd", "credits_per_usd", "page_size", "signup_bonus_credits",
+                          "paging_note", "stt_per_minute_credits", "stt_note", "platforms")
                 if k in data
             }
             _emit(slim or data)
@@ -359,10 +404,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
             return 0 if env.status != "failed" else 2
+        execution = {"preflight": True, "max_credits": getattr(args, "max_credits", None)}
         if args.command == "posts":
             env = provider.fetch(
                 "post",
                 args.urls,
+                **execution,
                 platform=args.platform,
                 include_transcript=args.include_transcript,
                 include_media=args.include_media,
@@ -377,6 +424,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             env = provider.fetch(
                 "profile",
                 args.targets,
+                **execution,
                 platform=args.platform,
                 include_posts=not args.no_posts,
                 feed_kind=args.feed_kind,
@@ -391,9 +439,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             env = provider.fetch(
                 "comments",
                 args.urls,
+                **execution,
                 platform=args.platform,
                 limit=args.limit,
                 sort=args.sort,
+                include_replies=args.include_replies,
                 wait=not args.no_wait,
                 idempotency_key=args.idempotency_key,
                 tier=eff_tier,
@@ -405,6 +455,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.query,
                 platform=args.platform,
                 search_type=args.search_type,
+                read_limit=args.read_limit,
                 location=args.location,
                 region=args.region,
                 limit=args.limit,
@@ -412,23 +463,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                 wait=not args.no_wait,
                 idempotency_key=args.idempotency_key,
                 tier=eff_tier,
+                **execution,
             )
             _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
             return 0 if env.status != "failed" else 2
         if args.command == "batch":
             if not hasattr(provider, "fetch_batch"):
                 raise ValueError(f"Provider '{getattr(provider, 'provider_id', 'unknown')}' does not support 'batch'.")
-            env = provider.fetch_batch(args.batch_id)
+            if args.offset and args.wait:
+                raise ValueError("Use --offset only on a finished batch.")
+            env = provider.fetch_batch(args.batch_id, offset=args.offset, wait=args.wait)
             _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
             return 0 if env.status != "failed" else 2
 
-    except (SocialBatchError, KeyError, ValueError, OSError, json.JSONDecodeError, NotImplementedError) as exc:
+    except (SocialBatchError, KeyError, ValueError, OSError, sqlite3.Error, NotImplementedError) as exc:
         err: Dict[str, Any] = {"ok": False, "error": _redact_secrets(exc)}
         if isinstance(exc, SocialBatchError):
             if exc.status_code is not None:
                 err["status_code"] = exc.status_code
             if exc.code:
                 err["code"] = exc.code
+            if exc.code == "invalid_quote" and exc.payload.get("invalid_details"):
+                err["invalid_details"] = exc.payload["invalid_details"]
         _emit(err)
         return 2
 

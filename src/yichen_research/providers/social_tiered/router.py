@@ -4,7 +4,7 @@ Routing ladder (``tier="auto"``, default):
 1. Tier-1 Zero-Config Free (``social_free``): ALWAYS tried first whenever Tier-1 has
    native coverage for ``(platform, action)``, saving credits even when ``SOCIALBATCH_API_KEY`` is set.
 2. Tier-2 Official Free BYOK (``social_official``): Tried next when Tier-1 cannot cover
-   the request natively (or fails) AND an official free key/CLI is configured ($0, 0 ban risk).
+   the request natively (or fails) AND an official free key/CLI is configured (subject to platform quotas and permissions).
 3. Tier-3 Paid Batch Acceleration (``social_sba`` via ``SOCIALBATCH_API_KEY``): Used ONLY
    for remaining unresolved targets when ``SOCIALBATCH_API_KEY`` is configured (or when
    ``--tier sba`` is explicitly requested for direct bulk acceleration).
@@ -84,8 +84,8 @@ class TieredSocialProvider(ResearchProvider):
     def quote(self, action: str, targets: List[Any], **options: Any) -> QuoteResult:
         return self.sba.quote(action, targets, **options)
 
-    def fetch_batch(self, batch_id: str, action_hint: str = "batch") -> ResearchEnvelope:
-        return self.sba.fetch_batch(batch_id, action_hint=action_hint)
+    def fetch_batch(self, batch_id: str, action_hint: str = "batch", **options: Any) -> ResearchEnvelope:
+        return self.sba.fetch_batch(batch_id, action_hint=action_hint, **options)
 
     def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
         tier = str(options.get("tier", "auto")).strip().lower()
@@ -106,6 +106,7 @@ class TieredSocialProvider(ResearchProvider):
         free_qs: List[Any] = []
         off_qs: List[Any] = []
         sba_qs: List[Any] = []
+        no_charge_queries = set()
         fallback_free_qs: List[Any] = []
         invalid_errs: List[Dict[str, Any]] = []
 
@@ -125,7 +126,18 @@ class TieredSocialProvider(ResearchProvider):
                 )
                 continue
             cov = PLATFORM_TIER_COVERAGE.get(plat)
-            if self.local.can_handle(plat, "search", require_auto=True):
+            if (options.get("location") and (plat != "linkedin" or search_type != "content")) or (
+                options.get("region") and search_type != "ads"
+            ):
+                invalid_errs.append({"platform": plat, "query": qtext, "code": "unsupported_filter",
+                                     "message": "Location is for LinkedIn jobs. Region is for official ads."})
+            elif search_type == "ads":
+                if self.official.can_handle(plat, "search", search_type="ads"):
+                    off_qs.append(raw_q)
+                else:
+                    invalid_errs.append({"platform": plat, "query": qtext, "code": "official_required",
+                                         "message": "Ads require authorized Meta Ad Library access on Facebook or Instagram."})
+            elif search_type == "content" and self.local.can_handle(plat, "search", require_auto=True):
                 local_qs.append(raw_q)
             elif self.free.can_handle_free(plat, "search"):
                 free_qs.append(raw_q)
@@ -169,20 +181,23 @@ class TieredSocialProvider(ResearchProvider):
             envelopes.append(("local", loc_env))
 
         if free_qs:
-            free_opts = dict(options)
-            free_opts["_escalate_empty_limited"] = True
-            f_env = self.free.search(free_qs, **free_opts)
+            f_env = self.free.search(free_qs, **options)
             if f_env.errors:
                 rem_f_errs: List[Dict[str, Any]] = []
                 for err in f_env.errors:
                     ep = normalize_platform(err.get("platform"))
                     eq = str(err.get("query") or "")
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
-                    if ep and eq and self.official.can_handle(ep, "search", search_type=search_type):
+                    if err.get("code") == "empty_result":
+                        no_charge_queries.add((ep, eq))
+                    if err.get("code") == "unsupported_filter":
+                        rem_f_errs.append(err)
+                    elif ep and eq and self.official.can_handle(ep, "search", search_type=search_type):
                         off_qs.append({"platform": ep, "query": eq})
-                    elif ep and eq and sba_ready and (cov is None or cov.tier3_sba_live):
+                    elif (ep and eq and sba_ready and search_type == "content" and (cov is None or cov.tier3_sba_live)
+                          and err.get("code") not in {"empty_result", "unsupported_filter"}):
                         sba_qs.append({"platform": ep, "query": eq})
-                    elif err.get("code") != "empty_limited_result":
+                    else:
                         rem_f_errs.append(err)
                 f_env.errors = rem_f_errs
             envelopes.append(("free", f_env))
@@ -195,10 +210,10 @@ class TieredSocialProvider(ResearchProvider):
                     ep = normalize_platform(err.get("platform"))
                     eq = str(err.get("query") or "")
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
-                    if ep and eq and sba_ready and (cov is None or cov.tier3_sba_live):
+                    if (ep and eq and sba_ready and search_type == "content" and (ep, eq) not in no_charge_queries
+                            and err.get("code") not in {"empty_result", "unsupported_filter"}
+                            and (cov is None or cov.tier3_sba_live)):
                         sba_qs.append({"platform": ep, "query": eq})
-                    elif ep and eq:
-                        fallback_free_qs.append({"platform": ep, "query": eq})
                     else:
                         rem_o_errs.append(err)
                 o_env.errors = rem_o_errs
@@ -244,6 +259,7 @@ class TieredSocialProvider(ResearchProvider):
         free_t: List[str] = []
         off_t: List[str] = []
         sba_t: List[str] = []
+        no_charge_targets = set()
         fallback_free_t: List[str] = []
         invalid_errs: List[Dict[str, Any]] = []
 
@@ -262,15 +278,18 @@ class TieredSocialProvider(ResearchProvider):
 
             use_local = False
             if self.local.can_handle(plat, act, require_auto=True):
-                if plat == "wechat_channels" and act in {"post", "posts"}:
+                if plat == "x" and act in {"profile", "profiles", "post", "posts"}:
+                    use_local = True
+                elif plat == "wechat_channels" and act in {"post", "posts"}:
                     use_local = True
                 elif plat == "wechat" and not val.startswith(("http://", "https://")):
                     use_local = True
 
-            if use_local:
+            if plat == "wechat" and (val == "archive" or val.startswith("archive/")) and not use_local:
+                invalid_errs.append({"platform": plat, "target": tgt, "code": "local_required",
+                                     "message": "Archive lookups require a local archive and --tier local."})
+            elif use_local:
                 local_t.append(tgt)
-            elif act in {"post", "posts"} and plat == "douyin" and options.get("include_transcript") and self.official.can_handle("douyin", "post"):
-                off_t.append(tgt)
             elif self.free.can_handle_free(plat, act):
                 free_t.append(tgt)
             elif self.official.can_handle(plat, act):
@@ -296,29 +315,46 @@ class TieredSocialProvider(ResearchProvider):
             )
         if local_t:
             loc_env = self.local.fetch(action, local_t, **options)
-            if loc_env.errors:
-                for err in loc_env.errors:
-                    et = err.get("target")
-                    if et:
-                        free_t.append(str(et))
-                loc_env.errors = []
+            remaining = []
+            for err in loc_env.errors:
+                et = err.get("target")
+                plat, val = parse_target_with_platform(str(et or ""), default_platform=default_platform)
+                if not et or (plat == "wechat" and (val == "archive" or val.startswith("archive/"))):
+                    remaining.append(err)
+                else:
+                    free_t.append(str(et))
+            loc_env.errors = remaining
             envelopes.append(("local", loc_env))
 
         if free_t:
-            free_opts = dict(options)
-            free_opts["_escalate_empty_limited"] = True
-            f_env = self.free.fetch(action, free_t, **free_opts)
+            f_env = self.free.fetch(action, free_t, **options)
+            if (act in {"post", "posts"} and options.get("include_transcript")
+                    and self.official.can_handle("douyin", "post")):
+                for item in f_env.items:
+                    if item.platform != "douyin" or item.transcript or not item.item_id:
+                        continue
+                    supplement = self.official.fetch("post", [f"douyin:{item.item_id}"], **options)
+                    if supplement.items and supplement.items[0].transcript:
+                        item.transcript = supplement.items[0].transcript
+                        item.extra["transcript_source"] = "official"
+                if all(it.transcript for it in f_env.items):
+                    f_env.coverage["warnings"] = [w for w in f_env.coverage.get("warnings", [])
+                                                   if w != "transcript_unavailable"]
             if f_env.errors:
                 rem_f_errs: List[Dict[str, Any]] = []
                 for err in f_env.errors:
                     ep = normalize_platform(err.get("platform"))
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
                     et = err.get("target")
-                    if et and ep and self.official.can_handle(ep, act):
+                    if err.get("code") == "empty_result":
+                        no_charge_targets.add(et)
+                    if err.get("code") == "unsupported_filter":
+                        rem_f_errs.append(err)
+                    elif et and ep and self.official.can_handle(ep, act):
                         off_t.append(str(et))
-                    elif et and sba_ready and act not in {"collection", "collections"} and (cov is None or cov.tier3_sba_live):
+                    elif et and sba_ready and err.get("code") != "empty_result" and act not in {"collection", "collections"} and (cov is None or cov.tier3_sba_live):
                         sba_t.append(str(et))
-                    elif err.get("code") != "empty_limited_result":
+                    else:
                         rem_f_errs.append(err)
                 f_env.errors = rem_f_errs
             envelopes.append(("free", f_env))
@@ -331,10 +367,11 @@ class TieredSocialProvider(ResearchProvider):
                     ep = normalize_platform(err.get("platform"))
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
                     et = err.get("target")
-                    if et and sba_ready and act not in {"collection", "collections"} and (cov is None or cov.tier3_sba_live):
+                    if (et and sba_ready and act not in {"collection", "collections"}
+                            and et not in no_charge_targets and err.get("code") not in {"empty_result", "unsupported_filter"}
+                            and (cov is None or cov.tier3_sba_live)
+                            and not (ep == "douyin" and options.get("include_transcript"))):
                         sba_t.append(str(et))
-                    elif et:
-                        fallback_free_t.append(str(et))
                     else:
                         rem_o_errs.append(err)
                 o_env.errors = rem_o_errs
@@ -362,12 +399,17 @@ class TieredSocialProvider(ResearchProvider):
                     errs.append({"platform": t.get("platform"), "query": t.get("query"), "code": code, "message": msg})
                 else:
                     errs.append({"target": str(t), "code": code, "message": msg})
+            rejected = code in {
+                "unsupported_filter", "action_unavailable", "invalid_quote", "budget_exceeded",
+                "budget_unknown", "tier_conflict", "missing_api_key", "preflight_failed",
+            }
             return ResearchEnvelope(
                 provider_id=self.sba.provider_id,
                 domain=self.domain,
                 action="search" if action_or_search == "search" else action_or_search,
                 status="failed",
-                billing={"charged_credits": None, "charged_usd": None, "settlement_unknown": True},
+                billing=({"charged_credits": 0, "charged_usd": 0.0} if rejected else
+                         {"charged_credits": None, "charged_usd": None, "settlement_unknown": True}),
                 errors=errs,
             )
 
@@ -388,14 +430,16 @@ class TieredSocialProvider(ResearchProvider):
         has_pending_batch = False
         next_offset: Optional[int] = None
 
+        warnings: List[str] = []
         for label, env in envelopes:
+            warnings.extend(env.coverage.get("warnings") or [])
             items.extend(env.items)
             errors.extend(env.errors)
             if env.items:
                 tier_counts[label] = tier_counts.get(label, 0) + len(env.items)
             if env.batch_id and not batch_id:
                 batch_id = env.batch_id
-            if env.status in {"queued", "processing"}:
+            if env.status in {"queued", "processing"} or env.billing.get("settlement_pending"):
                 has_pending_batch = True
             if env.coverage.get("next_offset") is not None and next_offset is None:
                 next_offset = env.coverage["next_offset"]
@@ -430,11 +474,13 @@ class TieredSocialProvider(ResearchProvider):
         else:
             final_usd = float(charged_usd_sum.normalize())
 
-        if has_pending_batch:
+        if settlement_unknown and batch_id:
+            status = "partial"
+        elif has_pending_batch:
             status = "partial" if (items or errors) else "queued"
         elif next_offset is not None:
             status = "partial" if items else "failed"
-        elif items and not errors:
+        elif items and not errors and not warnings:
             status = "completed"
         elif items:
             status = "partial"
@@ -445,6 +491,8 @@ class TieredSocialProvider(ResearchProvider):
             "tier_items": tier_counts,
             "returned_items": len(items),
         }
+        if warnings:
+            merged_coverage["warnings"] = list(dict.fromkeys(warnings))
         if next_offset is not None:
             merged_coverage["next_offset"] = next_offset
 
@@ -455,6 +503,8 @@ class TieredSocialProvider(ResearchProvider):
         }
         if settlement_unknown:
             merged_billing["settlement_unknown"] = True
+        elif has_pending_batch:
+            merged_billing["settlement_pending"] = True
 
         return ResearchEnvelope(
             provider_id=self.provider_id,

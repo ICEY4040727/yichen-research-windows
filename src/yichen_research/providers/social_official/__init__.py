@@ -1,4 +1,4 @@
-"""Tier-2 official free BYOK social provider (0 cost, 0 ban risk, optional)."""
+"""Tier-2 official social provider with optional user authorization."""
 
 from .adapter import SocialOfficialProvider
 

@@ -1,11 +1,10 @@
-"""SocialBatchAPI adapter implementing the pluggable ResearchProvider contract.
-
-Dynamically reads supported platforms and paused actions from live ``/v1/pricing``
-and ``/v1/status`` so expanding from 11 to 16+ platforms requires zero client edits.
-"""
+"""SocialBatchAPI adapter with live availability checks and resumable batches."""
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
+import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import (
@@ -25,6 +24,7 @@ from ..social_free.catalog import normalize_platform, to_sba_platform
 from ..social_free.http_utils import redact_secrets, sanitize_public_target
 from .client import SocialBatchClient, SocialBatchError, TransportFn
 from .free_preview import preview_single_url
+from .receipts import ReceiptStore
 
 
 class SocialBatchProvider(ResearchProvider):
@@ -42,6 +42,7 @@ class SocialBatchProvider(ResearchProvider):
     ) -> None:
         self.client = SocialBatchClient(api_key=api_key, base_url=base_url, transport=transport)
         self._cached_caps: Optional[ProviderCapabilities] = None
+        self.receipt_dir: Optional[Path] = None
 
     def capabilities(self, refresh: bool = False) -> ProviderCapabilities:
         if self._cached_caps is not None and not refresh:
@@ -51,8 +52,8 @@ class SocialBatchProvider(ResearchProvider):
         paused_actions: List[str] = []
         if refresh:
             try:
-                pricing = self.client.pricing()
-                for entry in pricing.get("platforms") or []:
+                status = self.client.status()
+                for entry in status.get("platforms") or []:
                     slug = normalize_platform(str(entry.get("platform") or "").strip())
                     if not slug:
                         continue
@@ -126,29 +127,66 @@ class SocialBatchProvider(ResearchProvider):
                 code="tier_conflict",
             )
 
-    def search(self, queries: List[Dict[str, Any]], **options: Any) -> ResearchEnvelope:
+    @staticmethod
+    def _check_filters(action: str, options: Dict[str, Any]) -> None:
+        if action == "comments" and options.get("include_replies"):
+            raise SocialBatchError("Paid comments have no reply-expansion option.", code="unsupported_filter")
+        if action == "search" and (options.get("search_type", "content") != "content"
+                                   or options.get("location") or options.get("region")):
+            raise SocialBatchError(
+                "Paid search accepts content keywords only, without location or region filters.",
+                status_code=400, code="unsupported_filter",
+            )
+        if action in {"profile", "profiles"} and options.get("feed_kind", "all") != "all":
+            raise SocialBatchError("Paid profiles do not support feed filters.", code="unsupported_filter")
+        if action in {"post", "posts"} and (options.get("expand_thread") or options.get("include_media")):
+            raise SocialBatchError("Paid posts do not support direct media or thread expansion.", code="unsupported_filter")
+
+    def _check_cost(self, action: str, targets: List[Any], params: Dict[str, Any], limit: Optional[int]) -> None:
+        """Verify availability and cost immediately before a CLI submission."""
+        try:
+            live = {normalize_platform(r["platform"]): r for r in self.client.status().get("platforms", [])}
+            q = self.quote(action, targets, **params)
+        except (SocialBatchError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise SocialBatchError("Preflight failed before submission. " + redact_secrets(exc),
+                                   code="preflight_failed") from exc
+        if (q.action != action or q.invalid_items or not q.valid_items or q.valid_items != len(targets)
+                or q.total_items != len(targets) or len(q.items) != len(targets)
+                or not all(isinstance(item, dict) and item.get("valid") is True for item in q.items)):
+            raise SocialBatchError("Some targets could not be quoted. Check the quote before submitting.",
+                                   code="invalid_quote", payload=q.to_public_dict())
+        for item in q.items:
+            row = live.get(normalize_platform(item.get("platform")))
+            if (not row or row.get("available") is False or action not in (row.get("actions") or [])
+                    or action in (row.get("paused_actions") or [])
+                    or row.get("status") in {"paused", "offline", "unavailable", "down"}):
+                raise SocialBatchError(f"{item.get('platform')} {action} is unavailable.", code="action_unavailable")
+        if (q.estimated_credits is None or not all(type(value) in (float, int) and math.isfinite(value)
+                                                  and value >= 0 for value in (q.estimated_credits, q.reserved_credits or 0))):
+            raise SocialBatchError("No upper bound available.", code="budget_unknown")
+        if limit is None:
+            return
+        ceiling = max(q.estimated_credits, q.reserved_credits or 0)
+        if params.get("include_transcript"):
+            # A free-account ceiling does not bound a paid account's STT bill.
+            terms = q.raw.get("transcript_pricing") or {}
+            minutes = terms.get("paid_tier_max_minutes_per_item")
+            rate = terms.get("speech_to_text_per_minute_credits")
+            if not all(type(v) in (float, int) and v > 0 and math.isfinite(v) for v in (minutes, rate)):
+                raise SocialBatchError("Cannot bound speech-to-text cost.", code="budget_unknown")
+            ceiling = max(ceiling + minutes * rate * len(targets),
+                          q.raw.get("max_total_credits_paid_tier") or 0,
+                          q.raw.get("max_total_credits_free_tier") or 0)
+        elif q.raw.get("estimate_is_minimum") or q.raw.get("unexpanded_links"):
+            raise SocialBatchError("Only a minimum estimate is available.", code="budget_unknown")
+        if ceiling > limit:
+            raise SocialBatchError(f"Conservative ceiling {ceiling} exceeds budget {limit}.", code="budget_exceeded")
+
+    def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
         self._enforce_paid_allowed(options)
-        normalized_queries = _coerce_search_queries(queries, default_platform=options.get("platform"))
-        wait = bool(options.get("wait", True))
-        status_code, payload = self.client.search(
-            normalized_queries,
-            limit=int(options.get("limit", 20)),
-            sort=str(options.get("sort", "relevance")),
-            fields=options.get("fields"),
-            wait=wait,
-            timeout=int(options.get("timeout", 55)),
-            idempotency_key=options.get("idempotency_key"),
-        )
-        should_poll = bool(options.get("poll", wait))
-        if status_code == 202:
-            if should_poll:
-                batch_id = _extract_batch_id(payload)
-                if batch_id:
-                    payload = self.client.wait_for_batch(batch_id, max_wait_sec=float(options.get("max_wait_sec", 120.0)))
-                payload = self.client.get_all_batch_items(payload)
-        else:
-            payload = self.client.get_all_batch_items(payload)
-        return self._to_envelope("search", payload, status_code=status_code)
+        self._check_filters("search", options)
+        targets = _coerce_search_queries(queries, default_platform=options.get("platform"))
+        return self._submit("search", targets, options)
 
     def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
         act = action.strip().lower()
@@ -156,66 +194,145 @@ class SocialBatchProvider(ResearchProvider):
             if not targets:
                 raise ValueError("preview requires a URL.")
             return preview_single_url(targets[0])
-
         self._enforce_paid_allowed(options)
-        wait = bool(options.get("wait", True))
-        timeout = int(options.get("timeout", 55))
-        fields = options.get("fields")
-        idem = options.get("idempotency_key")
-
-        if act in {"post", "posts"}:
-            status_code, payload = self.client.posts(
-                targets,
-                include_transcript=bool(options.get("include_transcript", False)),
-                fields=fields,
-                wait=wait,
-                timeout=timeout,
-                idempotency_key=idem,
-            )
-            canonical_action = "post"
-        elif act in {"profile", "profiles"}:
-            norm_targets = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
-            status_code, payload = self.client.profiles(
-                norm_targets,
-                include_posts=bool(options.get("include_posts", True)),
-                limit=int(options.get("limit", 20)),
-                fields=fields,
-                wait=wait,
-                timeout=timeout,
-                idempotency_key=idem,
-            )
-            canonical_action = "profile"
-        elif act in {"comment", "comments"}:
-            status_code, payload = self.client.comments(
-                targets,
-                limit=int(options.get("limit", 20)),
-                sort=str(options.get("sort", "popular")),
-                fields=fields,
-                wait=wait,
-                timeout=timeout,
-                idempotency_key=idem,
-            )
-            canonical_action = "comments"
-        else:
+        act = {"posts": "post", "profiles": "profile", "comment": "comments"}.get(act, act)
+        if act not in {"post", "profile", "comments"}:
             raise ValueError(f"Unsupported social fetch action: {action!r}")
+        self._check_filters(act, options)
+        if act == "profile":
+            targets = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
+        return self._submit(act, targets, options)
 
-        should_poll = bool(options.get("poll", wait))
-        if status_code == 202:
-            if should_poll:
-                batch_id = _extract_batch_id(payload)
-                if batch_id:
-                    payload = self.client.wait_for_batch(batch_id, max_wait_sec=float(options.get("max_wait_sec", 120.0)))
-                payload = self.client.get_all_batch_items(payload)
+    def _unconfirmed(self, action: str) -> ResearchEnvelope:
+        return ResearchEnvelope(
+            self.provider_id, self.domain, action, "failed",
+            billing={"charged_credits": None, "charged_usd": None, "settlement_unknown": True},
+            errors=[{"code": "submission_unconfirmed",
+                     "message": "Submission unconfirmed. Check your account before retrying. "
+                                "Use batch <id> for known work, or a new explicit idempotency key only after reconciliation."}],
+        )
+
+    def _receipts(self) -> Optional[ReceiptStore]:
+        if self.receipt_dir is not None and self.client.has_api_key:
+            return ReceiptStore(self.receipt_dir, self.client.api_key)
+        return None
+
+    def _submit(self, action: str, targets: List[Any], options: Dict[str, Any]) -> ResearchEnvelope:
+        wait = bool(options.get("wait", True))
+        poll = bool(options.get("poll", wait))
+        submit = {"post": self.client.posts, "profile": self.client.profiles,
+                  "comments": self.client.comments, "search": self.client.search}[action]
+        params: Dict[str, Any] = {
+            "fields": options.get("fields"), "wait": wait, "timeout": int(options.get("timeout", 55)),
+            "idempotency_key": options.get("idempotency_key"),
+        }
+        if action == "post":
+            params["include_transcript"] = bool(options.get("include_transcript"))
         else:
-            payload = self.client.get_all_batch_items(payload)
-        return self._to_envelope(canonical_action, payload, status_code=status_code)
+            params["limit"] = int(options.get("limit", 20))
+            if action == "profile":
+                params["include_posts"] = bool(options.get("include_posts", True))
+            else:
+                params["sort"] = options.get("sort", "relevance" if action == "search" else "popular")
 
-    def fetch_batch(self, batch_id: str, action_hint: str = "batch") -> ResearchEnvelope:
-        payload = self.client.get_batch(batch_id)
-        payload = self.client.get_all_batch_items(payload, batch_id=batch_id)
+        store = self._receipts()
+        operation = None
+        if store:
+            operation, known, created = store.reserve(action, targets, params)
+            if known:
+                return self.fetch_batch(known, action_hint=action, wait=poll)
+            if not created:
+                return self._unconfirmed(action)
+            if not params["idempotency_key"]:
+                params["idempotency_key"] = operation
+
+        if options.get("preflight") or options.get("max_credits") is not None:
+            try:
+                if not self.client.has_api_key:
+                    raise SocialBatchError("Missing SocialBatchAPI key.", code="missing_api_key", status_code=401)
+                self._check_cost(action, targets, params, options.get("max_credits"))
+            except Exception:
+                if store:
+                    store.resolve(operation=operation)
+                raise
+
+        try:
+            status_code, payload = submit(targets, **params)
+        except SocialBatchError as exc:
+            if exc.status_code and 400 <= exc.status_code < 500 and exc.status_code not in {408, 409}:
+                if store:
+                    store.resolve(operation=operation)
+                raise
+            return self._unconfirmed(action)
+
+        bid = _extract_batch_id(payload)
+        if not bid and (status_code == 202 or not payload.get("items") and not payload.get("result")):
+            return self._unconfirmed(action)
+        saved = True
+        if store and bid:
+            try:
+                store.acknowledge(operation, bid)
+            except (OSError, sqlite3.Error):
+                saved = False
+        if not isinstance(payload.get("batch", {}), dict) or not isinstance(payload.get("items", []), list):
+            payload = {"batch_id": bid, "_poll_interrupted": "Invalid response after submission."}
+        result = self._read_result(action, payload, status_code, poll, options, store, operation)
+        if not saved:
+            result.coverage.setdefault("warnings", []).append("receipt_write_failed")
+        return result
+
+    def _read_result(
+        self, action: str, payload: Dict[str, Any], status_code: int, poll: bool,
+        options: Dict[str, Any], store: Optional[ReceiptStore], operation: Optional[str] = None,
+        offset: int = 0,
+    ) -> ResearchEnvelope:
+        bid = _extract_batch_id(payload)
+        state = (payload.get("batch") or {}).get("status")
+        pending = status_code == 202 or str(state).lower() in {"queued", "processing"} or bool(
+            (payload.get("batch") or {}).get("queued") or (payload.get("batch") or {}).get("processing"))
+        if bid and poll and pending and not payload.get("_poll_interrupted"):
+            payload = self.client.wait_for_batch(
+                bid, initial=payload, max_wait_sec=float(options.get("max_wait_sec", 120.0)),
+            )
+        if not payload.get("_poll_interrupted") and (not pending or poll):
+            try:
+                payload = self.client.get_all_batch_items(payload, batch_id=bid, start_offset=offset)
+            except (ValueError, TypeError, OverflowError):
+                payload = dict(payload, _poll_interrupted="Invalid batch page metadata.")
         batch = payload.get("batch") or {}
-        action = str(batch.get("action") or action_hint)
-        return self._to_envelope(action, payload, status_code=200)
+        action = str(batch.get("action") or action)
+        action = {"posts": "post", "profiles": "profile", "comment": "comments"}.get(action, action)
+        env = self._to_envelope(action, payload, status_code=status_code)
+        if action == "post" and options.get("include_transcript") and any(not it.transcript for it in env.items):
+            env.coverage.setdefault("warnings", []).append("transcript_unavailable")
+            if env.status == "completed":
+                env.status = "partial"
+        if offset:
+            env.coverage["resume_offset"] = offset
+        if (store and env.status not in {"queued", "processing"} and not env.billing.get("settlement_unknown")
+                and env.coverage.get("next_offset") is None and not env.billing.get("settlement_pending")):
+            try:
+                store.resolve(operation=operation, batch_id=bid)
+            except (OSError, sqlite3.Error):
+                env.coverage.setdefault("warnings", []).append("receipt_cleanup_failed")
+        return env
+
+    def fetch_batch(self, batch_id: str, action_hint: str = "batch", *,
+                    offset: int = 0, wait: bool = False) -> ResearchEnvelope:
+        try:
+            payload = self.client.get_batch(batch_id, offset=offset)
+        except SocialBatchError as exc:
+            if exc.code == "missing_api_key":
+                raise
+            if exc.status_code in {400, 401, 403, 404, 410}:
+                return ResearchEnvelope(
+                    self.provider_id, self.domain, action_hint, "failed", batch_id=batch_id,
+                    billing={"settlement_unknown": True},
+                    errors=[{"code": "batch_unavailable", "message": "Cannot read this batch. Check its ID and account."}],
+                )
+            payload = {"_poll_interrupted": redact_secrets(exc)}
+        payload["batch_id"] = batch_id
+        return self._read_result(action_hint, payload, 200, wait, {}, self._receipts(), offset=offset)
 
     def _to_envelope(self, action: str, payload: Dict[str, Any], status_code: int) -> ResearchEnvelope:
         batch = payload.get("batch") or {}
@@ -249,13 +366,27 @@ class SocialBatchProvider(ResearchProvider):
                 continue
 
             result = entry.get("result")
-            if not isinstance(result, dict):
+            if item_status in {"queued", "processing"}:
                 continue
-
-            normalized.extend(self._normalize_result(action, platform, target, result))
+            try:
+                records = self._normalize_result(action, platform, target, result) if isinstance(result, dict) else []
+                records = [item for item in records if (
+                    item.title or item.text or item.transcript or item.author_name or item.author_handle
+                    or item.item_id or any(v is not None for v in item.metrics.values())
+                )]
+            except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
+                records = []
+            if records:
+                normalized.extend(records)
+            else:
+                errors.append({"platform": platform, "code": "empty_result",
+                               "message": "Finished job returned no usable records."})
 
         batch_status = str(batch.get("status") or ("queued" if status_code == 202 else "completed")).lower()
-        if payload.get("_pagination_interrupted_offset") is not None:
+        if payload.get("_poll_interrupted"):
+            batch_status = "partial"
+            errors.append({"code": "poll_interrupted", "message": "Use batch <id> to continue. " + str(payload["_poll_interrupted"])})
+        elif payload.get("_pagination_interrupted_offset") is not None:
             batch_status = "partial"
             errors.append(
                 {
@@ -263,6 +394,9 @@ class SocialBatchProvider(ResearchProvider):
                     "message": f"Batch read stopped at offset {payload['_pagination_interrupted_offset']}: {payload.get('_pagination_error')}",
                 }
             )
+        elif batch_status == "completed" and not normalized and not errors:
+            batch_status = "failed"
+            errors.append({"code": "empty_result", "message": "Batch finished without usable records in this range."})
         elif errors and normalized and batch_status == "completed":
             batch_status = "partial"
         elif errors and not normalized and batch_status not in {"queued", "processing"}:
@@ -270,7 +404,7 @@ class SocialBatchProvider(ResearchProvider):
 
         coverage: Dict[str, Any] = {
             "total_targets": batch.get("total", len(raw_items)),
-            "completed_targets": batch.get("completed", len(raw_items) - len(errors)),
+            "completed_targets": batch.get("completed", max(0, len(raw_items) - len(errors))),
             "failed_targets": batch.get("failed", len(errors)),
             "queued_targets": batch.get("queued", 0),
             "processing_targets": batch.get("processing", 0),
@@ -283,6 +417,13 @@ class SocialBatchProvider(ResearchProvider):
             "charged_usd": batch.get("charged_usd"),
             "failed_items_cost_credits": 0,
         }
+        if payload.get("_poll_interrupted"):
+            billing["settlement_unknown"] = True
+        elif batch_status in {"queued", "processing"} or batch.get("queued") or batch.get("processing"):
+            billing["settlement_pending"] = True
+        elif batch_id and (type(billing["charged_credits"]) not in (int, float)
+                           or not math.isfinite(billing["charged_credits"]) or billing["charged_credits"] < 0):
+            billing.update(settlement_unknown=True, charged_credits=None, charged_usd=None)
         hygiene = compute_hygiene_stats(payload, normalized)
 
         return ResearchEnvelope(

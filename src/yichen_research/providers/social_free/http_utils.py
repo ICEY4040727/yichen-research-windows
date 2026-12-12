@@ -50,7 +50,7 @@ _ALLOWED_OUTBOUND_HOST_RE = re.compile(
     r"youtube\.com|youtu\.be|googleapis\.com|googlevideo\.com|ytimg\.com|returnyoutubedislikeapi\.com|"
     r"reddit\.com|redd\.it|redditmedia\.com|redd\.it|photon-reddit\.com|"
     r"x\.com|twitter\.com|twimg\.com|fxtwitter\.com|vxtwitter\.com|trends24\.in|"
-    r"nitter\.net|mie\.foundation|poast\.org|privacydev\.net|"
+    r"nitter\.net|nitter\.mizuki\.st|mie\.foundation|poast\.org|privacydev\.net|"
     r"tiktok\.com|tiktokcdn\.com|tiktokv\.com|tikwm\.com|"
     r"linkedin\.com|licdn\.com|"
     r"instagram\.com|cdninstagram\.com|"
@@ -304,8 +304,14 @@ def default_http_transport(
 
 def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str, str]:
     """Run a bounded subprocess with array argv (never shell=True)."""
+    # These credentials belong to the API adapters, not the external media or local tools.
+    adapter_keys = {
+        "SOCIALBATCH_API_KEY", "THREADS_ACCESS_TOKEN", "YOUTUBE_API_KEY", "REDDIT_CLIENT_ID",
+        "REDDIT_CLIENT_SECRET", "META_GRAPH_ACCESS_TOKEN", "META_IG_USER_ID", "ZHIHU_OPEN_TOKEN",
+    }
     proc = subprocess.run(
         argv,
+        env={k: v for k, v in os.environ.items() if k not in adapter_keys},
         capture_output=True,
         text=True,
         timeout=timeout,

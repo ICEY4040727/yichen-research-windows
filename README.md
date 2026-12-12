@@ -1,40 +1,57 @@
 # yichen-research-skill
 
-[中文文档](README.zh-CN.md)
+[中文文档](README.zh-CN.md) · [Skill guide](skills/yichen-research/SKILL.md) · [Output fields](skills/yichen-research/references/agent-data-spec.md)
 
-Zero-dependency social media research CLI and Skill for AI Agents across 16 platforms (free-first).
+Research public social content across 16 platforms. The core runs on Python 3.9+ with the standard library. Some adapters use an existing `yt-dlp` installation, authorized platform APIs or local tools.
 
-Supported platforms: `bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu` (incl. RedNote), `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`.
+`bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu` (including RedNote), `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`.
 
-## Install
+## Build and test
 
-```bash
-python3 -m pip install -e .
-# Skill: copy or symlink skills/yichen-research into your Agent skills directory
+Run from the checkout. The packager creates a new self-contained directory for your Skill manager and refuses to overwrite an existing one. The runner works in the checkout and in the bundle. A standalone CLI is also available via `python3 -m pip install -e .`.
+
+```sh
+python3 -IB skills/yichen-research/scripts/run.py matrix
+python3 -IB scripts/test_offline.py
+python3 -IB scripts/package_skill.py work/build-1/yichen-research
+python3 -IB work/build-1/yichen-research/scripts/run.py --version
 ```
 
-## Quickstart (`$0`, No Key Required)
+## Public reads
 
-```bash
-yichen-research doctor --format markdown
+```sh
+yichen-research --version
 yichen-research matrix --format markdown
-
-yichen-research hot xiaohongshu --limit 10 --format markdown
-yichen-research posts "https://www.youtube.com/watch?v=dQw4w9WgXcQ" --include-transcript --format markdown
-yichen-research comments "https://www.bilibili.com/video/BV1GJ411x7h7/" --limit 10 --format markdown
-yichen-research collection "reddit:r/MachineLearning" --limit 10 --format markdown
-yichen-research search --query "linkedin:AI Engineer" --limit 10 --format markdown
+yichen-research --tier free doctor --live --format markdown
+yichen-research --tier free hot bilibili --limit 10
+yichen-research --tier free profiles youtube:@3blue1brown --no-posts
+yichen-research --tier free posts 'https://youtu.be/dQw4w9WgXcQ' --include-transcript
+yichen-research --tier free collection zhihu:daily --limit 5
+yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-limit 2 --limit 5
 ```
 
-## Optional Keys
+`matrix` separates native, limited, official and paid coverage. `doctor` inspects configuration offline. A live check tests one public operation per platform, configured official channels and paid account access, restricted to the selected tier. Douyin's check reads login status only.
 
-1. **Official Free Keys (`$0`)**: Copy `.env.example` to `.env` (auto-loaded) or `export` `YOUTUBE_API_KEY`, `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET`, `THREADS_ACCESS_TOKEN`, `META_GRAPH_ACCESS_TOKEN`, or `ZHIHU_OPEN_TOKEN`.
-2. **Paid Batch Key**: Set `SOCIALBATCH_API_KEY` ([SocialBatchAPI](https://socialbatchapi.com/pricing)). Default `--tier auto` always tries free channels first; run `yichen-research quote` for zero-cost credit estimates, or pass `--tier free` to guarantee zero spend.
+- Choose `--tier free` to use public sources. Keyword discovery can send queries to external search providers. Public body reads default to two candidates per query, configurable via `--read-limit 0` through `10`. Label snippets, previews and archived summaries. `comments --include-replies` shares the TikTok item limit between replies and top-level comments.
+- Choose `--tier official` for permitted API or CLI access. See [.env.example](.env.example). Platform approvals and quotas apply. Meta ad search uses `--search-type ads` and an appropriate `--region`.
+- Choose `--tier local` to keep a query with the configured local adapters. Use `collection wechat:archive` for exported articles. `YICHEN_WECHAT_ARCHIVE` accepts an export directory, batch index or JSONL file. Local bridges are excluded from automatic routing by default. Use explicit local mode for private queries.
 
-## Tests
+## Billing and recovery
 
-```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+Default `--tier auto` tries matching public and official providers. When `SOCIALBATCH_API_KEY` is present, unresolved targets can incur charges. Run in a trusted directory. Prefer injecting secrets through a credential manager. A working-directory `.env` fills missing variables.
+
+The following checks read [SocialBatchAPI](https://socialbatchapi.com/pricing) status or send the targets for pricing without submitting work.
+
+```sh
+yichen-research matrix --live
+yichen-research quote --action search --target 'youtube:3blue1brown' --limit 2
+yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --include-transcript
 ```
 
-MIT License — `@gengdaJ`
+1. Check invalid inputs, estimates, reservations and transcription terms. Speech recognition may be charged by the minute. A free-account upper bound applies only to that provider account class. Use the returned quote for the requested page size.
+2. Only with approval for five credits, for example, run `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait`. Before submission the CLI checks availability and price. The optional per-call ceiling rejects an unbounded estimate. The service settles actual charges.
+3. Save partial results, including any free items in a mixed request. Resume with `batch <id> --wait` or `batch <id> --offset <next_offset>` for a completed batch. Count batch-level charges once across reads.
+4. The CLI journals unresolved fingerprints, operation IDs and batch IDs under `.research-state/` or `YICHEN_RESEARCH_STATE_DIR`. Use the same directory, account and arguments including the idempotency key to resume known pending work. Reconcile unconfirmed submissions without a batch ID before retrying. A fresh request after settlement can start another billable job.
+5. Inspect `status`, `warnings`, `errors` and `extra.content_scope`. Treat `pending` and `unknown` as unsettled. Save JSON when using `aggregate` for analysis.
+
+[MIT License](LICENSE)

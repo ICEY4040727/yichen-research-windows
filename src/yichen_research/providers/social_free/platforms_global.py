@@ -4,7 +4,7 @@ Covered platforms:
 1. youtube: InnerTube IOS+?key= transcripts, hidden UULF/UUSH/UULV/UULP Atom RSS,
    Return YouTube Dislike, oEmbed, optional yt-dlp (search/post/comments/channel/heatmap).
 2. reddit: Arctic Shift API (posts/comments tree <=25k/subreddit/user/url lookup, strictly
-   tagged non_commercial_only=True) + Redlib live fallback + oEmbed.
+   tagged non_commercial_only=True) + oEmbed.
 3. x: FxTwitter v2 (status + full X Article DraftJS, thread, conversation replies, profile,
    statuses timeline), VxTwitter fallback, Syndication timeline-list (90 tweets), surviving
    Nitter Fork search RSS (nitter.mie.foundation / nitter.mizuki.st).
@@ -25,6 +25,7 @@ from __future__ import annotations
 import email.utils
 import json
 import re
+from contextlib import suppress
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import timezone
@@ -33,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
 from .discovery import GLOBAL_MIRROR_POOL, GLOBAL_PACER, MirrorHealthPool
+from .enrichment import OPTIONAL_ERRORS, _caption_text
 from .http_utils import (
     DEFAULT_UA,
     CmdRunner,
@@ -201,29 +203,22 @@ def youtube_post(
         micro = ((player.get("microformat") or {}).get("playerMicroformatRenderer")) or {}
         if vd.get("title") or vd.get("videoId"):
             if include_transcript:
-                transcript = _yt_fetch_ios_transcript(vid, html_text, transport)
-            # Optional Return YouTube Dislike enrichment (zero-key open API)
-            dislikes = None
-            ryd = transport(
-                "GET",
-                f"https://returnyoutubedislikeapi.com/votes?videoId={vid}",
-                {"Accept": "application/json"},
-                None,
-                6.0,
-                True,
-            )
-            ryd_likes = None
-            if ryd.status == 200:
-                try:
+                with suppress(*OPTIONAL_ERRORS):
+                    transcript = _yt_fetch_ios_transcript(vid, html_text, transport)
+            dislikes = ryd_likes = None
+            with suppress(*OPTIONAL_ERRORS):
+                ryd = transport("GET", f"https://returnyoutubedislikeapi.com/votes?videoId={vid}",
+                                {"Accept": "application/json"}, None, 6.0, True)
+                if ryd.status == 200:
                     rdata = ryd.json()
                     dislikes = rdata.get("dislikes")
                     ryd_likes = rdata.get("likes")
-                except ValueError:
-                    pass
             metrics, approx, missing = extract_metrics(
                 {"views": vd.get("viewCount"), "likes": ryd_likes}
             )
-            heatmap_peaks = _yt_extract_heatmap_peaks(html_text)
+            heatmap_peaks = []
+            with suppress(*OPTIONAL_ERRORS):
+                heatmap_peaks = _yt_extract_heatmap_peaks(html_text)
             yt_extra: Dict[str, Any] = {
                 "length_seconds": vd.get("lengthSeconds"),
                 "estimated_dislikes": dislikes,
@@ -309,6 +304,43 @@ def youtube_post(
         od,
         {"backend": "youtube_oembed"},
     )
+
+
+def youtube_profile(
+    target: str, *, include_posts: bool = True, limit: int = 15, feed_kind: str = "all",
+    transport: HttpTransport = default_http_transport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    """Read the channel itself, optionally supplement it with the requested feed."""
+    raw = target.strip().rstrip("/")
+    if raw.startswith(("https://", "http://")):
+        url = raw
+    elif re.fullmatch(r"UC[A-Za-z0-9_-]{22}", raw):
+        url = "https://www.youtube.com/channel/" + raw
+    else:
+        url = "https://www.youtube.com/@" + urllib.parse.quote(raw.lstrip("@"), safe=".-_")
+    page = transport("GET", url, {"User-Agent": DEFAULT_UA}, None, 15.0, True)
+    if page.status != 200:
+        raise RuntimeError(f"YouTube channel returned HTTP {page.status}")
+    state = extract_assigned_json(page.text(), "var ytInitialData =") or {}
+    meta = (state.get("metadata") or {}).get("channelMetadataRenderer") or {}
+    cid, title = str(meta.get("externalId") or ""), clean_text(meta.get("title"))
+    if not title or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", cid):
+        raise RuntimeError("YouTube returned no channel metadata.")
+    vanity = str(meta.get("vanityChannelUrl") or "").rstrip("/")
+    handle = vanity.rsplit("/", 1)[-1] if "/@" in vanity else None
+    metrics, approx, missing = extract_metrics({})
+    profile = NormalizedItem(
+        "social", "social_free", "youtube", "profile", f"https://www.youtube.com/channel/{cid}",
+        item_id=cid, title=title, text=clean_text(meta.get("description")), author_id=cid,
+        author_name=title, author_handle=handle, metrics=metrics, approx_metrics=approx,
+        missing_fields=missing,
+    )
+    items = [profile]
+    if include_posts:
+        with suppress(*OPTIONAL_ERRORS):
+            posts, _, _ = youtube_profile_or_collection(cid, limit=limit, feed_kind=feed_kind, transport=transport)
+            items.extend(posts[:limit])
+    return items, meta, {"backend": "youtube_channel_metadata"}
 
 
 def youtube_profile_or_collection(
@@ -541,6 +573,43 @@ def _reddit_norm_post(row: Dict[str, Any], backend: str) -> NormalizedItem:
         missing_fields=missing,
         extra=rd_extra,
     )
+
+
+def reddit_users(
+    target: str, *, exact: bool = True, include_posts: bool = False, limit: int = 20,
+    transport: HttpTransport = default_http_transport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    raw = target.strip()
+    if raw.startswith(("https://", "http://")):
+        raw = urllib.parse.urlparse(raw).path
+    author = re.sub(r"^/?(?:u|user)/", "", raw.strip("/"), flags=re.I).lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", author):
+        raise ValueError("Expected a Reddit username or profile link.")
+    params = {"author" if exact else "author_prefix": author, "limit": 1 if exact else min(limit, 100)}
+    url = f"{_ARCTIC_BASE}/users/search?" + urllib.parse.urlencode(params)
+    resp = transport("GET", url, {"Accept": "application/json"}, None, 15.0, True)
+    if resp.status != 200:
+        raise RuntimeError(f"Reddit public user summary returned HTTP {resp.status}")
+    payload = resp.json()
+    items: List[NormalizedItem] = []
+    for row in (payload.get("data") or [])[:limit]:
+        name = str(row.get("author") or "")
+        if not name.lower().startswith(author.lower()) or (exact and name.lower() != author.lower()):
+            continue
+        meta = row.get("_meta") or {}
+        metrics, approx, missing = extract_metrics({"posts": meta.get("num_posts"), "comments": meta.get("num_comments")})
+        items.append(NormalizedItem(
+            "social", "social_free", "reddit", "profile", f"https://www.reddit.com/user/{name}/",
+            item_id=str(row.get("id") or name), title=name, author_handle=name, metrics=metrics,
+            approx_metrics=approx, missing_fields=missing, extra={"non_commercial_only": True, "content_scope": "archive_summary"},
+        ))
+        if exact:
+            if include_posts:
+                with suppress(*OPTIONAL_ERRORS):
+                    posts, _, _ = reddit_search_or_collection("", author=name, limit=limit, transport=transport)
+                    items.extend(posts[:limit])
+            break
+    return items, payload, {"backend": "reddit_public_users"}
 
 
 def reddit_search_or_collection(
@@ -865,23 +934,24 @@ def x_profile(
         )
     ]
     if include_posts:
-        st_resp = transport(
-            "GET",
-            f"https://api.fxtwitter.com/2/profile/{urllib.parse.quote(handle)}/statuses?count={min(limit, 40)}",
-            {"Accept": "application/json"},
-            None,
-            15.0,
-            True,
-        )
-        if st_resp.status == 200:
-            try:
-                sp = st_resp.json()
-                statuses = sp.get("tweets") or sp.get("statuses") or []
-                for tw in statuses[:limit]:
-                    if isinstance(tw, dict):
-                        items.append(_fx_tweet_to_item(tw))
-            except ValueError:
-                pass
+        with suppress(*OPTIONAL_ERRORS):
+            st_resp = transport(
+                "GET",
+                f"https://api.fxtwitter.com/2/profile/{urllib.parse.quote(handle)}/statuses?count={min(limit, 40)}",
+                {"Accept": "application/json"},
+                None,
+                15.0,
+                True,
+            )
+            if st_resp.status == 200:
+                try:
+                    sp = st_resp.json()
+                    statuses = sp.get("tweets") or sp.get("statuses") or []
+                    for tw in statuses[:limit]:
+                        if isinstance(tw, dict):
+                            items.append(_fx_tweet_to_item(tw))
+                except ValueError:
+                    pass
     return items, payload, {"backend": "fxtwitter_v2_profile_and_statuses"}
 
 
@@ -1011,20 +1081,15 @@ def tiktok_post(
             video = item_struct.get("video") or {}
             transcript: Optional[str] = None
             if include_transcript:
-                for sub in video.get("subtitleInfos") or []:
-                    sub_url = sub.get("Url") or sub.get("url")
-                    if sub_url:
-                        sr = transport("GET", str(sub_url), {}, None, 10.0, True)
-                        if sr.status == 200 and sr.body:
-                            # Strip WebVTT header & timestamps
-                            lines = [
-                                ln.strip()
-                                for ln in sr.text().splitlines()
-                                if ln.strip() and "-->" not in ln and not ln.strip().startswith("WEBVTT") and not ln.strip().isdigit()
-                            ]
-                            transcript = clean_text(" ".join(lines))
-                            if transcript:
-                                break
+                for sub in (video.get("subtitleInfos") or [])[:2]:
+                    with suppress(*OPTIONAL_ERRORS):
+                        sub_url = sub.get("Url") or sub.get("url")
+                        if sub_url:
+                            sr = transport("GET", str(sub_url), {}, None, 10.0, True)
+                            if sr.status == 200 and sr.body:
+                                transcript = _caption_text(sr.text(), "vtt")
+                                if transcript:
+                                    break
             metrics, approx, missing = extract_metrics(
                 {
                     "views": stats.get("playCount"),
@@ -1117,73 +1182,106 @@ def tiktok_post(
 
 
 def tiktok_comments(
-    url_or_id: str,
-    *,
-    limit: int = 20,
+    url_or_id: str, *, limit: int = 20, include_replies: bool = False,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    m = re.search(r"/video/(\d+)", url_or_id)
-    vid = m.group(1) if m else url_or_id.strip()
-    api_url = f"https://www.tiktok.com/api/comment/list/?aid=1988&aweme_id={urllib.parse.quote(vid)}&count={min(limit, 50)}&cursor=0"
-    resp = transport("GET", api_url, {"Referer": "https://www.tiktok.com/", "Accept": "application/json"}, None, 15.0, True)
-    if resp.status == 200 and resp.body:
-        try:
-            payload = resp.json()
-            rows = payload.get("comments") or []
-            items: List[NormalizedItem] = []
-            for row in rows[:limit]:
-                user = row.get("user") or {}
-                metrics, approx, missing = extract_metrics(
-                    {"likes": row.get("digg_count"), "comments": row.get("reply_comment_total")}
-                )
-                items.append(
-                    NormalizedItem(
-                        source_domain="social",
-                        provider_id="social_free",
-                        platform="tiktok",
-                        item_type="comment",
-                        canonical_url=url_or_id,
-                        item_id=str(row.get("cid") or ""),
-                        text=clean_text(row.get("text")),
-                        author_name=clean_text(user.get("nickname")),
-                        author_handle=clean_text(user.get("unique_id")),
-                        published_at=normalize_timestamp(row.get("create_time")),
-                        metrics=metrics,
-                        approx_metrics=approx,
-                        missing_fields=missing,
-                    )
-                )
-            return items, payload, {"backend": "tiktok_official_unsigned_comments"}
-        except ValueError:
-            pass
-    # Fallback: TikWM /api/comment/list
-    tw = transport("GET", f"https://www.tikwm.com/api/comment/list?url={urllib.parse.quote(url_or_id, safe='')}&count={min(limit, 50)}", {}, None, 15.0, True)
-    if tw.status != 200:
-        raise RuntimeError(f"TikTok comments lookup failed (HTTP {resp.status})")
-    tp = tw.json()
-    rows = ((tp.get("data") or {}).get("comments")) or []
-    items = []
-    for row in rows[:limit]:
+    """Read a bounded thread, with a single shared limit for roots and replies."""
+    match = re.search(r"/video/(\d+)", url_or_id)
+    vid = match.group(1) if match else url_or_id.strip()
+    headers = {"Referer": "https://www.tiktok.com/", "Accept": "application/json"}
+    items: List[NormalizedItem] = []
+    seen = set()
+    warnings: List[str] = []
+    source = "public"
+    calls = 0
+    # Bound sparse pagination and reply lookups even on inconsistent upstream cursors.
+    call_limit = min(60, max(4, (limit + 9) // 10 + (min(limit, 12) if include_replies else 2)))
+
+    def add(row: Dict[str, Any], parent: str = "") -> bool:
+        cid = str(row.get("cid") or row.get("id") or "")
+        if not cid or cid in seen or len(items) >= limit:
+            return False
+        seen.add(cid)
         user = row.get("user") or {}
-        metrics, approx, missing = extract_metrics({"likes": row.get("digg_count"), "comments": row.get("reply_total")})
-        items.append(
-            NormalizedItem(
-                source_domain="social",
-                provider_id="social_free",
-                platform="tiktok",
-                item_type="comment",
-                canonical_url=url_or_id,
-                item_id=str(row.get("id") or ""),
-                text=clean_text(row.get("text")),
-                author_name=clean_text(user.get("nickname")),
-                author_handle=clean_text(user.get("unique_id")),
-                published_at=normalize_timestamp(row.get("create_time")),
-                metrics=metrics,
-                approx_metrics=approx,
-                missing_fields=missing,
-            )
-        )
-    return items, tp, {"backend": "tikwm_comment_list"}
+        metrics, approx, missing = extract_metrics({
+            "likes": row.get("digg_count"), "comments": row.get("reply_comment_total", row.get("reply_total")),
+        })
+        items.append(NormalizedItem(
+            "social", "social_free", "tiktok", "comment", url_or_id, item_id=cid,
+            text=clean_text(row.get("text")), author_name=clean_text(user.get("nickname")),
+            author_handle=clean_text(user.get("unique_id")), published_at=normalize_timestamp(row.get("create_time")),
+            metrics=metrics, approx_metrics=approx, missing_fields=missing,
+            extra={"parent_id": parent} if parent else {},
+        ))
+        return True
+
+    def page(cursor: int, parent: str = "") -> Dict[str, Any]:
+        nonlocal calls
+        count = min(max(10, limit), 50)
+        if source == "alternate" and not parent:
+            params = {"url": url_or_id, "count": count, "cursor": cursor}
+            base = "https://www.tikwm.com/api/comment/list?"
+        elif parent:
+            params = {"aid": 1988, "item_id": vid, "comment_id": parent, "count": min(count, 20), "cursor": cursor}
+            base = "https://www.tiktok.com/api/comment/list/reply/?"
+        else:
+            params = {"aid": 1988, "aweme_id": vid, "count": count, "cursor": cursor}
+            base = "https://www.tiktok.com/api/comment/list/?"
+        calls += 1
+        response = transport("GET", base + urllib.parse.urlencode(params), headers, None, 12.0, True)
+        if response.status != 200 or not response.body:
+            raise RuntimeError(f"TikTok comment page returned HTTP {response.status}")
+        payload = response.json()
+        data = payload.get("data", payload) or {}
+        if data.get("status_code") not in (0, "0", None) or "comments" not in data:
+            raise RuntimeError("TikTok public comment data missing.")
+        return data
+
+    def read(parent: str = "") -> None:
+        nonlocal source
+        cursor = 0
+        stale = 0
+        while len(items) < limit and calls < call_limit:
+            try:
+                data = page(cursor, parent)
+            except OPTIONAL_ERRORS:
+                if not items and not parent and source == "public":
+                    source = "alternate"
+                    continue
+                if not items:
+                    raise
+                warnings.append("replies_unavailable" if parent else "incomplete_comments")
+                return
+            previous = len(items)
+            for row in data.get("comments") or []:
+                if len(items) >= limit:
+                    return
+                if not add(row, parent) or parent or not include_replies:
+                    continue
+                cid = items[-1].item_id
+                if not cid:
+                    continue
+                for child in row.get("reply_comment") or []:
+                    if isinstance(child, dict):
+                        add(child, cid)
+                if len(items) < limit and row.get("reply_comment_total", row.get("reply_total")) not in (None, 0, "0"):
+                    read(cid)
+            if not data.get("has_more", data.get("hasMore")) or len(items) >= limit:
+                return
+            try:
+                following = int(data.get("cursor"))
+            except (ValueError, TypeError):
+                following = cursor
+            stale = stale + 1 if len(items) == previous else 0
+            if following <= cursor or stale > 1:
+                warnings.append("incomplete_comments")
+                return
+            cursor = following
+        if len(items) < limit:
+            warnings.append("incomplete_comments")
+
+    read()
+    return items, {"page_requests": calls}, {"backend": "tiktok_" + source, "warnings": warnings}
 
 
 def tiktok_profile(
@@ -1207,6 +1305,8 @@ def tiktok_profile(
     data = payload.get("data") or {}
     user = data.get("user") or {}
     stats = data.get("stats") or {}
+    if not (user.get("id") or user.get("nickname") or user.get("uniqueId")):
+        raise RuntimeError("TikTok did not return creator metadata.")
     metrics, approx, missing = extract_metrics(
         {
             "followers": stats.get("followerCount"),
@@ -1234,50 +1334,50 @@ def tiktok_profile(
             extra={"is_live": bool((data.get("liveRoom") or {}).get("status") == 2)},
         )
     ]
-    # Step-2 Upgrade: cookie-free creator portfolio enumeration via yt-dlp unsigned creator/item_list
     if include_posts:
-        ytd = run_ytdlp_json(
-            f"https://www.tiktok.com/@{handle}",
-            cmd_runner=cmd_runner,
-            extra_args=["--flat-playlist", "--playlist-end", str(min(limit, 30))],
-            timeout=25.0,
-        )
-        if ytd and isinstance(ytd.get("entries"), list):
-            for entry in ytd["entries"][:limit]:
-                if not isinstance(entry, dict):
-                    continue
-                vid = str(entry.get("id") or "")
-                em, ea, emiss = extract_metrics(
-                    {
-                        "views": entry.get("view_count"),
-                        "likes": entry.get("like_count"),
-                        "comments": entry.get("comment_count"),
-                        "shares": entry.get("repost_count"),
-                    }
-                )
-                items.append(
-                    NormalizedItem(
-                        source_domain="social",
-                        provider_id="social_free",
-                        platform="tiktok",
-                        item_type="post",
-                        canonical_url=clean_text(entry.get("url") or entry.get("webpage_url")) or (f"https://www.tiktok.com/@{handle}/video/{vid}" if vid else None),
-                        item_id=vid or None,
-                        title=clean_text(entry.get("title"), max_chars=140),
-                        text=clean_text(entry.get("description") or entry.get("title")),
-                        author_handle=handle,
-                        published_at=normalize_timestamp(entry.get("timestamp")),
-                        metrics=em,
-                        approx_metrics=ea,
-                        missing_fields=emiss,
-                        extra={"duration": entry.get("duration")},
-                    )
-                )
-    return (
-        items,
-        payload,
-        {"backend": "tiktok_official_live_user_room_and_ytdlp" if len(items) > 1 else "tiktok_official_live_user_room"},
+        with suppress(*OPTIONAL_ERRORS):
+            posts, _, _ = tiktok_collection(handle, limit=limit, cmd_runner=cmd_runner)
+            items.extend(posts)
+    return items, payload, {"backend": "tiktok_creator_profile"}
+
+
+def tiktok_collection(
+    target: str, *, limit: int = 20, cmd_runner: CmdRunner = default_cmd_runner,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    handle = target.strip().rstrip("/").lstrip("@")
+    if handle.startswith(("https://", "http://")):
+        handle = urllib.parse.urlparse(handle).path.strip("/").lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9_.]+", handle):
+        raise ValueError("TikTok public collection requires a creator handle or profile URL.")
+    ytd = run_ytdlp_json(
+        f"https://www.tiktok.com/@{handle}", cmd_runner=cmd_runner,
+        extra_args=["--flat-playlist", "--playlist-end", str(limit)], timeout=min(180.0, 45.0 + limit),
     )
+    if not ytd or not isinstance(ytd.get("entries"), list):
+        raise RuntimeError("A public TikTok creator page and yt-dlp are required for this collection.")
+    items: List[NormalizedItem] = []
+    seen = set()
+    for entry in ytd["entries"]:
+        if len(items) >= limit:
+            break
+        if not isinstance(entry, dict):
+            continue
+        vid = str(entry.get("id") or "")
+        if not vid or vid in seen:
+            continue
+        seen.add(vid)
+        metrics, approx, missing = extract_metrics({
+            "views": entry.get("view_count"), "likes": entry.get("like_count"),
+            "comments": entry.get("comment_count"), "shares": entry.get("repost_count"),
+        })
+        items.append(NormalizedItem(
+            "social", "social_free", "tiktok", "post", f"https://www.tiktok.com/@{handle}/video/{vid}",
+            item_id=vid, title=clean_text(entry.get("title"), max_chars=140),
+            text=clean_text(entry.get("description") or entry.get("title")), author_handle=handle,
+            published_at=normalize_timestamp(entry.get("timestamp")), metrics=metrics, approx_metrics=approx,
+            missing_fields=missing, extra={"duration": entry.get("duration")},
+        ))
+    return items, {"count": len(items)}, {"backend": "tiktok_public_uploads"}
 
 
 def tiktok_search_user_or_topic(
@@ -1572,6 +1672,7 @@ def linkedin_post_or_profile(
                     canonical_url=clean_text(node.get("url") or raw),
                     title=clean_text(node.get("headline")),
                     text=clean_text(node.get("articleBody") or node.get("text") or metas.get("og:description")),
+                    extra={"content_scope": "body" if node.get("articleBody") or node.get("text") else "snippet"},
                     author_name=clean_text(author.get("name")),
                     published_at=normalize_timestamp(node.get("datePublished")),
                     metrics=metrics,
@@ -1595,6 +1696,7 @@ def linkedin_post_or_profile(
                 canonical_url=raw,
                 title=li_title,
                 text=li_text,
+                extra={"content_scope": "snippet"},
                 metrics=metrics,
                 approx_metrics=approx,
                 missing_fields=missing,

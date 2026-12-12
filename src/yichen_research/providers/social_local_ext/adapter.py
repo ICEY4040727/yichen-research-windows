@@ -1,15 +1,5 @@
-"""Personal Full-Power Local Extension Bridge (`social_local`).
-
-Enables public lead-gen edition and personal full-power edition to share 100% of the
-same codebase without ever committing personal cookies, tokens, or private scripts:
-- Public users (default): zero local private env vars needed; silently inactive in `auto`
-  mode so public behavior is 100% deterministic and zero-config.
-- Personal full-power mode (`YICHEN_ENABLE_LOCAL_EXT=1` or explicit `--tier local`):
-  bridges already-installed local private tools:
-  1. `xreach` CLI (`XREACH_BIN` or `xreach` in PATH / `~/.npm-global/bin`) -> X full search & timelines.
-  2. `WeWe-RSS` (`WEWE_RSS_BASE_URL`, e.g. `http://127.0.0.1:4000`) -> WeChat OA RSS/JSON feeds.
-  3. `YICHEN_SPH_EXTRACTOR_CMD` -> WeChat Channels 1080p MP4 web extractor (pure HTTP/Yuanbao
-     web channel; NEVER launches or touches macOS WeChat App UI).
+"""Optional, opt-in bridge to local X tools, public article archives, feeds
+and a separately configured web video extractor. Uses no desktop application.
 """
 
 from __future__ import annotations
@@ -33,6 +23,8 @@ from ...core.interface import (
 from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
 from ..social_free.catalog import detect_platform_from_url, normalize_platform, parse_target_with_platform
 from ..social_free.http_utils import CmdRunner, HttpResponse, default_cmd_runner, redact_secrets
+from ..social_free.enrichment import OPTIONAL_ERRORS
+from .archive import read_archive
 
 LocalHttpFetcher = Callable[[str, float], HttpResponse]
 
@@ -75,6 +67,7 @@ class SocialLocalExtProvider(ResearchProvider):
         disabled: Optional[bool] = None,
         xreach_bin: Optional[str] = None,
         wewe_rss_base_url: Optional[str] = None,
+        archive_path: Optional[str] = None,
         sph_extractor_cmd: Optional[str] = None,
         cmd_runner: CmdRunner = default_cmd_runner,
         local_fetcher: LocalHttpFetcher = _default_local_http_fetcher,
@@ -88,6 +81,8 @@ class SocialLocalExtProvider(ResearchProvider):
         raw_xreach = (xreach_bin if xreach_bin is not None else os.environ.get("XREACH_BIN", "")).strip()
         self._xreach_explicit = xreach_bin is not None
         self._xreach_raw = raw_xreach
+        archive = archive_path if archive_path is not None else os.environ.get("YICHEN_WECHAT_ARCHIVE")
+        self._archive = Path(archive).expanduser() if archive else Path.home() / "Downloads" / "WeChatArticles"
         self._wewe_base = (
             wewe_rss_base_url if wewe_rss_base_url is not None else os.environ.get("WEWE_RSS_BASE_URL", "")
         ).strip().rstrip("/")
@@ -112,6 +107,11 @@ class SocialLocalExtProvider(ResearchProvider):
                 "location": xreach_path or None,
                 "platform": "x",
                 "actions": ["search", "profile", "post"],
+            },
+            "article_archive": {
+                "detected": not self.disabled and self._archive.exists(),
+                "platform": "wechat",
+                "actions": ["search", "collection"],
             },
             "wewe_rss": {
                 "detected": bool(self._wewe_base) and not self.disabled,
@@ -144,6 +144,8 @@ class SocialLocalExtProvider(ResearchProvider):
         ext = self.detected_extensions()
         if plat == "x" and ext["xreach_cli"]["detected"] and act in {"search", "profile", "post"}:
             return True
+        if plat == "wechat" and ext["article_archive"]["detected"] and act in {"collection", "search"}:
+            return True
         if plat == "wechat" and ext["wewe_rss"]["detected"] and act in {"collection", "profile"}:
             return True
         if plat == "wechat_channels" and ext["sph_yuanbao_extractor"]["detected"] and act == "post":
@@ -155,7 +157,7 @@ class SocialLocalExtProvider(ResearchProvider):
         platforms: List[str] = []
         if ext["xreach_cli"]["detected"]:
             platforms.append("x")
-        if ext["wewe_rss"]["detected"]:
+        if ext["wewe_rss"]["detected"] or ext["article_archive"]["detected"]:
             platforms.append("wechat")
         if ext["sph_yuanbao_extractor"]["detected"]:
             platforms.append("wechat_channels")
@@ -190,10 +192,19 @@ class SocialLocalExtProvider(ResearchProvider):
             try:
                 if self.disabled:
                     raise RuntimeError("Local extensions are disabled via YICHEN_DISABLE_LOCAL_EXT=1.")
+                if options.get("search_type", "content") != "content" or options.get("location") or options.get("region"):
+                    raise ValueError("Local content search does not support this filter.")
+                if not qtext:
+                    raise ValueError("Local search requires a query.")
                 if plat == "x" and self.resolve_xreach_bin():
                     items, raw, meta = self._xreach_search(qtext, limit=limit)
+                elif plat == "wechat" and self._archive.exists():
+                    items = read_archive(self._archive, query=qtext, limit=limit)
+                    raw, meta = {}, {"backend": "local_article_archive"}
                 else:
                     raise RuntimeError(f"No local extension configured for search on platform '{plat}'.")
+                if not items:
+                    raise RuntimeError("No matching local results.")
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:{meta['backend']}")
@@ -227,6 +238,7 @@ class SocialLocalExtProvider(ResearchProvider):
         all_items: List[NormalizedItem] = []
         raw_blobs: List[Any] = []
         errors: List[Dict[str, Any]] = []
+        warnings: List[str] = []
         backends: List[str] = []
 
         for tgt in targets:
@@ -238,28 +250,51 @@ class SocialLocalExtProvider(ResearchProvider):
                     raise RuntimeError("Local extensions are disabled via YICHEN_DISABLE_LOCAL_EXT=1.")
                 if plat == "x" and self.resolve_xreach_bin() and act in {"profile", "post"}:
                     items, raw, meta = (
-                        self._xreach_profile(val, limit=limit) if act == "profile" else self._xreach_tweet(val)
+                        self._xreach_profile(val, limit=limit, include_posts=options.get("include_posts", True))
+                        if act == "profile" else self._xreach_tweet(val)
                     )
+                elif (plat == "wechat" and act == "collection" and self._archive.exists()
+                      and (not self._wewe_base or val == "archive" or val.startswith("archive/"))):
+                    items = read_archive(self._archive, account=val, limit=limit)
+                    raw, meta = {}, {"backend": "local_article_archive"}
+                elif plat == "wechat" and (val == "archive" or val.startswith("archive/")):
+                    raise RuntimeError("This local article archive is unavailable.")
                 elif plat == "wechat" and self._wewe_base and act in {"collection", "profile"}:
                     items, raw, meta = self._wewe_rss_feed(val, limit=limit)
+                    if act == "profile":
+                        title = clean_text((raw or {}).get("title")) or (items[0].author_name if items else None)
+                        if not title:
+                            raise RuntimeError("The subscription returned no account information.")
+                        profile = NormalizedItem("social", self.provider_id, plat, "profile", None,
+                                                 title=title, author_name=title, extra={"content_scope": "feed_title"})
+                        items = [profile] + (items if options.get("include_posts", True) else [])
                 elif plat == "wechat_channels" and self._sph_cmd and act == "post":
                     items, raw, meta = self._sph_extract(val)
                 else:
                     raise RuntimeError(f"No local extension configured for ({plat}, {act}).")
+                if not items:
+                    raise RuntimeError("No local records for this target.")
+                if (act == "profile" and options.get("include_posts", True)
+                        and not any(item.item_type == "post" for item in items)
+                        and items[0].metrics.get("posts") != 0):
+                    warnings.append("recent_posts_unavailable")
+                if act == "post" and options.get("include_transcript") and not any(it.transcript for it in items):
+                    warnings.append("transcript_unavailable")
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:{meta['backend']}")
             except Exception as exc:
                 errors.append({"platform": plat, "target": tgt, "code": "local_ext_failed", "message": redact_secrets(exc)})
 
-        status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
+        status = "completed" if all_items and not errors and not warnings else ("partial" if all_items else "failed")
         return ResearchEnvelope(
             provider_id=self.provider_id,
             domain=self.domain,
             action=act,
             status=status,
             items=all_items,
-            coverage={"tier": "tier2_5_local_ext", "returned_items": len(all_items), "backends": backends},
+            coverage={"tier": "tier2_5_local_ext", "returned_items": len(all_items), "backends": backends,
+                      "warnings": list(dict.fromkeys(warnings))},
             billing={"charged_credits": 0, "charged_usd": 0.0},
             hygiene=compute_hygiene_stats(raw_blobs, all_items),
             errors=errors,
@@ -278,6 +313,7 @@ class SocialLocalExtProvider(ResearchProvider):
             handle = str(
                 user.get("username")
                 or user.get("screen_name")
+                or user.get("screenName")
                 or user.get("handle")
                 or core.get("screen_name")
                 or row.get("username")
@@ -336,17 +372,34 @@ class SocialLocalExtProvider(ResearchProvider):
         items = [self._parse_xreach_tweet(r, item_type="search_hit") for r in self._xreach_rows(payload)[:limit]]
         return items, payload, {"backend": "local_xreach_search"}
 
-    def _xreach_profile(self, target: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    def _xreach_profile(self, target: str, *, limit: int, include_posts: bool) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         handle = re.sub(r"^https?://(?:www\.)?(?:x|twitter)\.com/", "", target.strip()).strip("/").lstrip("@")
-        if not handle or handle.startswith("-"):
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
             raise ValueError("Invalid X handle.")
         binary = self.resolve_xreach_bin()
-        rc, stdout, _stderr = self.cmd_runner([binary, "tweets", "-n", str(min(limit, 50)), "--json", "--", handle], 25.0)
+        rc, stdout, _ = self.cmd_runner([binary, "user", "--json", "--", handle], 20.0)
         if rc != 0 or not stdout.strip():
-            raise RuntimeError("xreach tweets failed")
-        payload = json.loads(stdout)
-        items = [self._parse_xreach_tweet(r, item_type="post") for r in self._xreach_rows(payload)[:limit]]
-        return items, payload, {"backend": "local_xreach_tweets"}
+            raise RuntimeError("X creator lookup failed.")
+        user = json.loads(stdout)
+        if not isinstance(user, dict) or not (user.get("name") or user.get("screenName")):
+            raise RuntimeError("Missing X creator information.")
+        metrics, approx, missing = extract_metrics({"followers": user.get("followersCount"),
+                                                   "following": user.get("followingCount"), "posts": user.get("tweetCount")})
+        items = [NormalizedItem(
+            "social", self.provider_id, "x", "profile", f"https://x.com/{handle}",
+            item_id=str(user.get("restId") or user.get("id") or handle), title=clean_text(user.get("name")),
+            author_handle=clean_text(user.get("screenName") or handle), text=clean_text(user.get("description")),
+            metrics=metrics, approx_metrics=approx, missing_fields=missing,
+        )]
+        if include_posts:
+            try:
+                rc, stdout, _ = self.cmd_runner([binary, "tweets", "-n", str(min(limit, 50)), "--json", "--", handle], 25.0)
+                if rc == 0:
+                    items.extend(self._parse_xreach_tweet(row) for row in self._xreach_rows(json.loads(stdout))[:limit])
+            except OPTIONAL_ERRORS:
+                pass
+        return items, user, {"backend": "local_xreach_profile"}
+
 
     def _xreach_tweet(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         clean_t = target.strip()

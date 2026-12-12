@@ -1,4 +1,4 @@
-# Agent-Ready Data Specification (`Schema v1.0.0`)
+# Reading research results
 
 Raw upstream responses across platforms suffer from inconsistent field names, localized count strings, nested UI bloat, invisible Unicode control characters, and mixed timestamps. `yichen-research-skill` enforces five deterministic cleaning invariants in `src/yichen_research/core/normalize.py` and `state.py`.
 
@@ -24,16 +24,18 @@ Raw upstream responses across platforms suffer from inconsistent field names, lo
 - Accepts Unix seconds (`1700000000`), Unix milliseconds (`1700000000000`), numeric strings, or ISO-8601 strings (with `Z` or timezone offsets).
 - Emits UTC ISO-8601 strings without microseconds (e.g. `2026-12-11T04:00:00+00:00`), or `None` when absent/unparseable.
 
-## 4. Token Pruning & Hygiene Telemetry
+## 4. Public CLI results
 
-Every `ResearchEnvelope` includes:
-- `coverage`: requested targets, completed targets, failed targets, queued/processing counts, and normalized item count.
-- `billing`: charged credits, charged USD, and `failed_items_cost_credits: 0`.
-- `hygiene`: `raw_bytes`, `cleaned_bytes`, `raw_tokens_est`, `cleaned_tokens_est`, and `byte_reduction_pct`.
-- `errors`: failed target records isolated from `items` so downstream aggregation never mixes error payloads with content records.
-- `--format markdown` renders compact, high-signal Markdown via `render_envelope_markdown()` to minimize LLM context consumption.
+The CLI emits a compact object from `to_public_dict()`. It includes `status`, `action`, `count`, and `items`. Keep optional `warnings` and `errors`. The Python object can also have internal provider, coverage, hygiene, and missing-field metadata. Public output omits unknown counters and internal backend details.
 
-## 5. Local Incremental State & L3 Budgeted Aggregation
+- `completed` describes this request. An item limit is a maximum. A successful query can still return excerpts. Inspect each item's `extra.content_scope` before classifying evidence.
+- `body` marks parsed public text. `snippet` and `indexed_links` are discovery results. `season_preview` represents a selection of videos. `archive_body` and `archive_summary` are historical data. Respect `non_commercial_only` regardless of format. `parent_id` links a reply to a top-level comment.
+- `partial` may hold usable records with missing fields, failed targets, interrupted pages or pending work. `transcript_unavailable` says that no requested transcript was obtained. `recent_posts_unavailable` means that the returned creator record has no verified recent works. A missing metric cannot be interpreted as zero.
+- `queued`, `processing` and `billing.settlement` values `pending` or `unknown` require further checks. Preserve the original `batch_id` and free records. A finished batch may need another read at `next_offset`. An offset read returns only that range with batch-level charges. Sum charges once per batch ID. If the original submission has no ID and may have been accepted, check the account before submitting again.
+- A quote may include `invalid_details`, `estimate_is_minimum`, `estimate_may_be_lower`, alternative bounds and transcription terms. The upstream free-account bound belongs to that billing plan. CLI public-only mode never submits to that service. `--max-credits` uses a conservative local calculation when speech recognition might apply.
 
-- `IncrementalCursorStore` (`--state-file` + `--stream`): persists stable per-item keys (`platform:canonical_url` fallback `platform:item_type:item_id`) so recurring monitoring skips already-seen items locally.
-- `aggregate_for_agent(items, token_budget=8000, top_n=15)`: deduplicates items, computes platform counts, unique authors, median views/likes, and per-item `views_vs_median` outlier ratios, then packs top-ranked items strictly within `token_budget`.
+## 5. Incremental reads and summaries
+
+Use both `--state-file` and `--stream` for local deduplication. Comments prefer the parent URL and comment ID. Without an ID they include author, timestamp and a full-text fingerprint. Other records prefer a canonical URL, then an ID or content hash. A cursor and the pending-payment journal serve different purposes.
+
+`aggregate` accepts saved result JSON. It reports platform counts, author count, medians, selected items and views relative to the median. Its budget estimates the selected items. The outer summary adds overhead. When present, `source` retains input status, warning and error counts, billing and recovery fields. Markdown is a reading view and truncates long bodies. Keep the original JSON as evidence.

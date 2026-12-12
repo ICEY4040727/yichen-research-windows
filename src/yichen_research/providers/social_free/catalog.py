@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 
@@ -143,7 +143,7 @@ SITE_QUERY_TEMPLATES: Dict[str, Dict[str, str]] = {
     },
     "instagram": {"default": "(site:instagram.com/p/ OR site:instagram.com/reel/)", "profile": "site:instagram.com"},
     "facebook": {"default": "site:facebook.com", "events": "site:facebook.com/events/"},
-    "threads": {"default": "site:threads.com/@", "profile": "site:threads.com/@"},
+    "threads": {"default": "site:threads.com", "profile": "site:threads.com/@"},
 }
 
 # Supported CLI actions mapped to function codes for automatic tier routing.
@@ -237,14 +237,14 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
     "youtube": PlatformTierCoverage(
         platform="youtube",
         tier1_native=("search", "profile", "post", "preview", "collection"),
-        tier1_limited=("comments", "hot"),
+        tier1_limited=(),
         tier2_official=("hot", "profile", "comments", "search"),
         tier3_sba_live=True,
     ),
     "reddit": PlatformTierCoverage(
         platform="reddit",
-        tier1_native=("post", "preview", "comments", "profile", "collection", "search_user"),
-        tier1_limited=("search", "hot"),
+        tier1_native=("post", "preview", "comments", "collection"),
+        tier1_limited=("search", "profile", "search_user"),
         tier2_official=("search", "hot", "profile", "comments"),
         tier3_sba_live=True,
         non_commercial_tier1=True,
@@ -297,12 +297,33 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
 PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, Any]] = {
     plat: {
         "name": PLATFORM_DISPLAY_NAMES[plat],
+        "native": list(cov.tier1_native),
+        "limited": list(cov.tier1_limited),
         "free": list(dict.fromkeys(cov.tier1_native + cov.tier1_limited)),
         "official": list(cov.tier2_official),
         "paid": ["post", "profile", "comments", "search"] if cov.tier3_sba_live else [],
     }
     for plat, cov in PLATFORM_TIER_COVERAGE.items()
 }
+
+
+def paid_availability(status: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Overlay current paid routes on a fresh copy, preserving unknown vs. paused."""
+    rows = {normalize_platform(p["platform"]): p for p in status.get("platforms") or [] if p.get("platform")}
+    if not rows:
+        raise ValueError("The paid status response contained no platforms.")
+    matrix = {name: dict(entry) for name, entry in PLATFORM_FUNCTION_MATRIX.items()}
+    for platform, entry in matrix.items():
+        data = rows.get(platform)
+        if not data or not isinstance(data.get("actions"), list):
+            entry.update(paid_available=None, paid_paused=None)
+            continue
+        paused = set(data.get("paused_actions") or [])
+        if data.get("available") is False or data.get("status") in {"paused", "offline", "unavailable", "down"}:
+            paused.update(entry["paid"])
+        entry["paid_available"] = [act for act in entry["paid"] if act in data["actions"] and act not in paused]
+        entry["paid_paused"] = sorted(paused)
+    return matrix
 
 
 def to_sba_platform(raw: Optional[str]) -> str:

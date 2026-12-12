@@ -700,6 +700,7 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
             if argv[0] == "/mock/zhihu-cli":
                 return 0, json.dumps({"items": [{"id": "zh1", "title": "知乎官方搜索结果", "url": "https://www.zhihu.com/question/1", "voteup_count": 88}]}), ""
             if argv[0] == "/mock/douyin-open-cli":
+                self.assertEqual(argv[1:], ["video", "text", "--video-id", "7400"])
                 return 0, json.dumps({"data": {"item_id": "dy1", "title": "抖音官方视频", "high_quality_text": "官方高质量转写稿"}}), ""
             return 1, "", "not found"
 
@@ -781,13 +782,14 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         )
         sba_unused = _MockSbaTransport([])
         router_t2 = TieredSocialProvider(
-            free_provider=SocialFreeProvider(),
+            free_provider=SocialFreeProvider(transport=_RouteTransport(lambda *args: _text_resp("", status=503))),
             official_provider=SocialOfficialProvider(threads_token="th_tok", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin="", transport=off_tr),
             sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_unused),
         )
         t2_env = router_t2.search(["threads:agents"])
         self.assertEqual(t2_env.status, "completed")
         self.assertEqual(t2_env.billing["charged_credits"], 0)
+        self.assertEqual(t2_env.coverage["tier_items"], {"official": 1})
         self.assertEqual(len(sba_unused.calls), 0)
 
         # 4. Missing SBA key emits clean error with ZERO marketing spam and ZERO third-party competitor mentions
@@ -915,6 +917,8 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
                 )
                 sse = f'data: {json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": inner}]}})}\n'
                 return _text_resp(sse)
+            if url == "https://mp.weixin.qq.com/s/WxDeepArticle1":
+                return _text_resp('<div id="js_content">Article content</div><script></script>')
             # Hot fallbacks
             if "douyin.com/aweme/v1/web/hot/search/list" in url:
                 return _text_resp("", status=403)
@@ -940,6 +944,7 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
         wx_srch = prov.search(["wechat:Agent架构"])
         self.assertEqual(wx_srch.status, "completed")
         self.assertEqual(wx_srch.items[0].canonical_url, "https://mp.weixin.qq.com/s/WxDeepArticle1")
+        self.assertEqual(wx_srch.items[0].text, "Article content")
 
         dy_hot = fetch_hot("douyin", limit=3, transport=tr)
         self.assertEqual(dy_hot.items[0].title, "抖音热榜镜像兜底")
@@ -1112,7 +1117,8 @@ class TestV2Step2DeepMediaTranscriptsAndFeeds(unittest.TestCase):
         self.assertEqual(wb.items[0].extra["live_photo_urls"], ["https://video.weibo.com/livephoto1.mov"])
 
         wx = prov.fetch("post", ["https://mp.weixin.qq.com/s/VoiceArticle"])
-        self.assertEqual(wx.items[0].extra["audio_urls"], ["https://res.wx.qq.com/voice/getvoice?mediaid=VOICE_ID_123"])
+        self.assertEqual(wx.to_public_dict()["items"][0]["extra"]["embedded_audio_count"], 1)
+        self.assertNotIn("audio_urls", wx.items[0].extra)
         self.assertEqual(wx.items[0].extra["embedded_video_ids"], ["wxv_1234567890abcdef"])
         self.assertEqual(wx.items[0].extra["embedded_channels_cards"][0]["export_id"], "EXP_99")
 
