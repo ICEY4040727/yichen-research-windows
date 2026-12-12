@@ -26,6 +26,33 @@ def check(official):
 
 
 class MetaAdAuthorization(unittest.TestCase):
+    def test_denial_guidance_separates_delivery_region_from_applicant_location(self):
+        provider = provider_for({"error": {"code": 10, "error_subcode": 2332002}})
+        state, report = check(provider)
+        self.assertIn("中国大陆", report)
+        self.assertIn("真实", report)
+        self.assertIn("--region", report)
+        self.assertIn("https://www.facebook.com/ads/library/", report)
+        self.assertIn("https://www.facebook.com/ads/library/", state["guidance"])
+        for country in ("CN", "DE", "US"):
+            with self.subTest(country=country):
+                result = provider.search(["instagram:example"], search_type="ads", region=country)
+                self.assertEqual(result.items, [])
+                error = result.to_public_dict()["errors"][0]
+                self.assertEqual(error["code"], "meta_ad_library_permission_denied")
+                self.assertIn("--region", error["message"])
+                self.assertIn("https://www.facebook.com/ads/library/", error["message"])
+                self.assertNotIn("blocked in", error["message"])
+
+    def test_regional_guidance_is_only_for_explicit_ad_access_denial(self):
+        for status, body in ((401, {"error": {"code": 190}}),
+                             (429, b"busy"), (200, {"data": []}),
+                             (200, {"data": [{"id": "123", "page_name": "Example"}]})):
+            with self.subTest(status=status, body=body):
+                state, report = check(provider_for(body, status))
+                self.assertNotIn("guidance", state)
+                self.assertNotIn("中国大陆", report)
+
     def test_ad_library_permission_denied_is_not_an_expired_login(self):
         provider = provider_for({"error": {"code": 10, "error_subcode": 2332002,
                                            "message": "upstream text must stay private"}})

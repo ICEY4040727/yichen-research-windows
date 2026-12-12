@@ -735,7 +735,10 @@ class SocialOfficialProvider(ResearchProvider):
                 detail = "10/2332002" if error.get("error_subcode") == 2332002 else "10"
                 raise _MetaAccessError(
                     "meta_ad_library_permission_denied",
-                    f"Meta Ad Library permission denied ({detail}). Check https://www.facebook.com/ads/library/api/",
+                    f"Meta Ad Library permission denied ({detail}). Check identity, residence and app access "
+                    "(https://www.facebook.com/ads/library/api/). The --region filter selects ad delivery "
+                    "only. If your residence is unavailable, pause enrollment. For active ads see "
+                    "https://www.facebook.com/ads/library/",
                 )
             if isinstance(error, dict) and error.get("code") == 190:
                 raise _MetaAccessError(

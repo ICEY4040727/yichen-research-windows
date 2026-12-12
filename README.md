@@ -38,6 +38,12 @@ yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-lim
 - With `ZHIHU_OPEN_TOKEN` injected, test the direct API with `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2`. It checks the [daily free allowance](https://developer.zhihu.com/docs?key=quota) before each search and counts requests within the batch. Missing or exhausted allowance blocks that search and its automatic paid fallback. Other clients share this allowance and counters may lag. A separate Zhihu CLI manages its own usage.
 - Choose `--tier local` to keep a query with the configured local adapters. Use `collection wechat:archive` for exported articles. `YICHEN_WECHAT_ARCHIVE` accepts an export directory, batch index or JSONL file. Local bridges are excluded from automatic routing by default. Use explicit local mode for private queries.
 
+## Meta Ad Library
+
+Use the [web library](https://www.facebook.com/ads/library/) where accessible for current commercial ads, including US campaigns. The [API](https://www.facebook.com/ads/library/api/) covers social issue, election and political ads worldwide over seven years and all ad types delivered in the UK or EU over the past year. A US commercial campaign may be absent. Public post search cannot verify ads.
+
+The API requires identity and location confirmation. One enrollment flow checked on 2026-12-12 lacked a mainland China option. If the applicant's real residence is missing, pause enrollment. A US number and two-factor login cannot replace residence verification. `--region` filters ad delivery. A permission error such as `10/2332002` alone cannot establish a geographic restriction. See [diagnostic details](skills/yichen-research/references/agent-data-spec.md#meta-ad-library).
+
 ## Billing and recovery
 
 Default `--tier auto` tries matching public and official providers. When `SOCIALBATCH_API_KEY` is present, unresolved targets can incur charges. Run in a trusted directory. Prefer injecting secrets through a credential manager. A working-directory `.env` fills missing variables.

@@ -36,7 +36,11 @@ _OFFICIAL_SAMPLES = {
 }
 
 _META_ACCESS_HINTS = {
-    "meta_ad_library_permission_denied": "Meta 拒绝了广告库权限请求。请核对广告库的身份与所在地验证及应用授权。",
+    "meta_ad_library_permission_denied": (
+        "Meta 拒绝了广告库权限请求。请核对身份、真实常住地和应用授权。"
+        "若常住中国大陆且验证页无此选项，请暂停申请。美国手机号不能替代住址核验。"
+        "--region 只筛选广告触达地。可在能访问时用[广告资料库网页版](https://www.facebook.com/ads/library/)查在投广告。"
+    ),
     "meta_graph_token_invalid": "Meta 用户口令无效或已过期。请为广告库应用重新授权。",
 }
 
@@ -158,6 +162,8 @@ def run_doctor(
             authorized = True if probe["ok"] else None
             if key == "meta_graph_and_ads" and probe.get("reason") in _META_ACCESS_HINTS:
                 authorized = False
+                if probe["reason"] == "meta_ad_library_permission_denied":
+                    check["guidance"] = _META_ACCESS_HINTS[probe["reason"]]
             check.update(authorized=authorized, data_ok=probe["ok"], sample=probe)
             if not probe["ok"]:
                 report["ok"] = False

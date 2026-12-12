@@ -28,7 +28,13 @@ yichen-research --tier free search --query "xiaohongshu:旅行攻略" --read-lim
 yichen-research --tier local collection wechat:archive --limit 5
 ```
 
-For TikTok, `comments --include-replies` shares one result limit between parents and replies. For ads use `--tier official search --query "facebook:brand" --search-type ads --region DE` when authorized.
+For TikTok, `comments --include-replies` shares one result limit between parents and replies.
+
+## Facebook and Instagram ads
+
+- For current commercial ads, including those shown in the US, prefer the [public Ad Library](https://www.facebook.com/ads/library/) where accessible. Keep routine research independent of account enrollment. Label manually verified ads separately. Ordinary platform search results cannot establish that a post is an ad.
+- The [Ad Library API](https://www.facebook.com/ads/library/api/) requires identity and location verification. If a mainland China resident cannot select their actual residence, pause enrollment. A US phone number or two-factor login cannot replace it. Never supply a substitute address. Do not infer a universal regional ban from an account's permission error.
+- Only after authorization, use `yichen-research --tier official search --query "facebook:brand" --search-type ads --region DE` or the equivalent `instagram:brand` query. `--region` selects the ad delivery country. Check [coverage and errors](references/agent-data-spec.md#meta-ad-library) before interpreting results.
 
 ## Paid work and recovery
 

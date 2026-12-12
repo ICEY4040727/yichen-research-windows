@@ -36,6 +36,12 @@ yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-lim
 - 通过密钥管理器注入 `ZHIHU_OPEN_TOKEN` 后，可用 `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2` 验证。直连知乎搜索前会查询[每日限免额度](https://developer.zhihu.com/docs?key=quota)。额度不足或无法确认时跳过该次搜索，并阻止该查询自动转付费。同一批次会在本地扣减可用次数。额度在账户内共享，其他进程可能同时消费，平台计数可能延迟。使用独立的知乎 CLI 时，按该工具的规则检查额度。
 - `--tier local` 可读取已配置的本地工具或公众号导出。用 `collection wechat:archive` 读文章归档，可用 `YICHEN_WECHAT_ARCHIVE` 指定目录、索引或 JSONL。默认不把本地扩展加入自动模式。私有检索请明确选择本地层，防止失败后把查询发送到外部。
 
+## Meta 广告资料库
+
+查美国等市场当前在投的商业广告，网络可达时优先用[广告资料库网页版](https://www.facebook.com/ads/library/)。[官方 API](https://www.facebook.com/ads/library/api/)覆盖近七年全球社会议题、选举与政治广告，以及近一年在英国或欧盟投放的各类广告。美国普通商业广告可能查不全。免费层的普通帖子搜索不能当作广告检索。
+
+API 要求核实身份和所在地。2026 年 12 月 12 日实测的一个注册流程没有中国大陆选项。若本人常住中国大陆且当前页面无法如实选择，请暂停申请。美国手机号和双重验证不能代替住址核实。`--region` 只筛选广告触达地。错误 `10/2332002` 表示权限不足，单凭它无法判断是否与地区有关。详见[核验与错误说明](skills/yichen-research/references/agent-data-spec.md#meta-ad-library)。
+
 ## 费用和断点恢复
 
 默认 `--tier auto` 会按能力尝试公开与官方渠道。设置 `SOCIALBATCH_API_KEY` 后，部分失败或不支持的目标可能自动提交到付费服务。需要禁止付费时指定上面的单一层级。请在可信目录运行，优先通过密钥管理器注入变量，当前目录的 `.env` 可补充缺失项。
