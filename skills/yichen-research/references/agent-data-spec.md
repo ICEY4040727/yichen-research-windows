@@ -30,6 +30,8 @@ Raw upstream responses across platforms suffer from inconsistent field names, lo
 
 The CLI emits a compact object from `to_public_dict()`. It includes `status`, `action`, `count`, and `items`. Keep optional `warnings` and `errors`. The Python object can also have internal provider, coverage, hygiene, and missing-field metadata. Public output omits unknown counters and internal backend details.
 
+For Meta, `doctor --live` tests access to the Ad Library. A working Facebook login alone cannot establish this. If you receive `meta_ad_library_permission_denied`, check [Ad Library enrollment](https://www.facebook.com/ads/library/api/). For `meta_graph_token_invalid`, renew the user token for that app. If the request fails without an explicit denial, authorization remains unknown.
+
 - `completed` describes this request. An item limit is a maximum. A successful query can still return excerpts. Inspect each item's `extra.content_scope` before classifying evidence.
 - `body` marks parsed public text. `snippet` and `indexed_links` are discovery results. `season_preview` represents a selection of videos. `archive_body` and `archive_summary` are historical data. Respect `non_commercial_only` regardless of format. `parent_id` links a reply to a top-level comment.
 - `partial` may hold usable records with missing fields, failed targets, interrupted pages or pending work. `transcript_unavailable` says that no requested transcript was obtained. `recent_posts_unavailable` means that the returned creator record has no verified recent works. A missing metric cannot be interpreted as zero.

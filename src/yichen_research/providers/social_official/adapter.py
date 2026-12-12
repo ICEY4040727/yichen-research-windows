@@ -40,6 +40,14 @@ class _QuotaUnavailable(RuntimeError):
     """Do not turn a failed free-quota check into a billable fallback."""
 
 
+class _MetaAdAccessError(RuntimeError):
+    """Only surface known Graph errors. Never forward the raw account response."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 def _zhihu_rows(payload: Any) -> List[Any]:
     # REST uses Data.Items. Some CLI versions unwrap the list or use lower case.
     if isinstance(payload, dict) and payload.get("Code", payload.get("code", 0)) not in (0, "0"):
@@ -231,6 +239,8 @@ class SocialOfficialProvider(ResearchProvider):
                 backends.append(f"{plat}:official")
             except _QuotaUnavailable as exc:
                 errors.append({"platform": plat, "query": qtext, "code": "official_quota_unavailable", "message": str(exc)})
+            except _MetaAdAccessError as exc:
+                errors.append({"platform": plat, "query": qtext, "code": exc.code, "message": str(exc)})
             except Exception as exc:
                 errors.append({"platform": plat, "query": qtext, "code": "official_channel_failed", "message": redact_secrets(exc)})
 
@@ -696,6 +706,23 @@ class SocialOfficialProvider(ResearchProvider):
             }
         )
         resp = self.transport("GET", f"https://graph.facebook.com/v25.0/ads_archive?{qs}", {}, None, 15.0, True)
+        if resp.status in (400, 401, 403):
+            try:
+                denied = resp.json()
+            except ValueError:
+                denied = None
+            error = denied.get("error") if isinstance(denied, dict) else None
+            if isinstance(error, dict) and error.get("code") == 10:
+                detail = "10/2332002" if error.get("error_subcode") == 2332002 else "10"
+                raise _MetaAdAccessError(
+                    "meta_ad_library_permission_denied",
+                    f"Meta Ad Library permission denied ({detail}). Check https://www.facebook.com/ads/library/api/",
+                )
+            if isinstance(error, dict) and error.get("code") == 190:
+                raise _MetaAdAccessError(
+                    "meta_graph_token_invalid",
+                    "The Meta user token is invalid or expired (190). Renew it for the Ad Library app.",
+                )
         if resp.status != 200:
             raise RuntimeError(f"Meta Ad Library API returned HTTP {resp.status}")
         payload = resp.json()

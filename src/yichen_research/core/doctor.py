@@ -35,6 +35,11 @@ _OFFICIAL_SAMPLES = {
     "zhihu_open_cli": ("zhihu", "search", "人工智能"),
 }
 
+_META_ACCESS_HINTS = {
+    "meta_ad_library_permission_denied": "Meta 拒绝了广告库权限请求。请核对广告库的身份与所在地验证及应用授权。",
+    "meta_graph_token_invalid": "Meta 用户口令无效或已过期。请为广告库应用重新授权。",
+}
+
 
 def _probe(provider: Any, platform: str, action: str, value: str, **options: Any) -> Dict[str, Any]:
     started = time.monotonic()
@@ -113,7 +118,11 @@ def run_doctor(
                 continue
             options = {"search_type": "ads", "region": "DE"} if key == "meta_graph_and_ads" else {}
             probe = _probe(official, *_OFFICIAL_SAMPLES[key], **options)
-            check.update(authorized=True if probe["ok"] else None, data_ok=probe["ok"], sample=probe)
+            # An explicit denial concerns this operation, not the entire login.
+            authorized = True if probe["ok"] else None
+            if key == "meta_graph_and_ads" and probe.get("reason") in _META_ACCESS_HINTS:
+                authorized = False
+            check.update(authorized=authorized, data_ok=probe["ok"], sample=probe)
             if not probe["ok"]:
                 report["ok"] = False
     if tier in {"auto", "sba"}:
@@ -150,6 +159,9 @@ def render_doctor_markdown(report: Dict[str, Any]) -> str:
     for key, label in _OFFICIAL_LABELS:
         ch = official["checks"][key]
         lines.append(f"| {label} | {'有' if ch['configured'] else '无'} | {mark(ch['authorized'])} | {mark(ch['data_ok'])} |")
+    reason = official["checks"].get("meta_graph_and_ads", {}).get("sample", {}).get("reason")
+    if reason in _META_ACCESS_HINTS:
+        lines += ["", _META_ACCESS_HINTS[reason]]
     if "live_probes" in report:
         lines += ["", "| 免费平台 | 操作 | 有效记录 | 耗时 |", "|---|---|---|---|"]
         for row in report["live_probes"]:
