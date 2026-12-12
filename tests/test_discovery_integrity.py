@@ -30,6 +30,63 @@ def you(*urls):
     return text_result(json.dumps({"results":{"web":[{"title":"Found","url":u} for u in urls]}}))
 
 
+class XiaohongshuShareTests(unittest.TestCase):
+    note_id = "65f012345678901234567890"
+    bare = "https://www.xiaohongshu.com/explore/" + note_id
+    shared = bare + "?xsec_token=TEST_SHARE"
+
+    @staticmethod
+    def page(note):
+        state = {"noteData": {"data": {"noteData": note}}}
+        return reply(f"<script>window.__INITIAL_STATE__={json.dumps(state)}</script>")
+
+    def test_missing_share_parameter_gives_a_remedy_before_network(self):
+        wire = Mock(side_effect=AssertionError("missing share must not be fetched"))
+        free = SocialFreeProvider(transport=wire)
+        for action in ("post", "preview"):
+            result = free.fetch(action, [self.bare])
+            self.assertEqual(result.errors[0]["code"], "fresh_share_required")
+            self.assertIn("setup xiaohongshu", result.errors[0]["message"])
+        wire.assert_not_called()
+
+    def test_blocked_expired_and_limited_shares_are_distinct_and_not_retried_as_paid(self):
+        for status, code in ((403, "public_access_required"), (404, "share_unavailable"),
+                             (429, "public_read_limited"), (200, "share_unavailable")):
+            with self.subTest(status=status):
+                wire = Mock(return_value=reply("<html></html>", status))
+                free = SocialFreeProvider(transport=wire)
+                result = free.fetch("post", [self.shared])
+                self.assertEqual(result.errors[0]["code"], code)
+                self.assertNotIn("TEST_SHARE", json.dumps(result.to_public_dict()))
+                router = TieredSocialProvider(api_key="fixture", free_provider=free)
+                with patch.object(router, "_safe_sba_call") as paid:
+                    self.assertEqual(router.fetch("post", [self.shared]).status, "failed")
+                    paid.assert_not_called()
+
+    def test_wrong_or_empty_note_cannot_replace_a_requested_note(self):
+        for note in ({"noteId": "65f099998888777766665555", "title": "Other note"},
+                     {"noteId": self.note_id, "interactInfo": {"likedCount": "42"}},
+                     {"title": "No verifiable ID"}):
+            result = SocialFreeProvider(transport=Mock(return_value=self.page(note))).fetch("post", [self.shared])
+            self.assertFalse(result.items)
+            self.assertEqual(result.errors[0]["code"], "public_parse_failed")
+
+    def test_keyed_note_and_media_only_note_are_still_usable(self):
+        note = {"noteId": self.note_id, "imageList": [{"urlDefault": "https://example.org/image"}]}
+        detail = {"note": {"noteDetailMap": {self.note_id: {"note": {"title": "Matching note"}}}}}
+        for page in (self.page(note), reply(f"<script>window.__INITIAL_STATE__={json.dumps(detail)}</script>")):
+            item = SocialFreeProvider(transport=Mock(return_value=page)).fetch("post", [self.shared]).items[0]
+            self.assertEqual(item.item_id, self.note_id)
+            self.assertEqual(item.canonical_url, self.bare)
+
+    def test_short_link_must_resolve_to_a_note_on_the_same_platform(self):
+        wire = Mock(return_value=HttpResponse(302, "", {"location": self.shared.replace(
+            "www.xiaohongshu.com", "other.example")}, b""))
+        result = SocialFreeProvider(transport=wire).fetch("post", ["https://xhslink.com/a/example"])
+        self.assertEqual(result.errors[0]["code"], "invalid_target")
+        self.assertEqual(wire.call_count, 1)
+
+
 class ContentIdentityTests(unittest.TestCase):
     def test_routes_require_a_deep_link_on_all_platforms(self):
         pairs={
@@ -91,6 +148,72 @@ class ContentIdentityTests(unittest.TestCase):
 
 
 class DiscoveryStateTests(unittest.TestCase):
+    def test_x_rate_limited_rss_is_skipped_during_cooldown(self):
+        clock = [0.0]
+        def serve(method, url, *_):
+            if "nitter.mie.foundation" in url:
+                return reply({}, 429)
+            return reply("<rss><channel><item><link>/alice/status/777</link>"
+                         "<description>Public post</description></item></channel></rss>")
+        wire = Mock(side_effect=serve)
+        free = SocialFreeProvider(transport=wire)
+        free.discovery_pool = d.MirrorHealthPool(cooldown_sec=30, clock=lambda: clock[0])
+        for _ in range(2):
+            # Ensure the unavailable mirror is skipped, not just tried last.
+            free.discovery_pool.mark_failed("https://nitter.mizuki.st")
+            result = free.search(["x:Public"], limit=1)
+            self.assertEqual(result.items[0].canonical_url, "https://x.com/alice/status/777")
+            self.assertIn("public_search_limited", result.coverage["warnings"])
+        self.assertEqual(sum("nitter.mie.foundation" in c.args[1] for c in wire.call_args_list), 1)
+        clock[0] = 31
+        free.search(["x:Public"], limit=1)
+        self.assertEqual(sum("nitter.mie.foundation" in c.args[1] for c in wire.call_args_list), 2)
+
+    def test_x_search_does_not_invent_or_duplicate_status_links(self):
+        links = ("https://external.example/a/status/777", "/login", "/a/status/123#m",
+                 "https://x.com/a/status/123", "https://nitter.mie.foundation/b/status/456")
+        xml = "<rss><channel>" + "".join(
+            f"<item><link>{link}</link><description>Post</description></item>" for link in links
+        ) + "</channel></rss>"
+        result = SocialFreeProvider(transport=Mock(return_value=reply(xml))).search(["x:Post"], limit=2)
+        self.assertEqual([i.item_id for i in result.items], ["123", "456"])
+
+    def test_x_search_limits_are_preserved_when_no_index_entry_matches(self):
+        def serve(method, url, *_):
+            if "nitter." in url:
+                return reply({}, 429)
+            return exa() if "exa" in url else you()
+        free = SocialFreeProvider(transport=serve)
+        result = free.search(["x:demo"], limit=1)
+        self.assertEqual(result.errors[0]["code"], "public_search_limited")
+
+    def test_linkedin_search_limit_pauses_native_and_detail_reads_but_not_the_index(self):
+        now = [0.0]
+        for mode, route in (("content", "jobs/view/demo-12345678"), ("company", "company/demo/")):
+            with self.subTest(mode=mode):
+                def serve(method, url, *_):
+                    if "www.linkedin.com" in url:
+                        return reply({}, 429)
+                    return exa("https://www.linkedin.com/" + route)
+                wire = Mock(side_effect=serve)
+                free = SocialFreeProvider(transport=wire)
+                free.discovery_pool = d.MirrorHealthPool(cooldown_sec=60, clock=lambda: now[0])
+                for _ in range(2):
+                    result = free.search(["linkedin:Entry"], search_type=mode, limit=1, read_limit=2)
+                    self.assertEqual(result.status, "partial")
+                    self.assertIn("public_read_limited", result.coverage["warnings"])
+                    self.assertEqual(result.items[0].extra["content_scope"], "snippet")
+                self.assertEqual(sum("www.linkedin.com" in c.args[1] for c in wire.call_args_list), 1)
+                now[0] += 61
+                free.search(["linkedin:Entry"], search_type=mode, limit=1)
+                self.assertEqual(sum("www.linkedin.com" in c.args[1] for c in wire.call_args_list), 2)
+
+    def test_rate_limited_linkedin_location_search_cannot_be_widened(self):
+        wire = Mock(return_value=reply({}, 429))
+        result = SocialFreeProvider(transport=wire).search(["linkedin:Entry"], location="Taipei")
+        self.assertEqual(result.errors[0]["code"], "public_read_limited")
+        self.assertEqual(wire.call_count, 1)
+
     def test_index_relevance_is_checked_before_limiting_and_snippet_keeps_evidence(self):
         rows=text_result("Title: Other\nURL: https://www.kuaishou.com/short-video/aaa\nHighlights:\nViews"
                          "\n---\nTitle: Camera\nURL: https://www.kuaishou.com/short-video/bbb\nHighlights:\n"

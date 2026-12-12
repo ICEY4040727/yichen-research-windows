@@ -47,6 +47,8 @@ Use `yichen-research setup PLATFORM --format markdown` to find the required link
 
 Keep available search hits when optional reads fail. `fresh_share_required` requires a current Xiaohongshu share link. `body_unavailable` means the candidate could not be upgraded to readable content. `metadata_only` is a limited preview. `exact_user_only` means an exact Reddit username matched while prefix search was unavailable. `public_access_required` is a limit on this access path. `unsupported_filter` indicates an unsupported combination, such as a LinkedIn job URL passed to comments.
 
+A Xiaohongshu note must match the requested ID and provide text or media. A bare note URL can trigger `fresh_share_required`. An inaccessible or empty share can trigger `share_unavailable`. Use `--tier free` for public-only work, as bare URLs can be routed to a configured paid provider in automatic mode. After a LinkedIn search or optional detail read returns HTTP 429, the same process pauses native job and company searches and optional reads for 15 minutes. Index results remain labeled. Location-filtered searches never drop that constraint.
+
 ### Meta Ad Library
 
 The [web library](https://www.facebook.com/ads/library/) allows searches for currently active ads where the site is accessible. [Meta documents](https://www.facebook.com/ads/library/api/) two API datasets. The first covers social issues, elections and politics worldwide over the last seven years. The second covers all ad types delivered in the UK or EU in the past year. Treat coverage as subject to current Meta rules. An empty US search cannot rule out US commercial campaigns.

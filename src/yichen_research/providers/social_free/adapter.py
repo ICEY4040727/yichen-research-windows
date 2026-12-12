@@ -226,6 +226,8 @@ class SocialFreeProvider(ResearchProvider):
                       if i.item_type == "search_hit" and detect_platform_from_url(i.canonical_url or "") == plat]
         for hit in candidates:
             hit.extra.setdefault("content_scope", "snippet")
+        if candidates and plat == "linkedin" and self.discovery_pool.limited("linkedin_public"):
+            return ["public_read_limited"]
         for hit in candidates:
             url = hit.canonical_url or ""
             if plat == "xiaohongshu" and "xsec_token" not in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query):
@@ -247,6 +249,8 @@ class SocialFreeProvider(ResearchProvider):
                 hit.approx_metrics.update(item.approx_metrics)
             except OPTIONAL_ERRORS as exc:
                 if isinstance(exc, PublicSourceError) and exc.code == "public_read_limited":
+                    if plat == "linkedin":
+                        self.discovery_pool.mark_limited("linkedin_public")
                     warnings.append(exc.code)
                     break
                 warnings.append("body_unavailable")
@@ -386,23 +390,44 @@ class SocialFreeProvider(ResearchProvider):
                 return self._discover("reddit", query, search_type=search_type, limit=limit)
         if platform == "x":
             try:
-                return x_search_nitter_rss(query, limit=limit, transport=self.transport)
-            except Exception:
+                return x_search_nitter_rss(query, limit=limit, transport=self.transport, mirror_pool=self.discovery_pool)
+            except PublicSourceError as exc:
+                if exc.code != "public_search_limited":
+                    raise
+                try:
+                    hits, raw, meta = self._discover("x", query, search_type=search_type, limit=limit)
+                except PublicSourceError:
+                    raise exc from None
+                if not hits:
+                    raise
+                meta.setdefault("warnings", []).append(exc.code)
+                return hits, raw, meta
+            except OPTIONAL_ERRORS:
                 return self._discover("x", query, search_type=search_type, limit=limit)
         if platform == "linkedin":
-            if search_type == "company":
-                try:
-                    return linkedin_typeahead_companies(query, limit=limit, transport=self.transport)
-                except Exception:
-                    return self._discover("linkedin", query, search_type="company", limit=limit)
             if search_type in {"user", "account", "profile", "posts", "article"}:
                 return self._discover("linkedin", query, search_type=search_type, limit=limit)
-            try:
-                return linkedin_search_jobs(query, location=str(options.get("location", "")), limit=limit, transport=self.transport)
-            except Exception:
-                if options.get("location"):
-                    raise
-                return self._discover("linkedin", query, search_type="jobs", limit=limit)
+            location = str(options.get("location") or "")
+            if not self.discovery_pool.limited("linkedin_public"):
+                try:
+                    if search_type == "company":
+                        return linkedin_typeahead_companies(query, limit=limit, transport=self.transport)
+                    return linkedin_search_jobs(query, location=location, limit=limit, transport=self.transport)
+                except PublicSourceError as exc:
+                    if exc.code != "public_read_limited":
+                        raise
+                    self.discovery_pool.mark_limited("linkedin_public")
+                except OPTIONAL_ERRORS:
+                    if location:
+                        raise
+            if location:
+                # An index search cannot preserve the requested job location.
+                raise PublicSourceError("public_read_limited", "LinkedIn limited job search. Wait before retrying.")
+            mode = "company" if search_type == "company" else "jobs"
+            hits, raw, meta = self._discover("linkedin", query, search_type=mode, limit=limit)
+            if self.discovery_pool.limited("linkedin_public"):
+                meta.setdefault("warnings", []).append("public_read_limited")
+            return hits, raw, meta
         if platform == "tiktok":
             if search_type in {"user", "account", "profile", "topic", "tag", "hashtag"}:
                 mode = "topic" if search_type in {"topic", "tag", "hashtag"} else "user"

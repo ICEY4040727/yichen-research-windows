@@ -33,7 +33,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
-from .discovery import GLOBAL_MIRROR_POOL, GLOBAL_PACER, MirrorHealthPool, PublicSourceError
+from .discovery import (
+    GLOBAL_MIRROR_POOL, GLOBAL_PACER, MirrorHealthPool, PublicSourceError, is_deep_platform_content_url,
+)
 from .enrichment import OPTIONAL_ERRORS, _caption_text
 from .http_utils import (
     DEFAULT_UA,
@@ -1088,26 +1090,47 @@ def x_search_nitter_rss(
     transport: HttpTransport = default_http_transport,
     mirror_pool: MirrorHealthPool = GLOBAL_MIRROR_POOL,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    last_err = "no nitter instance responded"
+    limited = any(mirror_pool.limited(base) for base in _NITTER_SEARCH_INSTANCES)
     for base in mirror_pool.ordered(_NITTER_SEARCH_INSTANCES):
+        if mirror_pool.limited(base):
+            continue
         url = f"{base}/search/rss?f=tweets&q={urllib.parse.quote(query)}"
         try:
             resp = transport("GET", url, {"Accept": "application/rss+xml, application/xml"}, None, 15.0, True)
+            if resp.status == 429:
+                mirror_pool.mark_limited(base)
+                limited = True
+                continue
             if resp.status != 200 or "<rss" not in resp.text()[:500].lower():
                 mirror_pool.mark_failed(base)
-                last_err = f"{base} HTTP {resp.status}"
                 continue
             root = ET.fromstring(resp.text())
-            mirror_pool.mark_ok(base)
             items: List[NormalizedItem] = []
-            for node in root.findall("./channel/item")[:limit]:
+            seen = set()
+            nodes = root.findall("./channel/item")
+            for node in nodes:
+                if len(items) >= limit:
+                    break
                 link = (node.findtext("link") or "").strip()
-                # Canonicalize nitter host back to x.com
-                canonical = re.sub(r"^https?://[^/]+", "https://x.com", link).split("#")[0] if link else None
-                m_id = re.search(r"/status/(\d+)", canonical or "")
+                try:
+                    parsed = urllib.parse.urlsplit(urllib.parse.urljoin(base + "/", link))
+                except ValueError:
+                    continue
+                if parsed.scheme not in {"http", "https"} or (
+                    parsed.netloc.lower() not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
+                    and "https://" + parsed.netloc.lower() not in _NITTER_SEARCH_INSTANCES
+                ):
+                    continue
+                canonical = "https://x.com" + parsed.path
+                m_id = re.search(r"/status/(\d+)", parsed.path)
+                if not m_id or m_id[1] in seen or not is_deep_platform_content_url(canonical, "x"):
+                    continue
                 creator = clean_text(node.findtext("{http://purl.org/dc/elements/1.1/}creator") or "")
                 handle = creator.lstrip("@") if creator else None
                 desc = clean_text(strip_html(node.findtext("description") or node.findtext("title")))
+                if not desc and not handle:
+                    continue
+                seen.add(m_id[1])
                 metrics, approx, missing = extract_metrics({})
                 items.append(
                     NormalizedItem(
@@ -1116,7 +1139,7 @@ def x_search_nitter_rss(
                         platform="x",
                         item_type="search_hit",
                         canonical_url=canonical,
-                        item_id=m_id.group(1) if m_id else None,
+                        item_id=m_id[1],
                         text=desc,
                         author_handle=handle,
                         published_at=_parse_rfc2822_iso(node.findtext("pubDate")),
@@ -1125,11 +1148,17 @@ def x_search_nitter_rss(
                         missing_fields=missing,
                     )
                 )
-            return items, {"instance": base, "count": len(items)}, {"backend": "x_nitter_search_rss", "instance": base}
-        except Exception as exc:
+            if not items and (nodes or limited):
+                continue
+            mirror_pool.mark_ok(base)
+            meta: Dict[str, Any] = {"backend": "x_nitter_search_rss", "instance": base}
+            if limited:
+                meta["warnings"] = ["public_search_limited"]
+            return items, {"instance": base, "count": len(items)}, meta
+        except OPTIONAL_ERRORS:
             mirror_pool.mark_failed(base)
-            last_err = f"{base}: {exc}"
-            continue
+    if limited:
+        raise PublicSourceError("public_search_limited", "X public search is rate limited. Wait before retrying.")
     raise RuntimeError("X public search temporarily unavailable in free tier.")
 
 
@@ -1544,6 +1573,8 @@ def linkedin_typeahead_companies(
         + urllib.parse.urlencode({"typeaheadType": "COMPANY", "query": query})
     )
     resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept": "application/json"}, None, 12.0, True)
+    if resp.status == 429:
+        raise PublicSourceError("public_read_limited", "LinkedIn limited company search. Wait before retrying.")
     if resp.status != 200:
         raise RuntimeError(f"LinkedIn typeaheadHits returned HTTP {resp.status}")
     rows = resp.json()
@@ -1588,7 +1619,7 @@ def linkedin_search_jobs(
     url = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?" + urllib.parse.urlencode(params)
     resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept-Language": "en-US,en;q=0.9"}, None, 15.0, True)
     if resp.status == 429:
-        raise RuntimeError("LinkedIn jobs-guest rate limited (HTTP 429); space requests >=5s apart.")
+        raise PublicSourceError("public_read_limited", "LinkedIn limited job search. Wait before retrying.")
     if resp.status != 200:
         raise RuntimeError(f"LinkedIn jobs-guest returned HTTP {resp.status}")
     html_text = resp.text()

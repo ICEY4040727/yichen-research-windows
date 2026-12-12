@@ -121,7 +121,7 @@ yichen-research --tier official posts douyin:1234567890123456789 --include-trans
 
 小红书移动公开页、RedNote 频道、趋势与用户页、网页索引。两域名合为一个平台。
 
-详情通常需要最新分享链接中的有效 xsec_token。可从公开频道取链接，勿猜测或记录参数。用 --search-type topic 先匹配当前趋势，trend_match 只代表榜内命中。主页笔记缺编号时跳过并标明缺口。仅有搜索摘要不能证明正文、评论或互动量。
+详情需要最新分享链接中的有效 xsec_token。可从公开频道取链接，勿猜测或记录参数。缺少参数会提示 fresh_share_required。share_unavailable 表示本次分享不可用。编号冲突或没有可读内容时返回 public_parse_failed。只用免费来源时请指定 --tier free。用 --search-type topic 先匹配当前趋势，trend_match 只代表榜内命中。主页笔记缺编号时跳过并标明缺口。仅有搜索摘要不能证明正文、评论或互动量。
 
 - **公开入口**　热榜、主页、合集、单条详情、预览
 - **受限入口**　搜索
@@ -205,7 +205,7 @@ yichen-research --tier official hot reddit --board popular --limit 2
 
 Nitter RSS、FxTwitter、X oEmbed、VxTwitter、Trends24、列表 Syndication 与公开网页索引。
 
-部分镜像会失效或转到不受信任域名。用原始 status 链接核实。列表须用 /i/lists/ 链接。repost_original 的互动量属于原帖，source_post_url 保留转发链接。评论请用原帖网址查询。oEmbed 只给摘要。主页近期作品和对话可能不全。
+部分镜像会失效或转到不受信任域名。用原始 status 链接核实。列表须用 /i/lists/ 链接。搜索镜像遇到 429 时，同一进程跳过该镜像 15 分钟。可等待恢复或直接使用已知帖子链接。repost_original 的互动量属于原帖，source_post_url 保留转发链接。评论请用原帖网址查询。oEmbed 只给摘要。主页近期作品和对话可能不全。
 
 - **公开入口**　热榜、主页、单条详情、预览、评论、合集
 - **受限入口**　搜索
@@ -231,7 +231,7 @@ yichen-research --tier free search --query 'tiktok:tiktok' --search-type user --
 
 公开职位检索与详情、公司联想、职位和个人索引、动态与公司页 JSON-LD、精选评论。
 
-默认搜索职位，可加 --location。公司用 --search-type company，个人用 user。评论须给公开动态链接。职位不支持评论。主页返回一份资料，--limit 单独限制附带动态。
+默认搜索职位，可加 --location。公司用 --search-type company，个人用 user。评论须给公开动态链接。职位不支持评论。主页返回一份资料，--limit 单独限制附带动态。搜索或补读遇到 429 时，同一进程暂停站内搜索和补读 15 分钟。索引可能仍有结果。限定工作地点时不改查其他地区。
 
 - **公开入口**　搜索、单条详情、预览、主页
 - **受限入口**　评论、搜人
@@ -267,7 +267,7 @@ yichen-research --tier official profiles instagram:instagram --no-posts
 
 公开主页、帖子、可见评论、活动、网页索引和单条公开广告链接。部分视频可用 yt-dlp 辅助。
 
-帖子和主页须使用相应公开链接。已知广告链接需包含唯一数字 id，安装 yt-dlp 后用 posts 加 --include-media 尝试读取。不可用时不返回普通帖子。免费检索不验证广告投放。查当前在投素材，可先打开能访问的广告资料库网页。
+帖子和主页须使用相应公开链接。公开页面不一定包含评论数据。返回空列表不能证明没有评论。已知广告链接需包含唯一数字 id，安装 yt-dlp 后用 posts 加 --include-media 尝试读取。不可用时不返回普通帖子。免费检索不验证广告投放。查当前在投素材，可先打开能访问的广告资料库网页。
 
 - **公开入口**　单条详情、预览、主页
 - **受限入口**　评论、搜索

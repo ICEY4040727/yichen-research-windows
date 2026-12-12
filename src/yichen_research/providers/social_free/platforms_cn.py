@@ -1652,26 +1652,32 @@ def xiaohongshu_post(
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     resolved = url.strip()
-    if "xhslink.com" in resolved.lower() or "xhslink.cn" in resolved.lower():
+    short_host = urllib.parse.urlsplit(resolved).hostname or ""
+    retry = "Use a current public note share. See yichen-research setup xiaohongshu --format markdown."
+    if re.search(r"(?:^|\.)xhslink\.(?:com|cn)$", short_host):
         r = transport("GET", resolved, {"User-Agent": MOBILE_UA}, None, 10.0, False)
-        if r.headers.get("location"):
-            resolved = r.headers["location"]
+        if r.status == 429:
+            raise PublicSourceError("public_read_limited", "Xiaohongshu limited public reads. Wait before retrying.")
+        if not r.headers.get("location"):
+            raise PublicSourceError("share_unavailable", retry)
+        resolved = urllib.parse.urljoin(resolved, r.headers["location"])
 
-    # Both xiaohongshu.com and rednote.com note links resolve via mobile SSR when xsec_token is present
     parsed = urllib.parse.urlparse(resolved)
+    if (parsed.scheme not in {"https", "http"} or parsed.username is not None
+            or not re.search(r"(?:^|\.)(?:xiaohongshu|rednote)\.com$", parsed.hostname or "")):
+        raise PublicSourceError("invalid_target", retry)
+    match = re.fullmatch(r"/(?:(?:zh|en|zh-cn)/)?(?:explore|discovery/item)/([0-9a-f]{24})/?", parsed.path, re.I)
+    if not match:
+        raise PublicSourceError("invalid_target", retry)
+    note_id = match.group(1).lower()
     qs = urllib.parse.parse_qs(parsed.query)
-    if "xsec_token" not in qs:
-        raise RuntimeError(
-            "Xiaohongshu anonymous read requires a fresh xsec_token query parameter "
-            "(bare note IDs redirect to /404/sec_* in 2026)."
-        )
-    m_id = re.search(r"/(?:explore|discovery/item)/([0-9a-fA-F]{24})", parsed.path)
-    note_id = m_id.group(1) if m_id else ""
-    target_url = (
-        f"https://www.xiaohongshu.com/discovery/item/{note_id}?{parsed.query}"
-        if note_id
-        else resolved
-    )
+    if not qs.get("xsec_token"):
+        raise PublicSourceError("fresh_share_required", "Missing xsec_token. " + retry)
+    if len(qs["xsec_token"]) != 1:
+        raise PublicSourceError("invalid_target", retry)
+    # Forward only note access parameters to the mobile reader, including for RedNote links.
+    share_query = urllib.parse.urlencode({k: qs[k][0] for k in ("xsec_token", "xsec_source") if k in qs})
+    target_url = f"https://www.xiaohongshu.com/discovery/item/{note_id}?{share_query}"
     resp = transport(
         "GET",
         target_url,
@@ -1680,16 +1686,20 @@ def xiaohongshu_post(
         15.0,
         True,
     )
+    if resp.status == 429:
+        raise PublicSourceError("public_read_limited", "Xiaohongshu limited public reads. Wait before retrying.")
+    if resp.status in (401, 403):
+        raise PublicSourceError("public_access_required", "Xiaohongshu did not allow public access. " + retry)
     if resp.status != 200 or "/404/" in resp.url:
-        raise RuntimeError(f"Xiaohongshu note returned HTTP {resp.status} (url={resp.url})")
+        raise PublicSourceError("share_unavailable", f"Xiaohongshu share unavailable (HTTP {resp.status}). " + retry)
     state = extract_assigned_json(resp.text(), "window.__INITIAL_STATE__=") or {}
-    note = (
-        ((state.get("noteData") or {}).get("data") or {}).get("noteData")
-        or (((state.get("note") or {}).get("noteDetailMap") or {}).get(note_id) or {}).get("note")
-        or {}
-    )
-    if not note:
-        raise RuntimeError("Xiaohongshu __INITIAL_STATE__ contained empty noteData (token expired or rate-limited)")
+    # Only the keyed detail map can establish the identity of a card with an omitted ID.
+    keyed = (((state.get("note") or {}).get("noteDetailMap") or {}).get(note_id) or {}).get("note")
+    note = keyed or ((state.get("noteData") or {}).get("data") or {}).get("noteData")
+    if not note or not isinstance(note, dict):
+        raise PublicSourceError("share_unavailable", "No public note data. " + retry)
+    if str(note.get("noteId") or note.get("id") or (note_id if keyed else "")).lower() != note_id:
+        raise PublicSourceError("public_parse_failed", "The returned note does not match the requested ID. " + retry)
     interact = note.get("interactInfo") or {}
     user = note.get("user") or {}
     metrics, approx, missing = extract_metrics(
@@ -1720,6 +1730,8 @@ def xiaohongshu_post(
     video_obj = note.get("video") or {}
     v_streams = (((video_obj.get("media") or {}).get("stream")) or {}).get("h264") or []
     video_url = v_streams[0].get("masterUrl") if (isinstance(v_streams, list) and v_streams and isinstance(v_streams[0], dict)) else None
+    if not (clean_text(note.get("title")) or clean_text(note.get("desc")) or images or live_photo_urls or video_url):
+        raise PublicSourceError("public_parse_failed", "No usable note text or media. " + retry)
 
     subtitle_url: Optional[str] = None
     transcript: Optional[str] = None
@@ -1752,8 +1764,8 @@ def xiaohongshu_post(
         provider_id="social_free",
         platform="xiaohongshu",
         item_type="post",
-        canonical_url=f"https://www.xiaohongshu.com/explore/{note.get('noteId') or note_id}",
-        item_id=str(note.get("noteId") or note_id),
+        canonical_url=f"https://www.xiaohongshu.com/explore/{note_id}",
+        item_id=note_id,
         title=clean_text(note.get("title")),
         text=clean_text(note.get("desc")),
         transcript=transcript,
