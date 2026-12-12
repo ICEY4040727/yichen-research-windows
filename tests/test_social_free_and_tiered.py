@@ -660,6 +660,51 @@ class TestTier1Global8Platforms(unittest.TestCase):
 
 
 class TestTier2OfficialAndTieredLadder(unittest.TestCase):
+    def test_meta_ad_library_public_link_and_estimated_reach(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from yichen_research.core.normalize import render_envelope_markdown
+
+        requested = []
+        # Match the shape of Meta's documented ad snapshot, using a placeholder.
+        def handler(method, url, headers, body, follow):
+            requested.append(parse_qs(urlsplit(url).query))
+            return _json_resp({"data": [{
+                "id": "123", "page_name": "Example", "eu_total_reach": 12000,
+                "ad_snapshot_url": "https://www.facebook.com/ads/archive/render_ad/?id=123&access_token=<ACCESS_TOKEN>",
+                "ad_creative_bodies": ["Example creative"],
+            }]})
+
+        off = SocialOfficialProvider(meta_graph_token="test", transport=_RouteTransport(handler))
+        for platform in ("facebook", "instagram"):
+            with self.subTest(platform=platform):
+                result = off.search([f"{platform}:example"], search_type="ads", region="DE")
+                item = result.items[0]
+                self.assertEqual(item.canonical_url, "https://www.facebook.com/ads/library/?id=123")
+                self.assertNotIn("ad_snapshot_url", requested[-1]["fields"][0].split(","))
+                self.assertEqual(json.loads(requested[-1]["publisher_platforms"][0]), [platform])
+                self.assertEqual(json.loads(requested[-1]["ad_reached_countries"][0]), ["DE"])
+                self.assertEqual(item.metrics["eu_total_reach"], 12000)
+                self.assertTrue(item.approx_metrics["eu_total_reach"])
+                self.assertIsNone(item.metrics["views"])
+                self.assertEqual(item.to_public_dict()["metrics"], {"eu_total_reach": 12000})
+                markdown = render_envelope_markdown(result)
+                self.assertIn("eu_total_reach=12000*", markdown)
+                for rendered in (json.dumps(result.to_dict()), json.dumps(result.to_public_dict()), markdown):
+                    self.assertNotIn("access_token", rendered.lower())
+
+    def test_meta_ad_reach_missing_zero_and_invalid_id(self) -> None:
+        rows = [{"id": "123", "eu_total_reach": 0}, {"id": "456"}, {"id": "unknown", "eu_total_reach": -1}]
+        off = SocialOfficialProvider(meta_graph_token="test", transport=_RouteTransport(
+            lambda *args: _json_resp({"data": rows})))
+        zero, absent, invalid = off.search(["facebook:sample"], search_type="ads", region="DE").items
+        self.assertEqual(zero.metrics.get("eu_total_reach"), 0)
+        self.assertTrue(zero.approx_metrics["eu_total_reach"])
+        self.assertIsNone(invalid.canonical_url)
+        for item in (absent, invalid):
+            self.assertIsNone(item.metrics["eu_total_reach"])
+            self.assertIn("metrics.eu_total_reach", item.missing_fields)
+            self.assertNotIn("eu_total_reach", item.approx_metrics)
+
     def test_tier2_official_all_5_channels(self) -> None:
         empty = SocialOfficialProvider(
             threads_token="",

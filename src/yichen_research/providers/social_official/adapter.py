@@ -21,7 +21,7 @@ from ...core.interface import (
     ResearchEnvelope,
     ResearchProvider,
 )
-from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
+from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp, parse_metric_count
 from ..social_free.catalog import detect_platform_from_url, normalize_platform, parse_target_with_platform
 from ..social_free.enrichment import OPTIONAL_ERRORS
 from ..social_free.platforms_cn import douyin_video_id
@@ -690,7 +690,7 @@ class SocialOfficialProvider(ResearchProvider):
                 "publisher_platforms": json.dumps([platform]),
                 "search_terms": query,
                 "ad_active_status": "ALL",
-                "fields": "id,page_name,ad_snapshot_url,ad_creative_bodies,ad_delivery_start_time,eu_total_reach",
+                "fields": "id,page_name,ad_creative_bodies,ad_delivery_start_time,eu_total_reach",
                 "limit": min(limit, 50),
                 "access_token": self._meta_token,
             }
@@ -702,15 +702,25 @@ class SocialOfficialProvider(ResearchProvider):
         items: List[NormalizedItem] = []
         for row in (payload.get("data") or [])[:limit]:
             bodies = row.get("ad_creative_bodies") or []
-            metrics, approx, missing = extract_metrics({"views": row.get("eu_total_reach")})
+            # Snapshot links can carry a user token. Cite the public library ID only.
+            ad_id = str(row.get("id") or "")
+            public_url = f"https://www.facebook.com/ads/library/?id={ad_id}" if re.fullmatch("[0-9]+", ad_id) else None
+            metrics, approx, missing = extract_metrics({})
+            reach, _ = parse_metric_count(row.get("eu_total_reach"))
+            if reach is not None and reach >= 0:
+                metrics["eu_total_reach"] = reach
+                approx["eu_total_reach"] = True
+            else:
+                metrics["eu_total_reach"] = None
+                missing.append("metrics.eu_total_reach")
             items.append(
                 NormalizedItem(
                     source_domain="social",
                     provider_id=self.provider_id,
                     platform=platform,
                     item_type="ad_creative",
-                    canonical_url=clean_text(row.get("ad_snapshot_url")),
-                    item_id=str(row.get("id") or ""),
+                    canonical_url=public_url,
+                    item_id=ad_id,
                     text=clean_text(bodies[0] if bodies else None),
                     author_name=clean_text(row.get("page_name")),
                     published_at=normalize_timestamp(row.get("ad_delivery_start_time")),

@@ -18,6 +18,8 @@ Raw upstream responses across platforms suffer from inconsistent field names, lo
 - Localized shorthands (`"1.2万"`, `"3.4K+"`, `"2.1M"`, `"1.5亿"`, `"2.3B"`) parse to integer approximations and flag `is_approx=True`, surfaced in `NormalizedItem.approx_metrics`.
 - Every missing canonical metric (`views`, `likes`, `comments`, `shares`, `bookmarks`, `followers`, `following`, `posts`) is explicitly listed in `NormalizedItem.missing_fields`.
 
+- For [Meta ads](https://developers.facebook.com/docs/marketing-api/reference/archived-ad/), `metrics.eu_total_reach` estimates reach across the EU. Keep it separate from views and country-specific counts. Only cite the public Ad Library link generated from the numeric ad ID.
+
 ## 3. ISO-8601 UTC Timestamps
 
 `normalize_timestamp(value)`:
