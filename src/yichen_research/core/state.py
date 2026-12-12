@@ -199,7 +199,7 @@ def aggregate_for_agent(
         flags = {k: v for k, v in it.approx_metrics.items() if k in metrics and v}
         if flags:
             entry["approx_metrics"] = flags
-        for field in ("content_scope", "query_match", "source_post_url", "transcript_source", "parent_id",
+        for field in ("content_scope", "query_match", "search_scope", "cached_at", "chart_updated_at", "source_post_url", "transcript_source", "parent_id",
                       "non_commercial_only"):
             if it.extra.get(field):
                 entry[field] = it.extra[field]
@@ -208,7 +208,7 @@ def aggregate_for_agent(
             if not selected and token_budget >= 35:
                 slim = {k: entry[k] for k in (
                     "platform", "item_type", "url", "title", "metrics", "approx_metrics", "views_vs_median",
-                    "content_scope", "query_match", "source_post_url", "non_commercial_only", "parent_id",
+                    "content_scope", "query_match", "search_scope", "cached_at", "chart_updated_at", "source_post_url", "non_commercial_only", "parent_id",
                 ) if k in entry}
                 slim_tok = estimate_tokens(slim)
                 if slim_tok <= token_budget:

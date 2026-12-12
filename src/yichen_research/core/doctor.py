@@ -68,6 +68,8 @@ def _probe(provider: Any, platform: str, action: str, value: str, **options: Any
         result.update(ok=bool(good) and env.status != "failed", status=env.status, items=len(good),
                       warnings=env.coverage.get("warnings", []),
                       types=sorted({it.item_type for it in good}))
+        if env.coverage.get("attempts"):
+            result["attempts"] = env.coverage["attempts"]
         scopes = sorted({it.extra["content_scope"] for it in good if it.extra.get("content_scope")})
         result["scopes"] = scopes
         result["index_only"] = bool(good) and all(

@@ -44,6 +44,22 @@ For TikTok, `comments --include-replies` shares one result limit between parents
 
 For a Kuaishou author, pass a public short-video link to `profiles` with `--no-posts` when a UID alone has no public card. For WeChat Channels, a valid share link can yield `share_metadata`. For Xiaohongshu detail reads, obtain a current public share URL. Treat `repost_original` as the original author's content. Cite that URL for its metrics. Keep topic heat, search users, Reddit scores and Facebook reactions separate from plays and likes.
 
+## 免费来源故障时
+
+1. 对已知公开链接优先直读。搜索和合集用 `--tier free --explain`。按 `attempts` 区分主来源失败、冷却跳过、局部返回、网页摘要和正文。遇到登录、验证码、地区或用途限制时停用受限路径。保留原词、账号、版块、地点和榜单，不换题补数。
+2. CLI 按操作尝试站内公开数据、RSS、网页索引或限定范围的替代来源。主要索引为 Exa 和 You.com。匿名 AnySearch 只作备用，绝不传入账号密钥。可用 `--within profile:平台:账号`、`--within post:网址` 或 `--within collection:平台:合集` 在最多三处来源内匹配。视频号可用 `--within article:公众号文章网址`，卡片只算线索。
+3. 仍有缺口、整组待核或用户需要原文时，用 `--plan` 生成站点检索式。允许外查且宿主有独立免费搜索工具时，按 `site_query` 补查一次。把可信公开结果填入 `input.results`，只传 `input` 给同参数的 `--candidates -`。可导入已获准的公开导出。不要重试冷却中的服务，不要调用可能扣费的密钥或自动开通账号。
+4. `--no-primary-index` 跳过主要两家，`--no-index` 关闭三个内置通用索引。用户禁止外部索引时也不要用宿主搜索。平台和公开 RSS 仍会联网。仅在用户接受本地保留公开链接时使用 `--cache-hours`。历史链接带 `cached_at`，缺少实时验证。候选、受限样本、历史链接和 `leads` 分列。
+
+```sh
+yichen-research --tier free search --query 'reddit:machine learning' --explain --limit 3
+yichen-research --tier free search --query 'zhihu:人工智能' --within collection:zhihu:daily
+yichen-research --tier free search --query 'weibo:央视新闻' --plan
+yichen-research --tier free search --query 'weibo:央视新闻' --candidates - --read-limit 2 --explain
+```
+
+[输入格式、隐私和回退条件](references/agent-data-spec.md#public-recovery)。
+
 ## Facebook and Instagram ads
 
 - For current commercial ads, including those shown in the US, prefer the [public Ad Library](https://www.facebook.com/ads/library/) where accessible. Keep routine research independent of account enrollment. Label manually verified ads separately. Ordinary platform search results cannot establish that a post is an ad.

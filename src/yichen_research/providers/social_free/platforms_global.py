@@ -33,8 +33,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
+from .free_state import retry_after
 from .discovery import (
-    GLOBAL_MIRROR_POOL, GLOBAL_PACER, MirrorHealthPool, PublicSourceError, is_deep_platform_content_url,
+    GLOBAL_MIRROR_POOL, GLOBAL_PACER, MirrorHealthPool, PublicSourceError, is_deep_platform_content_url, public_transport,
 )
 from .enrichment import OPTIONAL_ERRORS, _caption_text
 from .http_utils import (
@@ -606,6 +607,10 @@ def reddit_users(
         url = f"{_ARCTIC_BASE}/users/search?" + urllib.parse.urlencode(params)
         resp = transport("GET", url, {"Accept": "application/json"}, None, 15.0, True)
     if resp.status != 200:
+        if resp.status == 422 and "timeout" in resp.text().lower():
+            raise PublicSourceError("public_timeout", "Reddit user summary timed out.")
+        if resp.status == 429:
+            raise PublicSourceError("public_search_limited", "Reddit archive rate limited.", delay=retry_after(resp.headers))
         raise RuntimeError(f"Reddit public user summary returned HTTP {resp.status}")
     payload = resp.json()
     items: List[NormalizedItem] = []
@@ -671,6 +676,10 @@ def reddit_search_or_collection(
     url = f"{_ARCTIC_BASE}/posts/search?" + urllib.parse.urlencode(params)
     resp = transport("GET", url, {"Accept": "application/json"}, None, 20.0, True)
     if resp.status != 200:
+        if resp.status == 429:
+            raise PublicSourceError("public_search_limited", "Reddit archive rate limited.", delay=retry_after(resp.headers))
+        if resp.status == 422 and "timeout" in resp.text().lower():
+            raise PublicSourceError("public_timeout", "Reddit archive query timed out.")
         raise RuntimeError(f"Reddit public search returned HTTP {resp.status}")
     payload = resp.json()
     rows = payload.get("data") or []
@@ -690,6 +699,8 @@ def reddit_post(
         payload = resp.json()
         rows = payload.get("data") or []
         if rows:
+            if str(rows[0].get("id") or "").lower() != pid.lower():
+                raise PublicSourceError("public_identity_mismatch", "Reddit returned a different post.")
             return [_reddit_norm_post(rows[0], "arctic_shift")], payload, {"backend": "reddit_arctic_shift_ids", "non_commercial_only": True}
     # Fallback: official zero-login oEmbed
     oe = transport("GET", f"https://www.reddit.com/oembed?url={urllib.parse.quote(url_or_id, safe='')}", {"Accept": "application/json"}, None, 10.0, True)
@@ -1098,7 +1109,7 @@ def x_search_nitter_rss(
         try:
             resp = transport("GET", url, {"Accept": "application/rss+xml, application/xml"}, None, 15.0, True)
             if resp.status == 429:
-                mirror_pool.mark_limited(base)
+                mirror_pool.mark_limited(base, retry_after(resp.headers))
                 limited = True
                 continue
             if resp.status != 200 or "<rss" not in resp.text()[:500].lower():
@@ -1173,12 +1184,15 @@ def tiktok_post(
     include_transcript: bool = False,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    target = re.search(r"/(?:video|photo)/(\d+)/?$", urllib.parse.urlsplit(url).path)
     # Primary: web SSR itemStruct (works for both videos + imagePost + native WebVTT subtitles)
     resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept-Language": "en-US,en;q=0.9"}, None, 15.0, True)
     if resp.status == 200 and "__UNIVERSAL_DATA_FOR_REHYDRATION__" in resp.text():
         data = extract_script_by_id(resp.text(), "__UNIVERSAL_DATA_FOR_REHYDRATION__") or {}
         item_struct = ((((data.get("__DEFAULT_SCOPE__") or {}).get("webapp.video-detail") or {}).get("itemInfo")) or {}).get("itemStruct")
         if isinstance(item_struct, dict) and item_struct.get("id"):
+            if target and str(item_struct["id"]) != target[1]:
+                raise PublicSourceError("public_identity_mismatch", "TikTok returned a different post.")
             author = item_struct.get("author") or {}
             stats = item_struct.get("statsV2") or item_struct.get("stats") or {}
             video = item_struct.get("video") or {}
@@ -1250,6 +1264,8 @@ def tiktok_post(
     d = payload.get("data") or {}
     if not isinstance(d, dict) or not d.get("id"):
         raise RuntimeError("TikTok post unavailable in free tier.")
+    if target and str(d["id"]) != target[1]:
+        raise PublicSourceError("public_identity_mismatch", "Public feed returned a different TikTok post.")
     author = d.get("author") or {}
     metrics, approx, missing = extract_metrics(
         {
@@ -1497,7 +1513,7 @@ def tiktok_search_user_or_topic(
     resp = transport("GET", url, {"Accept": "application/json"}, None, 15.0, True)
     if resp.status != 200:
         code = "public_search_limited" if resp.status == 429 else "public_search_unavailable"
-        raise PublicSourceError(code, f"Public TikTok search returned HTTP {resp.status}.")
+        raise PublicSourceError(code, f"Public TikTok search returned HTTP {resp.status}.", delay=retry_after(resp.headers))
     payload = resp.json()
     if not isinstance(payload, dict) or payload.get("code", 0) not in (0, "0"):
         raise PublicSourceError("public_search_unavailable", "TikTok public search rejected this request.")
@@ -1567,14 +1583,14 @@ def linkedin_typeahead_companies(
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     """Zero-login LinkedIn official company name -> standard numeric ID lookup via jobs-guest typeaheadHits."""
-    GLOBAL_PACER.wait("linkedin", enabled=(transport is default_http_transport))
+    GLOBAL_PACER.wait("linkedin", enabled=(transport in (default_http_transport, public_transport)))
     url = (
         "https://www.linkedin.com/jobs-guest/api/typeaheadHits?"
         + urllib.parse.urlencode({"typeaheadType": "COMPANY", "query": query})
     )
     resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept": "application/json"}, None, 12.0, True)
     if resp.status == 429:
-        raise PublicSourceError("public_read_limited", "LinkedIn limited company search. Wait before retrying.")
+        raise PublicSourceError("public_read_limited", "LinkedIn limited company search. Wait before retrying.", delay=retry_after(resp.headers))
     if resp.status != 200:
         raise RuntimeError(f"LinkedIn typeaheadHits returned HTTP {resp.status}")
     rows = resp.json()
@@ -1612,14 +1628,14 @@ def linkedin_search_jobs(
     limit: int = 10,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    GLOBAL_PACER.wait("linkedin", enabled=(transport is default_http_transport))
+    GLOBAL_PACER.wait("linkedin", enabled=(transport in (default_http_transport, public_transport)))
     params = {"keywords": query, "start": "0"}
     if location:
         params["location"] = location
     url = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?" + urllib.parse.urlencode(params)
     resp = transport("GET", url, {"User-Agent": DEFAULT_UA, "Accept-Language": "en-US,en;q=0.9"}, None, 15.0, True)
     if resp.status == 429:
-        raise PublicSourceError("public_read_limited", "LinkedIn limited job search. Wait before retrying.")
+        raise PublicSourceError("public_read_limited", "LinkedIn limited job search. Wait before retrying.", delay=retry_after(resp.headers))
     if resp.status != 200:
         raise RuntimeError(f"LinkedIn jobs-guest returned HTTP {resp.status}")
     html_text = resp.text()
@@ -1669,14 +1685,14 @@ def linkedin_post_or_profile(
     is_profile = path.startswith(("/company/", "/in/", "/school/", "/showcase/"))
     if (action == "profile") != is_profile or (action == "comments" and path.startswith("/jobs/")):
         raise PublicSourceError("unsupported_filter", "Use a LinkedIn post URL for comments, a company or person URL for profiles, and posts for job details.")
-    GLOBAL_PACER.wait("linkedin", enabled=(transport is default_http_transport))
+    GLOBAL_PACER.wait("linkedin", enabled=(transport in (default_http_transport, public_transport)))
     # Job posting detail via jobs-guest
     m_job = re.search(r"linkedin\.com/jobs/view/[^/?#]*?(\d{7,})", raw)
     if m_job:
         jid = m_job.group(1)
         resp = transport("GET", f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{jid}", {"User-Agent": DEFAULT_UA}, None, 15.0, True)
         if resp.status in (429, 999):
-            raise PublicSourceError("public_read_limited", "LinkedIn limited job detail requests. Retry after the limit resets.")
+            raise PublicSourceError("public_read_limited", "LinkedIn limited job detail requests. Retry after the limit resets.", delay=retry_after(resp.headers))
         if resp.status != 200:
             raise RuntimeError(f"LinkedIn jobPosting/{jid} returned HTTP {resp.status}")
         h = resp.text()
@@ -1712,7 +1728,7 @@ def linkedin_post_or_profile(
     # Company page, /posts/, /pulse/, or /in/ via JSON-LD
     resp = transport("GET", raw, {"User-Agent": DEFAULT_UA, "Accept-Language": "en-US,en;q=0.9"}, None, 15.0, True)
     if resp.status in (429, 999):
-        raise PublicSourceError("public_read_limited", "LinkedIn limited public reads. Retry after the limit resets.")
+        raise PublicSourceError("public_read_limited", "LinkedIn limited public reads. Retry after the limit resets.", delay=retry_after(resp.headers))
     if resp.status != 200:
         raise RuntimeError(f"LinkedIn page returned HTTP {resp.status}")
     html_text = resp.text()

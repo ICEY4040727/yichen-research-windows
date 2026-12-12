@@ -43,11 +43,38 @@ The CLI emits a compact object from `to_public_dict()`. It includes `status`, `a
 
 ### When a public read fails
 
-Use `yichen-research setup PLATFORM --format markdown` to find the required links and access conditions. `public_search_limited` and `public_read_limited` require waiting for the service limit to reset. The index reader skips rate-limited search services for 15 minutes within the same process. It does not persist cooldown state between CLI runs. `public_search_unavailable` is an availability failure. `public_parse_failed` means an unusable response or conflicting identity. Only `empty_result` indicates that this query found no usable matches.
+Use `yichen-research setup PLATFORM --format markdown` to find the required links and access conditions. `public_search_limited` and `public_read_limited` require waiting for the service limit to reset. The CLI shares cooldowns between processes. Wait for the specified Retry-After delay or HTTP date. The default when absent is 15 minutes. `public_search_unavailable` is an availability failure. `public_parse_failed` means an unusable response or conflicting identity. Only `empty_result` indicates that this query found no usable matches.
 
 Keep available search hits when optional reads fail. `fresh_share_required` requires a current Xiaohongshu share link. `body_unavailable` means the candidate could not be upgraded to readable content. `metadata_only` is a limited preview. `exact_user_only` means an exact Reddit username matched while prefix search was unavailable. `public_access_required` is a limit on this access path. `unsupported_filter` indicates an unsupported combination, such as a LinkedIn job URL passed to comments.
 
-A Xiaohongshu note must match the requested ID and provide text or media. A bare note URL can trigger `fresh_share_required`. An inaccessible or empty share can trigger `share_unavailable`. Use `--tier free` for public-only work, as bare URLs can be routed to a configured paid provider in automatic mode. After a LinkedIn search or optional detail read returns HTTP 429, the same process pauses native job and company searches and optional reads for 15 minutes. Index results remain labeled. Location-filtered searches never drop that constraint.
+A Xiaohongshu note must match the requested ID and provide text or media. A bare note URL can trigger `fresh_share_required`. An inaccessible or empty share can trigger `share_unavailable`. Use `--tier free` for public-only work, as bare URLs can be routed to a configured paid provider in automatic mode. When a LinkedIn search or optional detail read returns HTTP 429, linked native searches and optional reads pause until the cooldown expires. Index results remain labeled. Location-filtered searches never drop that constraint.
+
+### Public recovery
+
+Use `--tier free` for all recovery options. Public reads and free diagnostics skip the working directory's `.env`. Only public targets and terms belong in these commands. A separate local archive requires `--tier local`.
+
+- `--explain` adds `attempts`. Each entry names the zero-based input, platform, logical route, outcome and count. A route may make multiple HTTP requests. `cooldown` skips that route, `retry_after_seconds` is the remaining delay. Keep the first failure visible. `public_login_required`, `public_timeout`, `public_identity_mismatch` and `public_quota_exhausted` describe different failures. A failed body read can still leave a usable link.
+- `index_a` and `index_b` are Exa and You.com. `--no-primary-index` skips them. The independent `anonymous_index` sends a public site query to [AnySearch without credentials](https://www.anysearch.com/docs/auth). The [keyless allowance](https://www.anysearch.com/docs/usage-and-rate-limits) is shared by client IP and can change. HTTP 402 pauses this route until the UTC daily reset or a longer server delay. No key, payment or account switch is attempted. `--no-index` disables all three general indexes. It still permits public platform tools, feeds and mirrors.
+- `--within` filters visible post titles and text locally across up to three supplied sources, with up to 30 records requested per profile or collection. Use `post:URL`, `profile:PLATFORM:HANDLE` or `collection:PLATFORM:TARGET` for the same platform. For Channels only, `article:URL` matches embedded public cards in a WeChat article. No keyword is submitted to a search engine. A card cites its parent article. Only matching posts count as results. Trends, suggestions and cards in `leads` can remain when the result count is zero.
+- `photo_posts` is the verified public image-wall subset of a Weibo account. `verified_profile` indicates a successful lookup of an indexed Weibo profile. `feed_identity` confirms only a Reddit username. `community_feed` and `feed_title` cover public RSS samples. Respect the Reddit non-commercial marker. `topic_posts` requires exact TikTok hashtag evidence. `featured_feed`, `discovery_feed`, `chart_title` and `trend_post` cover their respective feeds. A scope is never evidence of exhaustiveness.
+
+#### Import public search results
+
+For one public query, run `--plan` offline. Supply its `input` object alone to `--candidates FILE` or `--candidates -` on standard input. Keep platform, mode and query identical. Here is a minimal example for `search --query 'weibo:央视新闻' --search-type user`.
+
+```json
+{"platform":"weibo","mode":"user","query":"央视新闻","results":[{"url":"https://weibo.com/cctvxinwen","title":"央视新闻"}]}
+```
+
+A result needs a valid HTTPS object URL and public descriptive information. Optional fields are `title`, `description`, `author` and `published`. Do not include passwords, cookies, access tokens, signed links, metrics or provider payloads. Limit the file to 256 KiB and 50 entries. Keep a record of the original source separately. Imports deduplicate and validate the platform, object type and any author or community restriction. Search can optionally read up to `--read-limit` public objects (default two, maximum ten). Set it to zero to process imported search results offline. Imports always preserve their source restriction. Collections accept only a Weibo UID or a Reddit community.
+
+Use the host's independent public search or a permitted existing export. `optional_quota_sources` lists potential exporters only. TinyFish, Firecrawl, Tavily and account-based AnySearch are never invoked by the importer. Confirm access and a no-charge allowance separately. A locally present key does not establish either.
+
+#### Link history and cooldowns
+
+The default private state file is `~/.cache/yichen-research/free-v1/recovery.sqlite3`. Set `YICHEN_RESEARCH_STATE_DIR` in the process environment to place `free-v1` elsewhere. Share that directory across invocations to respect service limits. A permission or database failure yields `state_unavailable` where available, with in-process cooldowns retained.
+
+Link history is off by default. `--cache-hours 1` through `168` opts into storing and consulting eligible public links on search or collection failure. Use the option on the successful request as well as the recovery request. The key hashes the platform, exact term and mode. The store holds up to 128 sets of 50 HTTPS links, with timestamps and no titles, bodies or metrics. Query parameters are excluded except a bare YouTube video ID. Links can still reveal interests. Expired entries are ignored and pruned during history access. A shorter requested age wins. A valid empty result is not replaced by history. `historical_link` with `cached_at` is a partial, unverified lead. Reopen it before citing current facts. Recovery imports, scoped searches and history cannot update incremental cursors.
 
 ### Meta Ad Library
 

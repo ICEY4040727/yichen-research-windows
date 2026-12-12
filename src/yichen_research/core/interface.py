@@ -194,6 +194,9 @@ class NormalizedItem:
             "subreddit",
             "non_commercial_only",
             "content_scope",
+            "cached_at",
+            "chart_updated_at",
+            "search_scope",
             "source_post_url",
             "query_match",
             "parent_id",
@@ -275,6 +278,10 @@ class ResearchEnvelope:
             out["resume_offset"] = self.coverage["resume_offset"]
         if self.coverage.get("warnings"):
             out["warnings"] = list(self.coverage["warnings"])
+        if self.provider_id == "social_free":
+            for key in ("attempts", "leads"):
+                if self.coverage.get(key):
+                    out[key] = self.coverage[key]
         if self.coverage.get("incremental_stream"):
             out["incremental"] = {
                 "stream": self.coverage.get("incremental_stream"),

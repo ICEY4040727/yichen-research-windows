@@ -54,6 +54,21 @@ WeChat Channels exposes share metadata. To retrieve a Kuaishou author card, use 
 - With `ZHIHU_OPEN_TOKEN` injected, test the direct API with `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2`. It checks the [daily free allowance](https://developer.zhihu.com/docs?key=quota) before each search and counts requests within the batch. Missing or exhausted allowance blocks that search and its automatic paid fallback. Other clients share this allowance and counters may lag. A separate Zhihu CLI manages its own usage.
 - Choose `--tier local` to keep a query with the configured local adapters. Use `collection wechat:archive` for exported articles. `YICHEN_WECHAT_ARCHIVE` accepts an export directory, batch index or JSONL file. Local bridges are excluded from automatic routing by default. Use explicit local mode for private queries.
 
+## Recover from a public source outage
+
+Use `--tier free --explain` for route outcomes, counts and remaining cooldowns. The CLI can fall back to Reddit feeds, verified Weibo photo posts, matching Kuaishou captions and exact TikTok hashtags. Check each item's scope. Related trends, suggestions and embedded Channels cards are leads and do not contribute to the result count.
+
+```sh
+yichen-research --tier free search --query 'tiktok:OpenAI' --no-primary-index --explain
+yichen-research --tier free collection reddit:r/MachineLearning --no-index --explain
+yichen-research --tier free search --query 'youtube:calculus' --within profile:youtube:@3blue1brown
+yichen-research --tier free search --query 'reddit:machine learning' --plan
+```
+
+- `--no-primary-index` skips Exa and You.com, retaining [keyless AnySearch](https://www.anysearch.com/docs/usage-and-rate-limits) as a reserve. The CLI never sends an account key to the reserve. HTTP 402 pauses it until reset. `--no-index` disables all three indexes. Public platform endpoints and RSS readers may still receive the query.
+- Use up to three `--within` targets to match locally against public posts, profiles or collections. For Channels, use `--within article:URL` to check embedded cards. For a host search, fill the plan's `input.results` and supply the `input` object to `--candidates FILE` or `--candidates -`. Use `--read-limit 0` for offline imports. See the [schema and privacy rules](skills/yichen-research/references/agent-data-spec.md#public-recovery).
+- Free reads skip the current directory's `.env`. Cross-process rate limits use Retry-After when available or a default of 15 minutes. Set `YICHEN_RESEARCH_STATE_DIR` in the process environment to relocate `~/.cache/yichen-research/free-v1/` under that directory. Link history is off by default. Opt in with `--cache-hours 6` on both the successful and failed request. The range is 1–168 hours. A `historical_link` always needs fresh verification.
+
 ## Meta Ad Library
 
 Use the [web library](https://www.facebook.com/ads/library/) where accessible for current commercial ads, including US campaigns. The [API](https://www.facebook.com/ads/library/api/) covers social issue, election and political ads worldwide over seven years and all ad types delivered in the UK or EU over the past year. A US commercial campaign may be absent. Public post search cannot verify ads.

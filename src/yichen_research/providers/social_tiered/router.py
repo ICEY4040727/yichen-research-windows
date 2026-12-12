@@ -39,6 +39,7 @@ from ..social_sba.adapter import SocialBatchProvider
 # new paid retry. Configured official readers can still recover the same object.
 _NO_AUTO_CHARGE = frozenset({
     "empty_result", "unsupported_filter", "public_search_limited", "public_search_unavailable",
+    "public_quota_exhausted", "public_login_required", "public_identity_mismatch", "public_index_disabled", "public_timeout",
     "public_parse_failed", "share_unavailable", "invalid_target", "public_access_required", "public_read_limited",
 })
 
@@ -440,7 +441,10 @@ class TieredSocialProvider(ResearchProvider):
 
         warnings: List[str] = []
         for label, env in envelopes:
-            warnings.extend(env.coverage.get("warnings") or [])
+            # An empty free envelope with no remaining error has handed every target
+            # to a later tier. Its transport retries do not reduce that tier's coverage.
+            if label != "free" or env.items or env.errors:
+                warnings.extend(env.coverage.get("warnings") or [])
             items.extend(env.items)
             errors.extend(env.errors)
             if env.items:

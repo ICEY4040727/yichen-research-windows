@@ -19,6 +19,7 @@ from .core.registry import default_registry
 from .core.state import IncrementalCursorStore, aggregate_for_agent
 from .providers.social_free.catalog import PLATFORM_FUNCTION_MATRIX, paid_availability
 from .providers.social_free.http_utils import redact_secrets as _redact_secrets
+from .providers.social_free.handoff import load_candidates, plan
 from .providers.social_sba.client import SocialBatchError
 
 
@@ -132,6 +133,14 @@ def build_parser() -> argparse.ArgumentParser:
     shared_opts.add_argument("--state-file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     shared_opts.add_argument("--stream", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 
+    for group in (parser, shared_opts):
+        group.add_argument("--no-index", "--no-public-index", action="store_true", default=argparse.SUPPRESS,
+                           help="Free tier only. Disable all built-in public indexes")
+        group.add_argument("--no-primary-index", action="store_true", default=argparse.SUPPRESS,
+                           help="Free tier only. Disable the two primary indexes, keeping the anonymous fallback")
+        group.add_argument("--explain", action="store_true", default=argparse.SUPPRESS,
+                           help="Free tier only. Show attempted routes, results and rate limits")
+
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_setup = sub.add_parser("setup", parents=[shared_opts], help="Show offline public sources, limits and official prerequisites")
@@ -206,12 +215,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch.add_argument("--platform", default=None)
     p_srch.add_argument("--search-type", default="content", choices=["content", "user", "topic", "company", "ads"])
     p_srch.add_argument("--read-limit", type=int, default=2, help="Optional public body reads per query, 0 to 10")
+    p_srch.add_argument("--within", action="append", metavar="TYPE:TARGET",
+                        help="Filter 1–3 post:, profile: or collection: sources. Use article: for embedded Channels leads")
     p_srch.add_argument("--location", default="", help="Optional location filter (e.g. LinkedIn jobs)")
     p_srch.add_argument("--region", default=None, help="Country for official ad searches")
     p_srch.add_argument("--limit", type=int, default=20)
     p_srch.add_argument("--sort", default="relevance", choices=["relevance", "latest", "popular"])
     p_srch.add_argument("--no-wait", action="store_true")
     p_srch.add_argument("--idempotency-key", default=None)
+
+    for command in (p_srch, p_coll):
+        command.add_argument("--plan", action="store_true", help="Offline site query and import schema for one free search")
+        command.add_argument("--candidates", metavar="FILE", help="Use supplied public search JSON instead of indexes (- for stdin)")
+        command.add_argument("--cache-hours", type=int, default=0, help="Opt in to historical public links on failure, 1–168 hours")
 
     for command in (p_posts, p_prof, p_comm, p_srch):
         command.add_argument("--max-credits", type=int, help="Reject paid work above this credit ceiling")
@@ -252,6 +268,35 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise SocialBatchError(f"Conflicting options: --provider {args.provider} and --tier {args.tier}.",
                                        status_code=400, code="tier_conflict")
             args.tier = forced
+        cache_hours = getattr(args, "cache_hours", 0)
+        within = getattr(args, "within", None)
+        supplied = getattr(args, "candidates", None)
+        offline_plan = getattr(args, "plan", False)
+        no_index = getattr(args, "no_index", False)
+        no_primary_index = getattr(args, "no_primary_index", False)
+        explain = getattr(args, "explain", False)
+        if (cache_hours or supplied is not None or offline_plan or no_index or no_primary_index or explain or within) and (
+                args.tier != "free" or args.command not in
+                {"search", "collection", "doctor", "posts", "profiles", "comments", "preview", "hot"}):
+            raise ValueError("Recovery options require --tier free on a read or doctor command.")
+        if within and (offline_plan or supplied is not None or cache_hours or args.state_file or len(args.query) != 1
+                       or args.sort != "relevance" or args.search_type != "content" or args.location or args.region):
+            raise ValueError("Use --within with one public content query and no location, plan, import, history or cursor.")
+        if not 0 <= cache_hours <= 168:
+            raise ValueError("cache-hours must be between 0 and 168.")
+        if cache_hours and (getattr(args, "location", "") or getattr(args, "region", None)
+                            or getattr(args, "sort", "relevance") != "relevance"
+                            or getattr(args, "feed_kind", "all") != "all" or args.state_file):
+            raise ValueError("History requires default filters and cannot advance an incremental cursor.")
+        if offline_plan or supplied is not None:
+            if ((offline_plan and supplied is not None) or cache_hours or args.state_file
+                    or getattr(args, "sort", "relevance") != "relevance"):
+                raise ValueError("Use one recovery mode with default sort order and no history or cursor.")
+            schema = plan(args)
+            if offline_plan:
+                _emit(schema)
+                return 0
+            candidates = load_candidates(supplied, schema["input"])
         if not 0 <= getattr(args, "read_limit", 0) <= 10:
             raise ValueError("read-limit must be between 0 and 10.")
         if getattr(args, "limit", 1) < 1 or getattr(args, "offset", 0) < 0:
@@ -267,7 +312,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 _emit(guide)
             return 0
-        _autoload_dotenv()
+        if args.tier != "free" or args.command not in {
+                "search", "collection", "posts", "profiles", "comments", "preview", "hot", "doctor"}:
+            _autoload_dotenv()
         if args.command == "matrix":
             matrix = PLATFORM_FUNCTION_MATRIX
             if args.live:
@@ -304,6 +351,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         reg = default_registry(base_url=args.base_url, include_local=False)
 
         reg.get("social_sba").receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state")
+
+        if args.tier == "free" and (explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
+            free = reg.get("social_free")
+            free.within = within or []
+            free.no_index = bool(no_index or within)
+            free.no_primary_index = no_primary_index
+            free.explain = explain
+            free.cache_hours = cache_hours
+            if supplied is not None:
+                free.candidates = candidates
 
         if args.command == "doctor":
             rep = run_doctor(reg, live=bool(args.live), tier=args.tier)

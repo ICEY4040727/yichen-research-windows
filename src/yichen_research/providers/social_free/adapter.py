@@ -21,9 +21,12 @@ from .catalog import (
     parse_target_with_platform,
 )
 from .discovery import (
-    GLOBAL_MIRROR_POOL, MirrorHealthPool, PublicSourceError, discover_platform_links, label_query_match, query_term,
+    GLOBAL_MIRROR_POOL, MirrorHealthPool, PublicSourceError, classify, discover_platform_links,
+    is_deep_platform_content_url, label_query_match, public_transport, query_term, record,
 )
 from .enrichment import OPTIONAL_ERRORS, native_caption
+from .http_utils import PRIVATE_TEXT
+from .recovery import Result, reddit_feed, reddit_user_feed, scoped_posts, subreddit_query, tiktok_tag_posts
 from .hot import HOT_SUPPORTED_PLATFORMS, fetch_hot
 from .http_utils import CmdRunner, HttpTransport, default_cmd_runner, default_http_transport, redact_secrets
 from .platforms_cn import (
@@ -40,6 +43,7 @@ from .platforms_cn import (
     wechat_collection,
     wechat_post,
     weibo_comments,
+    weibo_photo_posts,
     weibo_post,
     weibo_profile,
     weibo_search,
@@ -91,9 +95,15 @@ class SocialFreeProvider(ResearchProvider):
         transport: HttpTransport = default_http_transport,
         cmd_runner: CmdRunner = default_cmd_runner,
     ) -> None:
-        self.transport = transport
+        self.transport = public_transport if transport is default_http_transport else transport
         self.cmd_runner = cmd_runner
         self.discovery_pool = GLOBAL_MIRROR_POOL if transport is default_http_transport else MirrorHealthPool()
+        self.no_index = False
+        self.no_primary_index = False
+        self.explain = False
+        self.cache_hours = 0
+        self.candidates: Optional[List[dict]] = None
+        self.within: List[str] = []
 
     def capabilities(self, refresh: bool = False) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -138,13 +148,21 @@ class SocialFreeProvider(ResearchProvider):
         errors: List[Dict[str, Any]] = []
 
         warnings: List[str] = []
-        for raw_q in queries:
+        traces: List[dict] = []
+        leads: List[NormalizedItem] = []
+        for index, raw_q in enumerate(queries):
+            attempts: List[dict] = []
+            options.update(_attempts=attempts, _leads=leads)
             if isinstance(raw_q, dict):
                 plat = normalize_platform(raw_q.get("platform") or default_platform)
                 qtext = str(raw_q.get("query") or "").strip()
             else:
                 plat, qtext = parse_target_with_platform(str(raw_q), default_platform=default_platform)
 
+            if PRIVATE_TEXT.search(urllib.parse.unquote(qtext)):
+                errors.append({"platform": plat, "code": "invalid_query",
+                               "message": "Remove sensitive parameters before public search."})
+                continue
             if not plat:
                 errors.append({"query": str(raw_q), "code": "missing_platform", "message": "Specify platform via 'platform:keyword' or --platform."})
                 continue
@@ -168,7 +186,9 @@ class SocialFreeProvider(ResearchProvider):
                                "message": f"No public {search_type} search for {plat}. See yichen-research setup {plat} --format markdown."})
                 continue
             try:
-                items, raw, _meta = self._search_one(plat, qtext, limit=limit, search_type=search_type, options=options)
+                items, raw, _meta = self._with_history(
+                    plat, qtext, search_type, options,
+                    lambda: self._search_one(plat, qtext, limit=limit, search_type=search_type, options=options))
                 if not items:
                     errors.append({"platform": plat, "query": qtext, "code": "empty_result", "message": "No public search results."})
                     continue
@@ -176,9 +196,19 @@ class SocialFreeProvider(ResearchProvider):
                 if plat == "reddit":
                     for item in items:
                         item.extra["non_commercial_only"] = True
-                if search_type in {"content", "article", "posts", "jobs"}:
-                    warnings.extend(self._read_public_bodies(plat, items, int(options.get("read_limit", 2))))
-                if _meta.get("backend") == "public_discovery":
+                if _meta.get("backend") == "history":
+                    all_items.extend(items)
+                    continue
+                native_readers = {"wechat", "wechat_channels", "zhihu", "xiaohongshu", "linkedin"}
+                # Keep non-CLI callers' legacy read budget unless explicitly requested.
+                index_read = _meta.get("backend") == "public_discovery" and (
+                    plat in {"weibo", "reddit"} or self.candidates is not None or "read_limit" in options)
+                if index_read and search_type in {"user", "profile", "account"} and plat == "weibo":
+                    warnings.extend(self._read_weibo_profiles(items, int(options.get("read_limit", 2)), attempts))
+                if (search_type in {"content", "article", "posts", "jobs"} and _meta.get("backend") != "within"
+                        and (plat in native_readers or index_read or _meta.get("backend") == "reddit_feed")):
+                    warnings.extend(self._read_public_bodies(plat, items, int(options.get("read_limit", 2)), attempts))
+                if _meta.get("backend") in {"public_discovery", "reddit_feed", "scoped_feed", "tag_posts"}:
                     term = query_term(plat, qtext, search_type)
                     if term:
                         for item in items:
@@ -186,6 +216,7 @@ class SocialFreeProvider(ResearchProvider):
                         items.sort(key=lambda it: it.extra.get("query_match") == "unverified")
                         if all(it.extra.get("query_match") == "unverified" for it in items):
                             warnings.append("query_match_unconfirmed")
+                self._remember(plat, qtext, search_type, items, options)
                 all_items.extend(items)
                 raw_blobs.append(raw)
             except Exception as exc:
@@ -198,8 +229,12 @@ class SocialFreeProvider(ResearchProvider):
                     }
                 )
 
-        incomplete = any(w in {"public_read_limited", "body_unavailable", "fresh_share_required",
-                               "exact_user_only", "query_match_unconfirmed"}
+            finally:
+                self._report(traces, attempts, options, index, plat, warnings)
+
+        incomplete = any(w in {"public_read_limited", "body_unavailable", "profile_unavailable", "fresh_share_required",
+                               "exact_user_only", "query_match_unconfirmed", "feed_only", "exact_topic_only",
+                               "scoped_feed_only", "within_only", "historical_links_only", "supplied_links_only"}
                          for w in warnings)
         status = "completed" if all_items and not errors and not incomplete else ("partial" if all_items else "failed")
         return ResearchEnvelope(
@@ -210,6 +245,7 @@ class SocialFreeProvider(ResearchProvider):
             items=all_items,
             coverage={
                 "total_queries": len(queries),
+                "attempts": traces, "leads": [item.to_public_dict() for item in leads[:20]],
                 "warnings": list(dict.fromkeys(warnings)),
                 "returned_items": len(all_items),
             },
@@ -218,8 +254,29 @@ class SocialFreeProvider(ResearchProvider):
             errors=errors,
         )
 
-    def _read_public_bodies(self, plat: str, items: List[NormalizedItem], read_limit: int) -> List[str]:
-        if plat not in {"wechat", "wechat_channels", "zhihu", "xiaohongshu", "linkedin"}:
+    def _read_weibo_profiles(self, items: List[NormalizedItem], read_limit: int, attempts: List[dict]) -> List[str]:
+        warnings = []
+        for i, hit in enumerate(items[:max(0, min(10, read_limit))]):
+            url = hit.canonical_url or ""
+            if hit.item_type != "search_hit" or not is_deep_platform_content_url(url, "weibo", "user"):
+                continue
+            try:
+                profiles, _, _ = self._try_source("weibo_web", "profile", lambda: weibo_profile(
+                    url, transport=self.transport), attempts)
+                if profiles and profiles[0].item_id:
+                    profile = profiles[0]
+                    profile.extra["content_scope"] = "verified_profile"
+                    items[i] = profile
+            except PublicSourceError as exc:
+                warnings.append("profile_unavailable")
+                if exc.code in {"public_read_limited", "public_search_limited", "public_login_required"}:
+                    break
+        return warnings
+
+    def _read_public_bodies(self, plat: str, items: List[NormalizedItem], read_limit: int,
+                            attempts: Optional[List[dict]] = None) -> List[str]:
+        if plat not in {"wechat", "wechat_channels", "zhihu", "xiaohongshu", "linkedin",
+                        "weibo", "reddit", "tiktok", "douyin", "kuaishou", "threads", "instagram", "facebook", "x"}:
             return []
         warnings = []
         candidates = [i for i in items[:max(0, min(10, read_limit))]
@@ -227,19 +284,28 @@ class SocialFreeProvider(ResearchProvider):
         for hit in candidates:
             hit.extra.setdefault("content_scope", "snippet")
         if candidates and plat == "linkedin" and self.discovery_pool.limited("linkedin_public"):
+            record(attempts, "body", "cooldown", wait=self.discovery_pool.remaining("linkedin_public"))
             return ["public_read_limited"]
         for hit in candidates:
             url = hit.canonical_url or ""
             if plat == "xiaohongshu" and "xsec_token" not in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query):
                 warnings.append("fresh_share_required")
+                record(attempts, "body", "fresh_share_required")
                 continue
             try:
                 body, _, _ = self._fetch_one("post", plat, url, options={"limit": 1})
                 if (not body or body[0].item_type != "post" or not body[0].text
                         or body[0].extra.get("content_scope") == "snippet"):
                     warnings.append("body_unavailable")
+                    record(attempts, "body", "body_unavailable")
                     continue
                 item = body[0]
+                if (item.platform != plat or (hit.item_id and item.item_id and hit.item_id != item.item_id)):
+                    warnings.append("body_unavailable")
+                    record(attempts, "body", "public_identity_mismatch")
+                    continue
+                record(attempts, "body", "ok", 1)
+                hit.item_id = item.item_id or hit.item_id
                 hit.text = item.text
                 hit.title = item.title or hit.title
                 hit.author_name = item.author_name or hit.author_name
@@ -248,9 +314,11 @@ class SocialFreeProvider(ResearchProvider):
                 hit.metrics.update({key: val for key, val in item.metrics.items() if val is not None})
                 hit.approx_metrics.update(item.approx_metrics)
             except OPTIONAL_ERRORS as exc:
+                failure = classify(exc)
+                record(attempts, "body", failure.code, wait=failure.delay or 0)
                 if isinstance(exc, PublicSourceError) and exc.code == "public_read_limited":
                     if plat == "linkedin":
-                        self.discovery_pool.mark_limited("linkedin_public")
+                        self.discovery_pool.mark_limited("linkedin_public", exc.delay)
                     warnings.append(exc.code)
                     break
                 warnings.append("body_unavailable")
@@ -262,13 +330,19 @@ class SocialFreeProvider(ResearchProvider):
             if not targets:
                 raise ValueError(f"hot requires a platform (supported: {', '.join(HOT_SUPPORTED_PLATFORMS)})")
             plat = normalize_platform(targets[0])
-            return fetch_hot(
+            steps: List[dict] = []
+            result = fetch_hot(
                 plat,
                 limit=int(options.get("limit", 30)),
                 board=str(options.get("board", "all")),
                 region=str(options.get("region", "US")),
-                transport=self.transport,
+                transport=self.transport, attempts=steps,
             )
+            if self.explain or options.get("explain"):
+                if not steps:
+                    record(steps, "hot", result.errors[0]["code"] if result.errors else result.status, len(result.items))
+                result.coverage["attempts"] = [dict(step, input=0, platform=plat) for step in steps]
+            return result
 
         default_platform = normalize_platform(options.get("platform"))
         warnings: List[str] = []
@@ -276,7 +350,10 @@ class SocialFreeProvider(ResearchProvider):
         raw_blobs: List[Any] = []
         errors: List[Dict[str, Any]] = []
 
-        for target in targets:
+        traces: List[dict] = []
+        for index, target in enumerate(targets):
+            attempts: List[dict] = []
+            options.update(_attempts=attempts)
             plat, val = parse_target_with_platform(target, default_platform=default_platform)
             if not plat:
                 errors.append({"target": target, "code": "invalid_target", "message": "Unsupported or mismatched platform target."})
@@ -289,10 +366,18 @@ class SocialFreeProvider(ResearchProvider):
                 continue
             try:
                 if plat == "kuaishou" and act == "collection" and not re.fullmatch(
-                    r"(?:brilliant|https?://(?:www\.)?kuaishou\.com/brilliant/?)", val, re.I
+                    r"(?:brilliant|discover|https?://(?:www\.)?kuaishou\.com/brilliant/?)", val, re.I
                 ):
-                    raise PublicSourceError("unsupported_filter", "Only collection kuaishou:brilliant is available. Author collections are unavailable.")
-                items, raw, meta = self._fetch_one(act, plat, val, options=options)
+                    raise PublicSourceError("unsupported_filter", "Use collection kuaishou:brilliant or kuaishou:discover. No author collections.")
+                if act == "collection":
+                    items, raw, meta = self._with_history(
+                        plat, val, act, options, lambda: self._fetch_one(act, plat, val, options=options))
+                    if items and meta.get("backend") != "history":
+                        self._remember(plat, val, act, items, options)
+                else:
+                    items, raw, meta = self._fetch_one(act, plat, val, options=options)
+                if not attempts:
+                    record(attempts, "direct", "ok" if items else "empty_result", len(items))
                 limit = max(1, int(options.get("limit", 20)))
                 if act == "comments":
                     items = [it for it in items if it.item_type == "comment" and (it.text or it.title or it.extra.get("image_urls"))][:limit]
@@ -329,7 +414,11 @@ class SocialFreeProvider(ResearchProvider):
                 raw_blobs.append(raw)
             except Exception as exc:
                 code = exc.code if isinstance(exc, PublicSourceError) else "fetch_failed"
+                if not attempts:
+                    record(attempts, "direct", code, wait=getattr(exc, "delay", None) or 0)
                 errors.append({"platform": plat, "target": target, "code": code, "message": redact_secrets(exc)})
+            finally:
+                self._report(traces, attempts, options, index, plat, warnings)
 
         status = "partial" if all_items else "failed"
         if all_items and not errors and not warnings:
@@ -341,7 +430,7 @@ class SocialFreeProvider(ResearchProvider):
             status=status,
             items=all_items,
             coverage={
-                "total_targets": len(targets),
+                "total_targets": len(targets), "attempts": traces,
                 "warnings": list(dict.fromkeys(warnings)),
                 "completed_targets": len(targets) - len(errors),
                 "failed_targets": len(errors),
@@ -352,103 +441,355 @@ class SocialFreeProvider(ResearchProvider):
             errors=errors,
         )
 
-    def _discover(self, platform: str, query: str, *, search_type: str, limit: int
-                  ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        return discover_platform_links(platform, query, search_type=search_type, limit=limit,
-                                       transport=self.transport, mirror_pool=self.discovery_pool)
+    def _report(self, traces: List[dict], steps: List[dict], options: dict, index: int,
+                platform: str, warnings: List[str]) -> None:
+        if self.explain or options.get("explain"):
+            traces.extend(dict(step, input=index, platform=platform) for step in steps)
+        for step in steps:
+            code = step.get("outcome", "")
+            if code.startswith("public_") and code != "public_index_disabled" and code not in warnings:
+                warnings.append(code)
+        if self.discovery_pool.state and self.discovery_pool.state.degraded:
+            warnings.append("state_unavailable")
 
-    def _search_one(
-        self,
-        platform: str,
-        query: str,
-        *,
-        limit: int,
-        search_type: str,
-        options: Dict[str, Any],
-    ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        if platform == "bilibili":
-            st = "bili_user" if search_type in {"user", "account", "profile"} else "video"
-            return bilibili_search(query, search_type=st, limit=limit, transport=self.transport)
-        if platform == "weibo":
-            if search_type in {"user", "account", "profile"}:
-                return self._discover("weibo", query, search_type="user", limit=limit)
+    def _history_hours(self, options: dict) -> int:
+        if (self.candidates is not None or self.within or options.get("within") or options.get("location") or options.get("region")
+                or options.get("feed_kind", "all") != "all" or options.get("sort", "relevance") != "relevance"):
+            return 0
+        return int(options.get("cache_hours", self.cache_hours))
+
+    def _remember(self, platform: str, query: str, mode: str, items: List[NormalizedItem], options: dict) -> None:
+        state = self.discovery_pool.state
+        hours = self._history_hours(options)
+        if state and hours:
+            state.remember(platform, query, mode, items, hours)
+
+    def _with_spare(self, options: dict, fetch: Any) -> Result:
+        options.pop("_spare", None)
+        primary = None
+        try:
+            result = fetch()
+            if result[0] and any(it.extra.get("query_match") != "unverified" for it in result[0]):
+                return result
+        except PublicSourceError as exc:
+            primary = exc
+            result = ([], {}, {})
+        if options.get("_spare"):
+            platform, query, mode, limit = options["_spare"]
             try:
-                return weibo_search(query, limit=limit, transport=self.transport)
-            except Exception:
-                return self._discover("weibo", query, search_type=search_type, limit=limit)
-        if platform == "youtube":
-            try:
-                return youtube_search(query, limit=limit, cmd_runner=self.cmd_runner)
-            except Exception:
-                return self._discover("youtube", query, search_type=search_type, limit=limit)
-        if platform == "reddit":
-            if search_type in {"user", "account", "profile"}:
-                return reddit_users(query, exact=False, limit=limit, transport=self.transport)
-            try:
-                return reddit_search_or_collection(query, limit=limit, transport=self.transport)
-            except Exception:
-                return self._discover("reddit", query, search_type=search_type, limit=limit)
-        if platform == "x":
-            try:
-                return x_search_nitter_rss(query, limit=limit, transport=self.transport, mirror_pool=self.discovery_pool)
+                items, raw, meta = discover_platform_links(
+                    platform, query, search_type=mode, limit=limit, transport=self.transport,
+                    mirror_pool=self.discovery_pool, attempts=options["_attempts"], spare=True)
+                if items and (not result[0] or any(it.extra.get("query_match") != "unverified" for it in items)):
+                    if mode == "collection":
+                        for item in items:
+                            item.extra["content_scope"] = "indexed_links"
+                            if platform == "reddit":
+                                item.extra["non_commercial_only"] = True
+                        meta.setdefault("warnings", []).append("indexed_links_only")
+                    if primary:
+                        meta.setdefault("warnings", []).append(primary.code)
+                    return items, raw, meta
+                if primary and primary.code == "public_index_disabled":
+                    primary = None
             except PublicSourceError as exc:
-                if exc.code != "public_search_limited":
-                    raise
+                if primary and primary.code == "public_index_disabled":
+                    primary = exc
+                elif result[0]:
+                    result[2].setdefault("warnings", []).append(exc.code)
+        if primary:
+            raise primary
+        return result
+
+    def _with_history(self, platform: str, query: str, mode: str, options: dict, fetch: Any) -> Result:
+        try:
+            return self._with_spare(options, fetch)
+        except OPTIONAL_ERRORS as exc:
+            primary = classify(exc)
+            hours = self._history_hours(options)
+            state = self.discovery_pool.state
+            if not state or not hours or primary.code not in {
+                    "public_timeout", "public_search_limited", "public_read_limited", "public_quota_exhausted",
+                    "public_parse_failed", "public_search_unavailable", "public_index_disabled"}:
+                raise
+            links = state.recover(platform, query, mode, int(options.get("limit", 20)), hours)
+            record(options["_attempts"], "history", "stale" if links else "empty_result", len(links))
+            if not links:
+                raise
+            return links, {}, {"backend": "history", "warnings": [primary.code, "historical_links_only"]}
+
+    def _try_source(self, key: str, route: str, call: Any, steps: List[dict]) -> Result:
+        wait = self.discovery_pool.remaining(key)
+        if wait:
+            record(steps, route, "cooldown", wait=wait)
+            code = "public_read_limited" if key == "linkedin_public" else "public_search_limited"
+            raise PublicSourceError(code, "Previous rate limit has not expired.", delay=wait)
+        try:
+            result = call()
+        except OPTIONAL_ERRORS as exc:
+            failure = classify(exc)
+            if key != "x_search" and failure.code in {"public_search_limited", "public_read_limited"}:
+                self.discovery_pool.mark_limited(key, failure.delay)
+            record(steps, route, failure.code, wait=self.discovery_pool.remaining(key))
+            raise failure from None
+        count = len(result[0])
+        record(steps, route, "ok" if count else "empty_result", count)
+        return result
+
+    def _discover(self, platform: str, query: str, *, search_type: str, limit: int,
+                  options: dict) -> Result:
+        disabled = self.no_index or options.get("no_index", False)
+        if not disabled and self.candidates is None:
+            options["_spare"] = (platform, query, search_type, limit)
+        items, raw, meta = discover_platform_links(
+            platform, query, search_type=search_type, limit=limit,
+            transport=self.transport, mirror_pool=self.discovery_pool, attempts=options["_attempts"],
+            candidates=self.candidates, disabled=disabled or self.no_primary_index or options.get("no_primary_index", False))
+        if self.candidates is not None:
+            meta.setdefault("warnings", []).append("supplied_links_only")
+        return items, raw, meta
+
+    def _reddit_user(self, query: str, limit: int, options: dict, *, exact: bool) -> Result:
+        steps = options["_attempts"]
+        try:
+            return self._try_source("reddit_archive", "archive", lambda: reddit_users(
+                query, exact=exact, include_posts=exact and options.get("include_posts", True),
+                limit=limit, transport=self.transport), steps)
+        except PublicSourceError as exc:
+            # Rate-limited account lookups stop immediately. A timeout can still
+            # be answered partially by an independently validated public username feed.
+            if exc.code != "public_timeout":
+                raise
+            try:
+                result = self._try_source("reddit_feed", "rss_identity", lambda: reddit_user_feed(
+                    query, transport=self.transport), steps)
+            except PublicSourceError:
+                raise exc from None
+            result[2]["warnings"].append(exc.code)
+            return result
+
+    def _reddit(self, query: str, limit: int, options: dict, *, collection: bool) -> Result:
+        sub, term = subreddit_query(query)
+        if collection and not sub:
+            raise PublicSourceError("invalid_target", "Use collection reddit:r/Community.")
+        steps = options["_attempts"]
+        failures: List[PublicSourceError] = []
+        scoped = (f"r/{sub} " + term).strip() if sub else query
+        mode = "collection" if collection else "content"
+        if self.candidates is None:
+            sources = []
+            if sub or query.startswith(("https://", "http://")):
+                sources.append(("reddit_archive", "archive", lambda: reddit_search_or_collection(
+                    scoped, limit=limit, transport=self.transport)))
+            if not term.startswith(("https://", "http://")):
+                sources.append(("reddit_feed", "rss", lambda: reddit_feed(
+                    scoped, limit=limit, transport=self.transport, collection=collection)))
+            for key, role, call in sources:
                 try:
-                    hits, raw, meta = self._discover("x", query, search_type=search_type, limit=limit)
-                except PublicSourceError:
-                    raise exc from None
-                if not hits:
-                    raise
-                meta.setdefault("warnings", []).append(exc.code)
-                return hits, raw, meta
-            except OPTIONAL_ERRORS:
-                return self._discover("x", query, search_type=search_type, limit=limit)
-        if platform == "linkedin":
-            if search_type in {"user", "account", "profile", "posts", "article"}:
-                return self._discover("linkedin", query, search_type=search_type, limit=limit)
-            location = str(options.get("location") or "")
-            if not self.discovery_pool.limited("linkedin_public"):
-                try:
-                    if search_type == "company":
-                        return linkedin_typeahead_companies(query, limit=limit, transport=self.transport)
-                    return linkedin_search_jobs(query, location=location, limit=limit, transport=self.transport)
+                    result = self._try_source(key, role, call, steps)
+                    if result[0]:
+                        if failures:
+                            result[2].setdefault("warnings", []).extend(e.code for e in failures)
+                        return result
                 except PublicSourceError as exc:
-                    if exc.code != "public_read_limited":
-                        raise
-                    self.discovery_pool.mark_limited("linkedin_public")
-                except OPTIONAL_ERRORS:
-                    if location:
-                        raise
-            if location:
-                # An index search cannot preserve the requested job location.
-                raise PublicSourceError("public_read_limited", "LinkedIn limited job search. Wait before retrying.")
-            mode = "company" if search_type == "company" else "jobs"
-            hits, raw, meta = self._discover("linkedin", query, search_type=mode, limit=limit)
-            if self.discovery_pool.limited("linkedin_public"):
-                meta.setdefault("warnings", []).append("public_read_limited")
-            return hits, raw, meta
-        if platform == "tiktok":
-            if search_type in {"user", "account", "profile", "topic", "tag", "hashtag"}:
-                mode = "topic" if search_type in {"topic", "tag", "hashtag"} else "user"
-                return tiktok_search_user_or_topic(query, mode=mode, limit=limit, transport=self.transport)
-            return self._discover("tiktok", query, search_type=search_type, limit=limit)
-        if platform == "zhihu":
-            if search_type in {"topic", "suggest"}:
-                return zhihu_suggest(query, limit=limit, transport=self.transport)
-            return self._discover("zhihu", query, search_type=search_type, limit=limit)
-        if platform == "xiaohongshu" and search_type == "topic":
-            trends = fetch_hot(platform, limit=100, transport=self.transport)
-            matches = [it for it in trends.items if query.casefold() in (it.title or "").casefold()][:limit]
-            if matches:
-                for item in matches:
-                    item.extra["content_scope"] = "trend_match"
-                return matches, {"examined": len(trends.items)}, {"backend": "rednote_trend_match"}
-        if platform in {"xiaohongshu", "wechat", "douyin", "kuaishou", "instagram", "facebook", "threads", "wechat_channels"}:
-            return self._discover(platform, query, search_type=search_type, limit=limit)
-        raise RuntimeError(
-            f"Platform '{platform}' is not supported for search in Tier-1."
-        )
+                    failures.append(exc)
+        try:
+            items, raw, meta = self._discover("reddit", scoped, search_type=mode, limit=limit, options=options)
+        except PublicSourceError as exc:
+            if failures and exc.code == "public_index_disabled":
+                raise failures[0] from None
+            raise
+        if sub:
+            items = [it for it in items if urllib.parse.urlparse(it.canonical_url or "").path.lower().startswith(
+                f"/r/{sub.lower()}/comments/")]
+        if collection:
+            for item in items:
+                item.extra.update(content_scope="indexed_links", non_commercial_only=True)
+            meta.setdefault("warnings", []).append("indexed_links_only")
+        meta.setdefault("warnings", []).extend(e.code for e in failures)
+        return items, raw, meta
+
+    def _within(self, platform: str, query: str, limit: int, options: dict) -> Result:
+        """Filter only items returned from explicit sources. Never send the term to a search service."""
+        from .discovery import _content_identity, _term_position
+
+        anchors = options.get("within") or self.within
+        if not isinstance(anchors, list) or not 1 <= len(anchors) <= 3:
+            raise PublicSourceError("unsupported_filter", "Provide one to three scoped sources.")
+        validated = []
+        for anchor in anchors:
+            action, _, target = anchor.partition(":")
+            plat, value = parse_target_with_platform(
+                target, default_platform="wechat" if action == "article" else platform)
+            if (action == "article" and platform == "wechat_channels" and plat == "wechat"
+                    and value.startswith(("https://mp.weixin.qq.com/", "http://mp.weixin.qq.com/"))
+                    and is_deep_platform_content_url(value, "wechat")):
+                value = "https:" + value.split(":", 1)[1]
+                if (action, value) not in validated:
+                    validated.append((action, value))
+                continue
+            if (action not in {"post", "profile", "collection"} or not value or platform != plat
+                    or not self.can_handle_free(platform, action)):
+                raise PublicSourceError("unsupported_filter", "Use a same-platform public post, profile or native collection.")
+            if (action, target) not in validated:
+                validated.append((action, target))
+        steps = options["_attempts"]
+        hits: List[NormalizedItem] = []
+        seen = set()
+        warnings = ["within_only"]
+        term = query_term(platform, query, "content")
+        failures = []
+        for act, target in validated:
+            if act == "article":
+                before = len(options["_leads"])
+                article = self.fetch("post", [target], platform="wechat", no_index=True, cache_hours=0)
+                if article.errors:
+                    failures.extend(e["code"] for e in article.errors)
+                for parent in article.items:
+                    for card in parent.extra.get("embedded_channels_cards", []):
+                        if len(options["_leads"]) - before >= limit:
+                            break
+                        text, author = card.get("description"), card.get("author")
+                        if not any(_term_position(s or "", term) >= 0 for s in (text, author)):
+                            continue
+                        url = urllib.parse.urlsplit(target)
+                        public_params = [(k, v) for k, v in urllib.parse.parse_qsl(url.query)
+                                         if k in {"__biz", "mid", "idx", "sn"}]
+                        ref = urllib.parse.urlunsplit(("https", "mp.weixin.qq.com", url.path,
+                                                       urllib.parse.urlencode(public_params), ""))
+                        options["_leads"].append(NormalizedItem(
+                            "social", "social_free", platform, "embedded_card", ref,
+                            title=author, text=text, author_name=author,
+                            extra={"content_scope": "embedded_card", "query_match": "literal", "search_scope": "article"}))
+                count = len(options["_leads"]) - before
+                outcome = article.errors[0]["code"] if article.errors else "matched" if count else "empty_result"
+                record(steps, "within_article", outcome, count)
+                continue
+            source = self.fetch(act, [target], platform=platform, no_index=True, cache_hours=0,
+                                limit=30, include_posts=True, explain=True)
+            if source.errors:
+                failures.extend(e.get("code", "fetch_failed") for e in source.errors)
+            before = len(hits)
+            for row in source.items:
+                if (row.item_type != "post" or row.platform != platform
+                        or detect_platform_from_url(row.canonical_url or "") != platform
+                        or not any(_term_position(s or "", term) >= 0 for s in (row.title, row.text))):
+                    continue
+                key = _content_identity(row.canonical_url or "", platform)
+                if key in seen:
+                    continue
+                seen.add(key)
+                row.extra.update(search_scope=act, query_match="literal")
+                hits.append(row)
+                if len(hits) == limit:
+                    break
+            outcome = "ok" if len(hits) > before else "empty_result"
+            record(steps, "within_" + act, source.errors[0]["code"] if source.errors else outcome,
+                   len(hits) - before)
+            if len(hits) >= limit:
+                break
+        if failures and not hits:
+            raise PublicSourceError(failures[0], "Could not read all requested public sources.")
+        return hits, {"sources": len(validated)}, {"backend": "within", "warnings": warnings + failures}
+
+    def _search_one(self, platform: str, query: str, *, limit: int, search_type: str,
+                    options: Dict[str, Any]) -> Result:
+        user = search_type in {"user", "account", "profile"}
+        mode = "user" if user else search_type
+        steps = options["_attempts"]
+        if platform == "linkedin" and mode == "content":
+            mode = "jobs"
+        if options.get("within") or self.within:
+            if search_type != "content" or options.get("location") or self.candidates is not None:
+                raise PublicSourceError("unsupported_filter", "Scoped search only matches public post text.")
+            return self._within(platform, query, limit, options)
+        if self.candidates is not None:
+            return self._discover(platform, query, search_type=mode, limit=limit, options=options)
+
+        def attempt(key: str, route: str, fn: Any, *args: Any, **kwargs: Any) -> Result:
+            return self._try_source(key, route, lambda: fn(*args, **kwargs), steps)
+
+        primary = None
+        try:
+            result = None
+            if platform == "bilibili":
+                result = attempt("bilibili", "native", bilibili_search, query,
+                                 search_type="bili_user" if user else "video", limit=limit, transport=self.transport)
+            elif platform == "weibo" and user and (query.startswith("@") or query.isdigit()):
+                result = attempt("weibo_web", "profile", weibo_profile, query, transport=self.transport)
+                result[2]["warnings"] = ["exact_user_only"]
+            elif platform == "weibo" and not user:
+                result = attempt("weibo_h5", "native", weibo_search, query, limit=limit, transport=self.transport)
+            elif platform == "youtube":
+                result = attempt("youtube", "native", youtube_search, query, limit=limit, cmd_runner=self.cmd_runner)
+            elif platform == "reddit":
+                if user:
+                    return self._reddit_user(query, limit, options, exact=False)
+                return self._reddit(query, limit, options, collection=False)
+            elif platform == "x":
+                result = attempt("x_search", "rss", x_search_nitter_rss, query, limit=limit,
+                                 transport=self.transport, mirror_pool=self.discovery_pool)
+            elif platform == "linkedin" and mode in {"company", "jobs"}:
+                if mode == "company":
+                    result = attempt("linkedin_public", "company", linkedin_typeahead_companies, query,
+                                     limit=limit, transport=self.transport)
+                else:
+                    result = attempt("linkedin_public", "jobs", linkedin_search_jobs, query,
+                                     location=str(options.get("location") or ""), limit=limit, transport=self.transport)
+            elif platform == "tiktok" and mode in {"user", "topic", "tag", "hashtag"}:
+                return attempt("tikwm", mode, tiktok_search_user_or_topic, query,
+                               mode="user" if user else "topic", limit=limit, transport=self.transport)
+            elif platform == "zhihu" and mode in {"topic", "suggest"}:
+                return attempt("zhihu_suggest", "suggest", zhihu_suggest, query, limit=limit, transport=self.transport)
+            elif platform == "xiaohongshu" and mode == "topic":
+                trends = fetch_hot(platform, limit=100, transport=self.transport)
+                matches = [it for it in trends.items if query.casefold() in (it.title or "").casefold()][:limit]
+                record(steps, "hot", "ok" if matches else "empty_result", len(matches))
+                if matches:
+                    for item in matches:
+                        item.extra["content_scope"] = "trend_match"
+                    return matches, {"examined": len(trends.items)}, {"backend": "rednote_trend_match"}
+            if result is not None and (result[0] or options.get("location")):
+                return result
+        except PublicSourceError as exc:
+            if (options.get("location") or platform == "reddit" or (platform == "tiktok" and mode != "content")
+                    or (platform == "zhihu" and mode != "content")):
+                raise
+            primary = exc
+
+        try:
+            indexed = self._discover(platform, query, search_type=mode, limit=limit, options=options)
+            if primary:
+                indexed[2].setdefault("warnings", []).append(primary.code)
+            if indexed[0] and any(i.extra.get("query_match") != "unverified" for i in indexed[0]):
+                return indexed
+        except PublicSourceError as exc:
+            indexed = None
+            if primary is None:
+                primary = exc
+        if mode == "content":
+            try:
+                if platform == "tiktok":
+                    result = attempt("tikwm", "topic_posts", tiktok_tag_posts, query,
+                                     limit=limit, transport=self.transport)
+                else:
+                    posts = scoped_posts(platform, query, limit=limit, read_limit=int(options.get("read_limit", 2)),
+                                         transport=self.transport, attempts=steps, leads=options["_leads"])
+                    result = posts, {}, {"backend": "scoped_feed", "warnings": ["scoped_feed_only"]}
+                if result[0]:
+                    if primary:
+                        result[2]["warnings"].append(primary.code)
+                    return result
+            except OPTIONAL_ERRORS as exc:
+                if not isinstance(exc, PublicSourceError):
+                    record(steps, "scoped_feed", classify(exc).code)
+                if primary is None or primary.code == "public_index_disabled":
+                    primary = classify(exc)
+        if indexed and indexed[0]:
+            return indexed
+        if primary:
+            raise primary
+        return indexed or ([], {}, {})
 
     def _fetch_one(
         self,
@@ -519,7 +860,7 @@ class SocialFreeProvider(ResearchProvider):
             if platform == "bilibili":
                 return bilibili_profile(value, include_posts=include_posts, limit=limit, transport=self.transport)
             if platform == "weibo":
-                return weibo_profile(value, transport=self.transport)
+                return weibo_profile(value, transport=self.transport, include_posts=include_posts, limit=limit)
             if platform == "zhihu":
                 return zhihu_profile(value, include_posts=include_posts, limit=limit, transport=self.transport)
             if platform == "xiaohongshu":
@@ -530,7 +871,7 @@ class SocialFreeProvider(ResearchProvider):
                 return youtube_profile(value, include_posts=include_posts, limit=limit,
                                        feed_kind=str(options.get("feed_kind", "all")), transport=self.transport)
             if platform == "reddit":
-                return reddit_users(value, include_posts=include_posts, limit=limit, transport=self.transport)
+                return self._reddit_user(value, limit, options, exact=True)
             if platform == "x":
                 return x_profile(value, include_posts=include_posts, limit=limit, transport=self.transport)
             if platform == "tiktok":
@@ -583,39 +924,57 @@ class SocialFreeProvider(ResearchProvider):
                 if not match:
                     raise ValueError("Weibo collection requires a numeric author ID or profile URL.")
                 uid = match.group(1)
-                hits, raw, meta = self._discover("weibo", uid, search_type="collection", limit=limit)
+                failure = None
+                if self.candidates is None:
+                    try:
+                        result = self._try_source("weibo_web", "photo_posts", lambda: weibo_photo_posts(
+                            uid, limit=limit, transport=self.transport), options["_attempts"])
+                        if result[0]:
+                            return result
+                    except PublicSourceError as exc:
+                        failure = exc
+                try:
+                    hits, raw, meta = self._discover("weibo", uid, search_type="collection", limit=limit, options=options)
+                except PublicSourceError:
+                    if failure:
+                        raise failure from None
+                    raise
+                if failure:
+                    meta.setdefault("warnings", []).append(failure.code)
                 posts = []
                 for hit in hits:
                     path = urllib.parse.urlparse(hit.canonical_url or "").path
                     if re.fullmatch(rf"/{uid}/(?!profile/?$|home/?$)[A-Za-z0-9]{{7,14}}/?", path):
                         hit.extra["content_scope"] = "indexed_links"
                         posts.append(hit)
+                meta.setdefault("warnings", []).append("indexed_links_only")
                 return posts[:limit], raw, meta
             if platform == "wechat":
                 return wechat_collection(value, limit=limit, transport=self.transport)
             if platform == "zhihu":
                 return zhihu_collection_or_post(value, limit=limit, transport=self.transport)
             if platform == "kuaishou":
-                return kuaishou_collection(limit=limit, transport=self.transport)
+                steps = options.get("_attempts", [])
+                def feed(discover: bool) -> Result:
+                    return self._try_source("kuaishou", "discovery_feed" if discover else "featured_feed",
+                                            lambda: kuaishou_collection(discovery=discover, limit=limit,
+                                                                         transport=self.transport), steps)
+                if value.lower() == "discover":
+                    return feed(True)
+                try:
+                    result = feed(False)
+                    if result[0]:
+                        return result
+                except PublicSourceError as exc:
+                    if exc.code in {"public_read_limited", "public_search_limited", "public_login_required"}:
+                        raise
+                result = feed(True)
+                result[2]["warnings"] = ["discovery_feed_only"]
+                return result
             if platform == "youtube":
                 return youtube_profile_or_collection(value, limit=limit, feed_kind=str(options.get("feed_kind", "all")), transport=self.transport)
             if platform == "reddit":
-                try:
-                    return reddit_search_or_collection(value, limit=limit, transport=self.transport)
-                except OPTIONAL_ERRORS:
-                    match = re.fullmatch(r"(?:https?://(?:www\.)?reddit\.com/)?r/([A-Za-z0-9_]+)/?", value, flags=re.I)
-                    if not match:
-                        raise
-                    slug = "r/" + match.group(1)
-                    links, raw, meta = self._discover("reddit", slug, search_type="collection",
-                                                               limit=limit)
-                    links = [it for it in links if urllib.parse.urlparse(it.canonical_url or "").path.lower().startswith(
-                        f"/{slug.lower()}/comments/")]
-                    if not links:
-                        raise
-                    for item in links:
-                        item.extra.update(content_scope="indexed_links", non_commercial_only=True)
-                    return links, raw, {**meta, "warnings": ["indexed_links_only"]}
+                return self._reddit(value, limit, options, collection=True)
             if platform == "x":
                 return x_list_collection(value, limit=limit, transport=self.transport)
             if platform == "xiaohongshu":

@@ -1,18 +1,16 @@
-# yichen-research-skill 0.4.1 · 2026-12-12
-
-- 先看 `README.zh-CN.md` 和 `skills/yichen-research/references/access-guide.md`。社媒覆盖 16 个平台，其他独立插件仍为预留。
-- `yichen-research setup meta --format markdown` 列广告和专业账户的不同要求。换平台名可单查，省略则列全部。静态说明不读取密钥。
-- 修改配置说明时编辑 `src/yichen_research/core/access.py`。按 provider-contract.md 重新生成 access-guide.md，两者需逐字一致。
-- `yichen-research --tier free doctor --live` 各平台抽测一项。部分、失败或只有索引时退出码为 2。96 项声明含重复预览，不能据此宣称全量成功。
-- 本轮候选版本含复测的 80 个独立操作有 79 项曾取到数据，含 13 项仅索引。抖音匿名单条仍受限，未计入已授权的官方文案。
-- 关键词索引按可见文字排序。query_match_unconfirmed 表示本组均待核。没有看到原词不代表平台不存在相关内容。限流后避免反复请求。
-- 0.4.1 对小红书公开分享核对目标编号与正文或媒体。仅有裸链接时提示 fresh_share_required。X 搜索镜像和 LinkedIn 搜索或补读遇 429 时，在同一进程内暂停相关请求 15 分钟。异进程不共享冷却。
-- 同帖的 Facebook 公开评论复测曾从 4 条变为空，页面缺少评论数据。Reddit 社区与 LinkedIn 职位都曾回退为索引。上面的 79 项是多轮样本覆盖，不能视为单轮可用率。
-- 视频号支持新旧分享响应，TikTok 支持嵌套用户。快手可从同一作者的作品链接取作者卡。Reddit 归档仅限非商业，精确回退标为部分结果。
-- 修正榜单热度与播放量混算、社交计数、错配链接、评论类型和主页条数。X 转发返回原帖时单列来源。24 小时榜和同名备用榜须检查更新时间。
-- Meta 广告库需核验真实身份与所在地。无真实所在地选项时暂停。10/2332002 表示权限不足。普通在投广告优先查公开网页。
-- 官方层上轮曾取到 YouTube、抖音、知乎和 Threads 样本。Threads 搜索和主页需分别核实审核范围。Reddit 官方客户端已清空。无须为例行调研重新注册。
-- 需要官方层时用密钥管理器注入说明列出的变量。知乎直连先检查日额度，不足或不明即跳过。授权和额度不以工具存在为准。
-- 仅允许免费时显式使用 `--tier free`。配置付费密钥后 auto 可能提交任务。报价、单次上限和未结批次恢复见 README。不要为复验重投已结算任务。
-- 回归用 `python3 -IB scripts/test_offline.py`，当前 214 项通过，测试解释器联网尝试为零。用 `python3 -IB scripts/package_skill.py work/build-1/yichen-research` 输出到新目录。
-- 统一同步器安装四端。发布后从私有 main 回读重建，比对四端命令、文件清单和哈希。实测记录只保存在工作目录。
+# yichen-research-skill 0.5.0 · 2026-12-12
+- 先看 README.zh-CN.md，安装说明见 skills/yichen-research/references/access-guide.md。现有 16 个社媒平台，其他独立插件仍为预留。
+- 复验用 yichen-research --tier free doctor --live --explain。每平台抽一项，部分、仅索引或失败时退出 2。完整矩阵用 yichen-research matrix 查看。96 个动作包含 16 个复用详情读取的预览。
+- 仅免费时显式选 --tier free。免费命令跳过工作目录 .env。配置密钥后 auto 可能提交任务。不得用付费层补齐免费层验收。
+- --no-primary-index 停用 Exa、You.com，保留匿名 AnySearch。--no-index 再关闭后者。平台和 RSS 仍可接收关键词。遵守来源冷却时间，状态按来源跨进程保存。
+- --plan 离线生成计划。--candidates - 接收 input 对象，--read-limit 0 禁止补读。--within 限 1 至 3 个目标，视频号可查公开文章嵌卡。--cache-hours 自选 1 至 168，历史链接只供复核。
+- 12 日晚安装版两轮各跑 96 个动作。关闭两主索引，80 个独立操作中 61 有样本、7 部分或有限、5 仅索引、7 无结果。三索引全关时分别 60、7、0、13。均不代表默认可用率。
+- 原先 16 个受公共搜索限流的动作，关主索引后 6 个拿到样本或有限资料，4 个仅索引。搜索摘要、历史链接、未核关键词、建议和卡片线索都要与实时正文分开。
+- 31 项故障及范围检查通过，其中 8 项模拟指定路径故障。另 20 项扩展和拒绝检查通过。验收文件仅保留在工作目录，默认轮次须等上游 Retry-After 到期后单列。
+- 抖音匿名单条仍可能无详情。微博照片墙、快手推荐、TikTok 标签和 Reddit RSS 仅覆盖局部。Reddit 仅限非商业。Facebook 公开评论在同一链接多次读取结果有波动。
+- 小红书核对作品编号与正文或媒体。遇 fresh_share_required 则获取新的有效公开分享，不记录临时参数。LinkedIn 职位列表和补读分别查限流。
+- yichen-research setup meta --format markdown 列出广告库和专业账户条件。广告库核实真实身份和所在地，缺选项就暂停。10/2332002 表示权限不足。普通在投广告优先查公开网页。
+- 官方层曾取到 YouTube、抖音、知乎和 Threads 样本。Threads 搜索和主页需分别核实审核范围，知乎先核日额度。Reddit 官方客户端已清空，不为例行调研重建。
+- 修改配置说明时编辑 src/yichen_research/core/access.py，按 provider-contract.md 重新生成 access-guide.md。授权与额度不能从工具是否存在推断。
+- 离线回归用 python3 -IB scripts/test_offline.py，254 项通过，测试解释器联网尝试为零。用 python3 -IB scripts/package_skill.py work/build-1/yichen-research 输出到新目录。
+- 用 yichen-agent-sync 一次同步四端。仅推既有私有 main，回读提交和文件树，远端重建后比对各端命令、清单及哈希。

@@ -28,8 +28,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
-from .discovery import GLOBAL_PACER, PublicSourceError, channels_share_id
+from .discovery import GLOBAL_PACER, PublicSourceError, channels_share_id, is_deep_platform_content_url, public_transport
 from .enrichment import OPTIONAL_ERRORS, _caption_text
+from .free_state import retry_after
 from .http_utils import (
     DEFAULT_UA,
     MOBILE_UA,
@@ -607,7 +608,7 @@ def bilibili_profile(
         return items, payload, {"backend": "bilibili_card"}
     uploads: Dict[str, NormalizedItem] = {}
     warnings = []
-    if transport is default_http_transport:
+    if transport in (default_http_transport, public_transport):
         try:
             buvid3, buvid4, img_key, sub_key = _bili_anon_ctx(transport)
             sp_headers = {"User-Agent": DEFAULT_UA, "Referer": f"https://space.bilibili.com/{mid}"}
@@ -723,16 +724,40 @@ def _weibo_visitor_cookie(transport: HttpTransport) -> str:
 
 def _weibo_parse_id(url_or_id: str) -> str:
     raw = url_or_id.strip()
-    m_layer = re.search(r"layerid=(\d+)", raw)
-    if m_layer:
-        return m_layer.group(1)
-    m_path = re.search(r"(?:weibo\.com/\d+/|m\.weibo\.cn/(?:detail|status)/)([0-9A-Za-z]+)", raw)
-    if m_path:
-        token = m_path.group(1)
-        return token if token.isdigit() else weibo_bid_to_mid(token)
-    if raw.isdigit():
+    if raw.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlsplit(raw)
+        match = re.fullmatch(r"/(?:(?:2/)?detail|status|\d+)/([0-9a-zA-Z]+)/?", parsed.path)
+        if match:
+            raw = match.group(1)
+        else:
+            ids = urllib.parse.parse_qs(parsed.query).get("layerid", [])
+            if len(ids) == 1 and ids[0].isdigit():
+                raw = ids[0]
+    if re.fullmatch(r"[0-9]{1,24}", raw):
         return raw
-    return weibo_bid_to_mid(raw) if re.fullmatch(r"[0-9A-Za-z]{8,12}", raw) else raw
+    if re.fullmatch(r"[0-9A-Za-z]{7,14}", raw) and raw.lower() not in {"profile", "detail", "status"}:
+        return weibo_bid_to_mid(raw)
+    raise PublicSourceError("invalid_target", "Expected a Weibo post ID or detail link.")
+
+
+def _weibo_json(resp: Any) -> Dict[str, Any]:
+    if (resp.status in {401, 403} or urllib.parse.urlsplit(resp.url).hostname in
+            {"passport.weibo.com", "passport.weibo.cn", "login.sina.com.cn"} or
+            re.search(r"<title[^>]*>\s*(?:登录|微博登录|sign in)", resp.text()[:4096], re.I)):
+        raise PublicSourceError("public_login_required", "Weibo requires sign-in for this public request.")
+    if resp.status == 429:
+        raise PublicSourceError("public_read_limited", "Weibo public requests are rate limited.", delay=retry_after(resp.headers))
+    if resp.status != 200:
+        raise PublicSourceError("public_search_unavailable", f"Weibo returned HTTP {resp.status}.")
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict) or payload.get("ok") in {0, "0"}:
+        raise PublicSourceError("public_parse_failed", "Weibo returned no usable data.")
+    if payload.get("ok") in {-100, "-100"}:
+        raise PublicSourceError("public_login_required", "Weibo requires sign-in for this public request.")
+    return payload
 
 
 def weibo_search(
@@ -748,12 +773,10 @@ def weibo_search(
     if cookie:
         headers["Cookie"] = cookie
     resp = transport("GET", url, headers, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"Weibo m.weibo search returned HTTP {resp.status}")
-    payload = resp.json()
-    if payload.get("ok") == -100:
-        raise RuntimeError("Weibo anonymous visitor gate hit (ok=-100)")
-    cards = (payload.get("data") or {}).get("cards") or []
+    payload = _weibo_json(resp)
+    if not isinstance(payload.get("data"), dict) or not isinstance(payload["data"].get("cards"), list):
+        raise PublicSourceError("public_parse_failed", "Weibo returned no cards list.")
+    cards = payload["data"]["cards"]
     items: List[NormalizedItem] = []
     for card in cards:
         group = card.get("card_group") if isinstance(card.get("card_group"), list) else [card]
@@ -801,16 +824,28 @@ def weibo_post(
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     mid = _weibo_parse_id(url_or_id)
-    cookie = _weibo_visitor_cookie(transport)
+    return _weibo_detail(url_or_id, mid, transport, _weibo_visitor_cookie(transport))
+
+
+def _weibo_detail(url_or_id: str, mid: str, transport: HttpTransport, visitor: str
+                  ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     headers = {"Referer": "https://weibo.com/", "Accept": "application/json"}
-    if cookie:
-        headers["Cookie"] = cookie
+    if visitor:
+        headers["Cookie"] = visitor
     resp = transport("GET", f"https://weibo.com/ajax/statuses/show?id={urllib.parse.quote(mid)}", headers, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"Weibo statuses/show returned HTTP {resp.status}")
-    payload = resp.json()
-    if payload.get("ok") == -100:
-        raise RuntimeError("Weibo anonymous gate hit (ok=-100)")
+    payload = _weibo_json(resp)
+    real_mid = str(payload.get("idstr") or payload.get("id") or "")
+    bid = str(payload.get("mblogid") or "")
+    if not real_mid.isdigit():
+        raise PublicSourceError("public_parse_failed", "No post identity in Weibo response.")
+    if real_mid != mid and not (bid and bid.isalnum() and not bid.isdigit() and
+                                urllib.parse.urlsplit(url_or_id).path.rstrip("/").split("/")[-1] == bid):
+        raise PublicSourceError("public_identity_mismatch", "Weibo returned a different post.")
+    named = re.fullmatch(r"/(\d{3,24})/[0-9A-Za-z]+/?", urllib.parse.urlsplit(url_or_id).path)
+    author = payload.get("user") or {}
+    returned_uid = str(author.get("idstr") or author.get("id") or "")
+    if named and returned_uid and returned_uid != named[1]:
+        raise PublicSourceError("public_identity_mismatch", "Weibo returned a different author.")
     text_raw = payload.get("text_raw") or strip_html(payload.get("text"))
     with suppress(*OPTIONAL_ERRORS):
         if payload.get("isLongText") and payload.get("mblogid"):
@@ -830,7 +865,6 @@ def weibo_post(
                 except ValueError:
                     pass
     user = payload.get("user") or {}
-    real_mid = str(payload.get("idstr") or payload.get("id") or mid)
     metrics, approx, missing = extract_metrics(
         {
             "likes": payload.get("attitudes_count"),
@@ -859,6 +893,8 @@ def weibo_post(
             if pinfo.get("video"):
                 live_photo_urls.append(str(pinfo["video"]))
 
+    if not clean_text(text_raw) and not (video_url or image_urls or live_photo_urls):
+        raise PublicSourceError("public_parse_failed", "No visible content for this Weibo post.")
     extra_wb: Dict[str, Any] = {"region_name": payload.get("region_name"), "mblogid": payload.get("mblogid")}
     if video_url:
         extra_wb["video_url"] = video_url
@@ -899,12 +935,10 @@ def weibo_comments(
         headers["Cookie"] = cookie
     url = f"https://weibo.com/ajax/statuses/buildComments?is_reload=1&id={urllib.parse.quote(mid)}&is_show_bulletin=2&count={min(limit, 20)}&fetch_level=0"
     resp = transport("GET", url, headers, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"Weibo buildComments returned HTTP {resp.status}")
-    payload = resp.json()
-    if payload.get("ok") == -100:
-        raise RuntimeError("Weibo anonymous gate hit (ok=-100)")
-    rows = payload.get("data") or []
+    payload = _weibo_json(resp)
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        raise PublicSourceError("public_parse_failed", "Weibo returned no comment list.")
     items: List[NormalizedItem] = []
     for row in rows[:limit]:
         user = row.get("user") or {}
@@ -940,24 +974,79 @@ def weibo_comments(
     return items, payload, {"backend": "weibo_ajax_buildComments"}
 
 
+def weibo_photo_posts(uid: str, *, limit: int, transport: HttpTransport,
+                       visitor: Optional[str] = None) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    """Bound the read count and verify each public post. A media wall is a subset of a timeline."""
+    if not re.fullmatch(r"[0-9]{3,24}", uid):
+        raise PublicSourceError("invalid_target", "Expected a numeric Weibo author.")
+    if visitor is None:
+        visitor = _weibo_visitor_cookie(transport)
+    headers = {"Referer": "https://weibo.com/", "Accept": "application/json"}
+    if visitor:
+        headers["Cookie"] = visitor
+    resp = transport("GET", f"https://weibo.com/ajax/profile/getImageWall?uid={uid}&sinceid=0",
+                     headers, None, 12.0, False)
+    entries = (_weibo_json(resp).get("data") or {}).get("list")
+    if not isinstance(entries, list):
+        raise PublicSourceError("public_parse_failed", "Invalid public media list.")
+    mids = list(dict.fromkeys(str(row["mid"]) for row in entries if isinstance(row, dict)
+                              and row.get("is_paid") in (False, 0, "0")
+                              and re.fullmatch(r"[0-9]{12,24}", str(row.get("mid") or ""))))
+    posts: List[NormalizedItem] = []
+    warnings = ["photo_posts_only"]
+    for mid in mids[:5]:
+        GLOBAL_PACER.wait("weibo", enabled=transport in (default_http_transport, public_transport))
+        try:
+            result, _, _ = _weibo_detail(mid, mid, transport, visitor)
+        except OPTIONAL_ERRORS as exc:
+            if isinstance(exc, PublicSourceError) and exc.code in {"public_read_limited", "public_login_required"}:
+                if not posts:
+                    raise
+                warnings.append(exc.code)
+                break
+            warnings.append("body_unavailable")
+            continue
+        post = result[0]
+        if post.item_id != mid or post.author_id != uid:
+            warnings.append("public_identity_mismatch")
+            continue
+        post.extra["content_scope"] = "photo_posts"
+        posts.append(post)
+        if len(posts) >= limit:
+            break
+    return posts, {"distinct_media_posts": len(mids)}, {"backend": "photo_posts", "warnings": warnings}
+
+
 def weibo_profile(
     target: str,
     *,
+    include_posts: bool = False,
+    limit: int = 5,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    m = re.search(r"(\d{6,})", target)
-    if not m:
-        raise ValueError(f"Weibo profile requires numeric uid or /u/<uid> URL, got {target!r}")
-    uid = m.group(1)
+    m = re.fullmatch(r"(?:https?://(?:www\.|m\.)?weibo\.(?:cn|com)/)?(?:u/)?([0-9]{3,24})/?", target)
+    uid = m[1] if m else ""
+    handle = ""
+    if not uid:
+        url = target if target.startswith(("https://", "http://")) else "https://weibo.com/" + target.lstrip("@")
+        if not is_deep_platform_content_url(url, "weibo", "user"):
+            raise PublicSourceError("invalid_target", "Expected a public Weibo UID or custom profile link.")
+        handle = urllib.parse.urlsplit(url).path.strip("/")
+    param = "uid=" + uid if uid else "custom=" + urllib.parse.quote(handle)
     cookie = _weibo_visitor_cookie(transport)
     headers = {"Referer": "https://weibo.com/", "Accept": "application/json"}
     if cookie:
         headers["Cookie"] = cookie
-    resp = transport("GET", f"https://weibo.com/ajax/profile/info?uid={uid}", headers, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"Weibo profile/info returned HTTP {resp.status}")
-    payload = resp.json()
+    resp = transport("GET", f"https://weibo.com/ajax/profile/info?{param}", headers, None, 15.0, True)
+    payload = _weibo_json(resp)
     user = (payload.get("data") or {}).get("user") or {}
+    returned = str(user.get("idstr") or user.get("id") or "")
+    if (uid and returned and uid != returned) or (handle and (
+            not returned.isdigit() or str(user.get("domain") or "").casefold() != handle.casefold())):
+        raise PublicSourceError("public_identity_mismatch", "Weibo returned a different profile.")
+    uid = uid or returned
+    if not user.get("screen_name"):
+        raise PublicSourceError("public_parse_failed", "No public Weibo profile name.")
     metrics, approx, missing = extract_metrics(
         {
             "followers": user.get("followers_count"),
@@ -976,6 +1065,7 @@ def weibo_profile(
         text=clean_text(user.get("description")),
         author_name=clean_text(user.get("screen_name")),
         author_id=uid,
+        author_handle=clean_text(user.get("domain")),
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
@@ -985,6 +1075,13 @@ def weibo_profile(
             "location": user.get("location"),
         },
     )
+    if include_posts and returned and item.metrics.get("posts") != 0:
+        try:
+            posts, _, meta = weibo_photo_posts(uid, limit=limit, transport=transport, visitor=cookie)
+            if posts:
+                return [item] + posts, payload, meta
+        except OPTIONAL_ERRORS:
+            pass
     return [item], payload, {"backend": "weibo_ajax_profile_info"}
 
 
@@ -1178,7 +1275,7 @@ def zhihu_profile(
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    GLOBAL_PACER.wait("zhihu", enabled=(transport is default_http_transport))
+    GLOBAL_PACER.wait("zhihu", enabled=(transport in (default_http_transport, public_transport)))
     token = target.strip().rstrip("/")
     m = re.search(r"zhihu\.com/people/([^/?#]+)", token)
     if m:
@@ -1270,7 +1367,7 @@ def zhihu_suggest(
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     """Zero-login Zhihu autocomplete topic/question suggestions for topic research."""
-    GLOBAL_PACER.wait("zhihu", enabled=(transport is default_http_transport))
+    GLOBAL_PACER.wait("zhihu", enabled=(transport in (default_http_transport, public_transport)))
     url = f"https://api.zhihu.com/search/suggest?q={urllib.parse.quote(query)}"
     resp = transport("GET", url, {"Accept": "application/json"}, None, 10.0, True)
     if resp.status != 200:
@@ -1349,7 +1446,7 @@ def zhihu_collection_or_post(
     limit: int = 10,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    GLOBAL_PACER.wait("zhihu", enabled=(transport is default_http_transport))
+    GLOBAL_PACER.wait("zhihu", enabled=(transport in (default_http_transport, public_transport)))
     raw = url_or_slug.strip()
 
     # Match the requested entity, never the first unrelated recommendation on the page.
@@ -2218,6 +2315,7 @@ def kuaishou_post(
 
 def kuaishou_collection(
     *,
+    discovery: bool = False,
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
@@ -2234,6 +2332,15 @@ def kuaishou_collection(
             ),
         }
     ).encode("utf-8")
+    if discovery:
+        gql = json.dumps({
+            "operationName": "brilliantTypeDataQuery",
+            "variables": {"hotChannelId": "00", "page": "brilliant", "pcursor": ""},
+            "query": ("query brilliantTypeDataQuery($pcursor: String, $hotChannelId: String, $page: String) { "
+                      "brilliantTypeData(pcursor: $pcursor, hotChannelId: $hotChannelId, page: $page) { "
+                      "result pcursor feeds { type author { id name } photo { "
+                      "... on PhotoEntity { id caption likeCount viewCount } } } } }"),
+        }).encode("utf-8")
     resp = transport(
         "POST",
         "https://www.kuaishou.com/graphql",
@@ -2245,7 +2352,12 @@ def kuaishou_collection(
     if resp.status != 200:
         raise RuntimeError(f"Kuaishou brilliantData returned HTTP {resp.status}")
     payload = resp.json()
-    feeds = (((payload.get("data") or {}).get("brilliantData") or {}).get("feeds")) or []
+    operation = "brilliantTypeData" if discovery else "brilliantData"
+    data = (payload.get("data") or {}).get(operation) or {}
+    if discovery and (data.get("result") != 1 or not isinstance(data.get("feeds"), list)):
+        raise PublicSourceError("public_parse_failed", "Discovery feed unavailable.")
+    feeds = data.get("feeds") or []
+    seen = set()
     items: List[NormalizedItem] = []
     if payload.get("errors") and not feeds:
         raise RuntimeError("Kuaishou rejected the public collection query.")
@@ -2257,6 +2369,9 @@ def kuaishou_collection(
             continue
         author = feed.get("author") or {}
         pid = str(photo.get("id") or "")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", pid) or pid in seen:
+            continue
+        seen.add(pid)
         metrics, approx, missing = extract_metrics(
             {"views": photo.get("viewCount"), "likes": photo.get("likeCount")}
         )
@@ -2277,4 +2392,7 @@ def kuaishou_collection(
                 missing_fields=missing,
             )
         )
-    return items, payload, {"backend": "kuaishou_graphql_brilliantData"}
+    if discovery:
+        for item in items:
+            item.extra["content_scope"] = "discovery_feed"
+    return items, payload, {"backend": "kuaishou_graphql_" + operation}

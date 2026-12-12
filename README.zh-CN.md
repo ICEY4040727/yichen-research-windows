@@ -52,6 +52,23 @@ yichen-research --tier free search --query 'wechat_channels:腾讯' --read-limit
 - 通过密钥管理器注入 `ZHIHU_OPEN_TOKEN` 后，可用 `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2` 验证。直连知乎搜索前会查询[每日限免额度](https://developer.zhihu.com/docs?key=quota)。额度不足或无法确认时跳过该次搜索，并阻止该查询自动转付费。同一批次会在本地扣减可用次数。额度在账户内共享，其他进程可能同时消费，平台计数可能延迟。使用独立的知乎 CLI 时，按该工具的规则检查额度。
 - `--tier local` 可读取已配置的本地工具或公众号导出。用 `collection wechat:archive` 读文章归档，可用 `YICHEN_WECHAT_ARCHIVE` 指定目录、索引或 JSONL。默认不把本地扩展加入自动模式。私有检索请明确选择本地层，防止失败后把查询发送到外部。
 
+## 搜索中断时怎样补查
+
+显式指定 `--tier free`。加 `--explain` 可见本次尝试、结果条数和剩余等待时间。公开搜索先尝试适用的原生来源和索引。Reddit 可用社区或关键词 RSS，微博可核对照片墙原帖，快手可筛选精选和发现页，TikTok 可匹配完整标签。查看每条 `extra.content_scope`，区分局部样本、标题、正文和作者资料。趋势、建议和视频号内嵌卡片只列在 `leads`，不计入结果条数。
+
+```sh
+yichen-research --tier free search --query 'tiktok:OpenAI' --no-primary-index --explain
+yichen-research --tier free collection reddit:r/MachineLearning --no-index --explain
+yichen-research --tier free search --query 'zhihu:人工智能' --within collection:zhihu:daily
+yichen-research --tier free search --query 'weibo:央视新闻' --search-type user --plan
+printf '%s\n' '{"platform":"weibo","mode":"user","query":"央视新闻","results":[{"url":"https://weibo.com/cctvxinwen","title":"央视新闻"}]}' | yichen-research --tier free search --query 'weibo:央视新闻' --search-type user --candidates - --read-limit 0
+```
+
+- `--no-primary-index` 停用 Exa 和 You.com，保留 [AnySearch 免密钥入口](https://www.anysearch.com/docs/usage-and-rate-limits)。仅用匿名额度，不发送账户密钥。遇到 402 等待每日重置。要关闭三家索引，用 `--no-index`。平台和公开 RSS 仍可能接收关键词。需要限定检索词只在本地匹配时，提供一至三个 `--within` 目标。支持 `post:`、`profile:`、`collection:`。视频号用 `article:` 加公开文章链接。
+- `--plan` 离线生成检索式。可把独立工具查到的公开网址、标题和摘要填进 `input.results`。仅传 `input` 对象，用 `--candidates 文件名` 或 `--candidates -` 导入，保持平台、模式和关键词一致。上例只在本地筛选。把补读上限改为 1 即可尝试核对主页。工具不会自动调用需要密钥的导出服务。
+- 限流按来源跨进程生效。有 `Retry-After` 时遵守该时间，缺省 15 分钟。免费读取跳过工作目录的 `.env`。默认状态文件在 `~/.cache/yichen-research/free-v1/recovery.sqlite3`，可在进程环境设置 `YICHEN_RESEARCH_STATE_DIR` 指定上级目录。
+- 历史链接默认关闭。成功和故障两次查询都要加 `--cache-hours 6` 才能使用过去六小时的合格链接。可设 1 至 168 小时。仅存查询摘要值、时间和公开链接。链接本身可能透露兴趣。标有 `historical_link` 的结果只供复核，不能当作实时数据。详见[输入和返回字段](skills/yichen-research/references/agent-data-spec.md#public-recovery)。
+
 ## Meta 广告资料库
 
 查美国等市场当前在投的商业广告，网络可达时优先用[广告资料库网页版](https://www.facebook.com/ads/library/)。[官方 API](https://www.facebook.com/ads/library/api/)覆盖近七年全球社会议题、选举与政治广告，以及近一年在英国或欧盟投放的各类广告。美国普通商业广告可能查不全。免费层的普通帖子搜索不能当作广告检索。

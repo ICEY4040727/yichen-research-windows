@@ -260,6 +260,14 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
 
     for warning in envelope.coverage.get("warnings", []):
         lines.append(f"- {warning}")
+    for step in envelope.coverage.get("attempts", []):
+        wait = f" · retry in {step['retry_after_seconds']}s" if step.get("retry_after_seconds") else ""
+        lines.append(f"- [{step['platform']}] {step['route']} · {step['outcome']} · {step['count']}{wait}")
+    if envelope.coverage.get("leads"):
+        lines.append("\n## Related leads (excluded from results)")
+        for lead in envelope.coverage["leads"]:
+            detail = " · ".join(dict.fromkeys(x for x in (lead.get("title"), lead.get("text")) if x))
+            lines.append(f"- [{lead['platform']}] {detail[:400]} · {lead.get('canonical_url', '')}")
     shown = envelope.items if max_items is None else envelope.items[:max_items]
     for idx, item in enumerate(shown, 1):
         head = item.title or (item.text[:80] if item.text else item.canonical_url or item.item_id or "item")
@@ -276,6 +284,10 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
             meta_bits.append(f"url: {item.canonical_url}")
         if item.extra.get("content_scope"):
             meta_bits.append(f"scope: {item.extra['content_scope']}")
+        if item.extra.get("search_scope"):
+            meta_bits.append(f"within {item.extra['search_scope']}")
+        if item.extra.get("cached_at"):
+            meta_bits.append(f"historical link · {item.extra['cached_at']}")
         if item.extra.get("query_match"):
             meta_bits.append(f"query_match={item.extra['query_match']}")
         if item.extra.get("source_post_url"):

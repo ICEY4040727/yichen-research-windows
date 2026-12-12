@@ -61,8 +61,14 @@ _ALLOWED_OUTBOUND_HOST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Never submit an accidental credential as a search term or include it in a public import.
+PRIVATE_TEXT = re.compile(
+    r"(?i)(?:\bbearer\s+\S+|\bbasic\s+[a-z0-9+/]{8,}={0,2}|"
+    r"\b(?:password|token|api[_-]?key|cookie|secret|xsec_token|access_token|client_secret|"
+    r"authorization|signature|chksm|sessionid)\s*[:=])"
+)
 _SECRET_QUERY_RE = re.compile(
-    r"((?:[?&]|^)(?:key|api_key|apikey|access_token|token|client_secret|secret|auth|sig|signature)=)([^&\s\"']+)",
+    r"((?:[?&]|^)(?:key|api_key|apikey|access_token|token|xsec_token|chksm|client_secret|secret|auth|sig|signature)=)([^&\s\"']+)",
     re.IGNORECASE,
 )
 _SECRET_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
@@ -96,6 +102,9 @@ def sanitize_public_target(value: Any) -> str:
     raw = str(value or "").strip()
     if not raw:
         return ""
+    qualified = re.fullmatch(r"([\w-]+:)(https?://.+)", raw, re.I)
+    if qualified:
+        return qualified[1] + safe_url_for_log(qualified[2])
     if raw.lower().startswith(("http://", "https://")):
         return safe_url_for_log(raw)
     return redact_secrets(raw)
@@ -176,7 +185,8 @@ def validate_public_url(
             raise ValueError(f"Blocked numeric host: {host!r}")
 
     if enforce_allowlist:
-        if is_literal_ip or not _ALLOWED_OUTBOUND_HOST_RE.search(host):
+        if is_literal_ip or (host not in {"redlib.hbubli.cc", "api.anysearch.com"}
+                             and not _ALLOWED_OUTBOUND_HOST_RE.search(host)):
             raise ValueError(f"Blocked unapproved outbound host: {host!r}")
 
     if check_dns and not is_literal_ip:

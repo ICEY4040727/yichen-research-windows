@@ -968,6 +968,8 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
             # Hot fallbacks
             if "douyin.com/aweme/v1/web/hot/search/list" in url:
                 return _text_resp("", status=403)
+            if "iesdouyin.com/web/api/v2/hotsearch/billboard/word/" in url:
+                return _text_resp("", status=503)
             if "newsnow.busiyi.world/api/s?id=douyin" in url:
                 return _json_resp({"items": [{"id": "d1", "title": "抖音热榜镜像兜底", "url": "https://www.douyin.com/hot/1"}]})
             if "s.weibo.com/top/summary?cate=socialevent" in url:

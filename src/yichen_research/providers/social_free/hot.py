@@ -19,11 +19,13 @@ import html
 import json
 import re
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem, ResearchEnvelope
 from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
 from .catalog import normalize_platform, detect_platform_from_url
+from .discovery import classify, record
 from .enrichment import OPTIONAL_ERRORS
 from .http_utils import (
     DEFAULT_UA,
@@ -87,6 +89,7 @@ def fetch_hot(
     board: str = "all",
     region: str = "US",
     transport: HttpTransport = default_http_transport,
+    attempts: Optional[List[dict]] = None,
 ) -> ResearchEnvelope:
     """Fetch zero-login trending/hot list for a supported platform."""
     plat = normalize_platform(platform)
@@ -137,10 +140,13 @@ def fetch_hot(
             items = [i for i in items if i.title or i.text]
             if not items:
                 raise RuntimeError("The public chart returned no entries.")
-        except OPTIONAL_ERRORS:
+            record(attempts, "hot", "ok", len(items[:limit]))
+        except OPTIONAL_ERRORS as exc:
+            failure = classify(exc)
+            record(attempts, "hot", failure.code, wait=failure.delay or 0)
             if (plat, board) not in _CHART_MIRRORS:
                 raise
-            items, raw_payload, meta = _chart_fallback(plat, board, limit, transport)
+            items, raw_payload, meta = _chart_fallback(plat, board, limit, transport, attempts)
     except Exception as exc:
         from .http_utils import redact_secrets
 
@@ -205,8 +211,15 @@ def _tophub_rows(page: str, platform: str, board: str) -> List[Dict[str, Any]]:
 
 
 def _chart_fallback(
-    platform: str, board: str, limit: int, transport: HttpTransport,
+    platform: str, board: str, limit: int, transport: HttpTransport, attempts: Optional[List[dict]] = None,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    if (platform, board) == ("douyin", "all"):
+        try:
+            result = _douyin_light(limit, transport)
+            record(attempts, "chart_light", "ok", len(result[0]))
+            return result
+        except OPTIONAL_ERRORS as exc:
+            record(attempts, "chart_light", classify(exc).code)
     newsnow_id, board_id = _CHART_MIRRORS[(platform, board)]
     rows: List[Dict[str, Any]] = []
     source = "newsnow"
@@ -217,13 +230,22 @@ def _chart_fallback(
             payload = nn.json() if nn.status == 200 else {}
             rows = [x for x in payload.get("items") or [] if isinstance(x, dict) and
                     clean_text(x.get("title")) and _chart_link(str(x.get("url") or ""), platform)]
-        except OPTIONAL_ERRORS:
+            outcome = "ok" if rows else "empty_result" if nn.status == 200 else "public_search_unavailable"
+            record(attempts, "chart_newsnow", outcome, min(len(rows), limit))
+        except OPTIONAL_ERRORS as exc:
+            record(attempts, "chart_newsnow", classify(exc).code)
             rows = []
     if not rows and board_id:
         source = "tophub"
-        response = transport("GET", f"https://tophub.today/n/{board_id}", {"User-Agent": DEFAULT_UA}, None, 10.0, True)
-        if response.status == 200:
-            rows = _tophub_rows(response.text(), platform, board)
+        try:
+            response = transport("GET", f"https://tophub.today/n/{board_id}", {"User-Agent": DEFAULT_UA}, None, 10.0, True)
+            if response.status == 200:
+                rows = _tophub_rows(response.text(), platform, board)
+            outcome = "ok" if rows else "empty_result" if response.status == 200 else "public_search_unavailable"
+            record(attempts, "chart_tophub", outcome, min(len(rows), limit))
+        except OPTIONAL_ERRORS as exc:
+            record(attempts, "chart_tophub", classify(exc).code)
+            raise
     if not rows:
         raise RuntimeError(f"No matching public chart available for {platform} ({board}).")
     items: List[NormalizedItem] = []
@@ -249,6 +271,37 @@ def _chart_fallback(
         )
     return items, {"items": rows}, {"backend": f"{platform}_{source}_fallback", "board": board,
                                     "warnings": [f"chart_fallback_{source}"]}
+
+
+def _douyin_light(limit: int, transport: HttpTransport) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    """The lightweight first-party list covers only the general chart."""
+    resp = transport("GET", "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/",
+                     {"Referer": "https://www.iesdouyin.com/", "Accept": "application/json"}, None, 10.0, False)
+    payload = resp.json() if resp.status == 200 else {}
+    if payload.get("status_code") != 0 or not isinstance(payload.get("word_list"), list):
+        raise RuntimeError("No public general chart.")
+    zone = timezone(timedelta(hours=8))
+    stamp = datetime.strptime(payload["active_time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=zone)
+    if not -300 <= (datetime.now(zone) - stamp).total_seconds() <= 86400:
+        raise RuntimeError("Outdated public chart.")
+    items = []
+    seen = set()
+    for entry in payload["word_list"][:100]:
+        title = clean_text(entry.get("word")) if isinstance(entry, dict) else None
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        metrics, approx, missing = extract_metrics({"heat": entry.get("hot_value")})
+        items.append(NormalizedItem(
+            "social", "social_free", "douyin", "hot_topic",
+            "https://www.douyin.com/search/" + urllib.parse.quote(title, safe=""), title=title,
+            metrics=metrics, approx_metrics=approx, missing_fields=missing,
+            extra={"hot_rank": len(items) + 1, "chart_updated_at": stamp.isoformat(), "content_scope": "general_chart"}))
+        if len(items) >= limit:
+            break
+    if not items:
+        raise RuntimeError("Empty public chart.")
+    return items, {"count": len(items)}, {"backend": "douyin_light", "warnings": ["chart_fallback_light"]}
 
 
 def _hot_douyin(
@@ -878,7 +931,7 @@ def _hot_wechat(
             re.IGNORECASE | re.DOTALL,
         )
         for href, raw_title in pattern.findall(html_text):
-            clean_url = href.replace("&amp;", "&")
+            clean_url = "https:" + href.split(":", 1)[1].replace("&amp;", "&")
             if clean_url in seen:
                 continue
             title = clean_text(strip_html(raw_title))

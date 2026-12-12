@@ -1,19 +1,16 @@
-"""Step-1 Upgrade: Keyless public web site-discovery engine, mirror failover pool,
-and per-platform anti-ban rate pacer (100% Python stdlib, zero API keys).
+"""Public platform search, anonymous reserve index and cross-process rate-limit handling.
 
-Key capabilities:
-1. Keyless dual-active discovery (`You.com Free MCP` + `Exa Free MCP` over pure stdlib HTTP):
-   discovers real deep content URLs on closed platforms that block anonymous in-app search
-   (Xiaohongshu/RedNote, Zhihu, WeChat OA, Douyin, Instagram, Facebook, Threads, global Reddit, LinkedIn),
-   strictly filtering results via ``detect_platform_from_url`` and rejecting login/home stubs.
-2. ``MirrorHealthPool``: remembers transient mirror failures (Nitter, NewsNow, TopHub) and
-   automatically fails over to healthy backup endpoints during a 15-minute cooldown window.
-3. ``PlatformPacer``: spaces consecutive requests to sensitive hosts (e.g. LinkedIn >=5s, Zhihu >=1.8s).
+The two primary indexes are tried before a keyless reserve. External candidates
+do not call any index. Transient transport failures affect in-process ordering,
+while a server rate limit suppresses requests until its retry time.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+from pathlib import Path
 import re
 import threading
 import time
@@ -23,20 +20,44 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
 from .catalog import SITE_QUERY_TEMPLATES, detect_platform_from_url, normalize_platform
-from .http_utils import HttpTransport, default_http_transport
+from .free_state import FreeState, free_state_path, retry_after
+from .http_utils import HttpResponse, HttpTransport, default_http_transport
 
 T = TypeVar("T")
 
 YOU_FREE_MCP_URL = "https://api.you.com/mcp/free"
 EXA_FREE_MCP_URL = "https://mcp.exa.ai/mcp"
+ANYSEARCH_PUBLIC_URL = "https://api.anysearch.com/v1/search"
 
 
 class PublicSourceError(RuntimeError):
     """A classified public failure whose message is safe for CLI diagnostics."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, delay: Optional[int] = None) -> None:
         super().__init__(message)
         self.code = code
+        self.delay = delay
+
+
+def record(attempts: Optional[List[dict]], route: str, outcome: str, count: int = 0,
+           *, wait: int = 0) -> None:
+    """Only locally assigned labels and counts belong in public diagnostics."""
+    if attempts is not None:
+        step = {"route": route, "outcome": outcome, "count": count}
+        if wait:
+            step["retry_after_seconds"] = wait
+        attempts.append(step)
+
+
+def classify(exc: Exception) -> PublicSourceError:
+    if isinstance(exc, PublicSourceError):
+        return exc
+    if any(isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+           for error in (exc, exc.__cause__)):
+        return PublicSourceError("public_timeout", "Public request timed out.")
+    if isinstance(exc, (ValueError, KeyError, TypeError, AttributeError, IndexError)):
+        return PublicSourceError("public_parse_failed", _PARSE_ERROR)
+    return PublicSourceError("public_search_unavailable", _UNAVAILABLE)
 
 
 def channels_share_id(url: str) -> Optional[str]:
@@ -58,16 +79,20 @@ def channels_share_id(url: str) -> Optional[str]:
 
 
 class MirrorHealthPool:
-    """Thread-safe in-memory circuit breaker for community mirrors and backup endpoints."""
+    """Share rate limits across CLI processes. Keep other mirror failures process-local."""
 
-    def __init__(self, cooldown_sec: float = 900.0, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, cooldown_sec: float = 900.0, clock: Optional[Callable[[], float]] = None,
+                 *, state_dir: Optional[Path] = None) -> None:
         self.cooldown_sec = cooldown_sec
-        self._clock = clock
+        self.state = FreeState(state_dir) if state_dir is not None else None
+        self._clock = clock or (time.time if self.state else time.monotonic)
         self._failed_until: Dict[str, float] = {}
         self._limited_until: Dict[str, float] = {}
         self._lock = threading.Lock()
 
     def is_healthy(self, endpoint: str) -> bool:
+        if self.limited(endpoint):
+            return False
         now = self._clock()
         with self._lock:
             until = self._failed_until.get(endpoint, 0.0)
@@ -76,14 +101,23 @@ class MirrorHealthPool:
                 return True
             return until == 0.0
 
-    def mark_limited(self, endpoint: str) -> None:
+    def mark_limited(self, endpoint: str, delay: Optional[int] = None) -> None:
         with self._lock:
-            until = self._clock() + self.cooldown_sec
+            until = self._clock() + (self.cooldown_sec if delay is None else max(0, delay))
+            until = max(until, self._limited_until.get(endpoint, 0.0))
             self._limited_until[endpoint] = self._failed_until[endpoint] = until
+            if self.state:
+                self.state.mark(endpoint, until)
+
+    def remaining(self, endpoint: str) -> int:
+        with self._lock:
+            until = self._limited_until.get(endpoint, 0.0)
+            if self.state:
+                until = max(until, self.state.until(endpoint))
+            return math.ceil(max(0.0, until - self._clock()))
 
     def limited(self, endpoint: str) -> bool:
-        with self._lock:
-            return self._limited_until.get(endpoint, 0.0) > self._clock()
+        return self.remaining(endpoint) > 0
 
     def mark_failed(self, endpoint: str) -> None:
         with self._lock:
@@ -95,9 +129,7 @@ class MirrorHealthPool:
 
     def ordered(self, candidates: Sequence[str]) -> List[str]:
         """Return healthy mirrors first, keeping cooled-down mirrors at the tail as last resort."""
-        healthy = [c for c in candidates if self.is_healthy(c)]
-        cooled = [c for c in candidates if not self.is_healthy(c)]
-        return healthy + cooled
+        return sorted(candidates, key=lambda c: not self.is_healthy(c))
 
     def snapshot(self) -> Dict[str, float]:
         now = self._clock()
@@ -110,6 +142,7 @@ class PlatformPacer:
 
     DEFAULT_INTERVALS: Dict[str, float] = {
         "linkedin": 5.0,
+        "weibo": 1.0,
         "zhihu": 1.8,
     }
 
@@ -145,8 +178,37 @@ class PlatformPacer:
             return wait_sec
 
 
-GLOBAL_MIRROR_POOL = MirrorHealthPool()
+GLOBAL_MIRROR_POOL = MirrorHealthPool(state_dir=free_state_path())
 GLOBAL_PACER = PlatformPacer()
+
+
+def public_transport(method: str, url: str, headers: Dict[str, str], body: Optional[bytes],
+                     timeout: float, follow_redirects: bool = True) -> HttpResponse:
+    """Apply server backoff to anonymous reads only. Separate public pages and guest jobs."""
+    p = urllib.parse.urlsplit(url)
+    host = (p.hostname or "").lower().rstrip(".")
+    # Discovery understands HTTP-200 rate errors as well as HTTP status and resets.
+    if host in {"mcp.exa.ai", "api.you.com", "api.anysearch.com"}:
+        return default_http_transport(method, url, headers, body, timeout, follow_redirects)
+    if host == "www.linkedin.com" and p.path.startswith("/jobs-guest/"):
+        key = "linkedin_public"
+    elif host == "arctic-shift.photon-reddit.com":
+        key = "reddit_archive"
+    elif host == "redlib.hbubli.cc":
+        key = "reddit_feed"
+    elif host == "www.tikwm.com":
+        key = "tikwm"
+    elif host.startswith("nitter."):
+        key = "https://" + host
+    else:
+        key = "public_" + hashlib.sha256(host.encode()).hexdigest()
+    wait = GLOBAL_MIRROR_POOL.remaining(key)
+    if wait:
+        raise PublicSourceError("public_read_limited", "Public source cooling down.", delay=wait)
+    response = default_http_transport(method, url, headers, body, timeout, follow_redirects)
+    if response.status == 429 or (host == "www.linkedin.com" and response.status == 999):
+        GLOBAL_MIRROR_POOL.mark_limited(key, retry_after(response.headers))
+    return response
 
 
 _CONTENT_PATHS = {
@@ -204,6 +266,12 @@ def is_deep_platform_content_url(url: str, expected_platform: str, search_type: 
     if search_type in {"user", "account", "profile"}:
         if expected_platform == "bilibili" and host != "space.bilibili.com":
             return False
+        if expected_platform == "weibo" and host in {"weibo.com", "www.weibo.com"} and not p.query:
+            if (re.fullmatch(r"/[A-Za-z][A-Za-z0-9_]{4,31}", path) and path.casefold()[1:] not in
+                    {"profile", "detail", "status", "explore", "search", "about", "signup", "index",
+                     "mygroups", "register", "discover", "media", "video", "videos", "friends", "messages",
+                     "share", "public", "download", "logout", "passport", "service", "topics", "trending"}):
+                return True
         pattern = _PROFILE_PATHS.get(expected_platform)
         return bool(pattern and re.fullmatch(pattern, path, re.I))
     if expected_platform == "wechat_channels":
@@ -236,6 +304,12 @@ def _content_identity(url: str, platform: str) -> tuple:
     """Track resource identifiers separately from the working URL and its access parameters."""
     p = urllib.parse.urlsplit(url)
     path = p.path.rstrip("/")
+    if platform == "weibo" and re.fullmatch(r"/(?:(?:2/)?detail|status|\d+)/[0-9a-zA-Z]{1,24}", path):
+        from .platforms_cn import _weibo_parse_id
+        try:
+            return (platform, _weibo_parse_id(url))
+        except PublicSourceError:
+            pass
     if platform == "wechat_channels":
         return (platform, channels_share_id(url))
     if platform == "xiaohongshu" and ("/discovery/item/" in path or "/explore/" in path):
@@ -248,7 +322,7 @@ def _content_identity(url: str, platform: str) -> tuple:
         return (platform, path.split("/comments/")[1].split("/")[0].lower())
     params = urllib.parse.parse_qs(p.query)
     if platform == "youtube":
-        return (platform, params["v"][0] if path == "/watch" else path.split("/")[-1])
+        return (platform, params.get("v", [path])[0] if path == "/watch" else path.split("/")[-1])
     return (platform, path, tuple((k, params[k][0]) for k in _QUERY_ID_KEYS.get(platform, ()) if k in params))
 
 
@@ -500,6 +574,32 @@ def _query_you_free_mcp(
     return rows
 
 
+def _query_anonymous(full_query: str, *, limit: int, transport: HttpTransport) -> List[Dict[str, Any]]:
+    """AnySearch keyless quota only. Do not use the authenticated CLI, keys or redirects."""
+    payload = json.dumps({"query": full_query, "max_results": min(10, max(5, limit * 2))},
+                         ensure_ascii=False).encode("utf-8")
+    resp = transport("POST", ANYSEARCH_PUBLIC_URL, {"Content-Type": "application/json", "Accept": "application/json"},
+                     payload, 18.0, False)
+    if resp.status == 402:
+        # Anonymous credits reset at 00:00 UTC. Do not switch to an account.
+        delay = math.ceil(86400 - time.time() % 86400)
+        raise PublicSourceError("public_quota_exhausted", "Keyless quota exhausted until the daily UTC reset.",
+                                delay=delay)
+    if resp.status != 200:
+        raise _service_failure(resp.status)
+    parsed = resp.json()
+    if not isinstance(parsed, dict) or "code" not in parsed:
+        raise PublicSourceError("public_parse_failed", _PARSE_ERROR)
+    if parsed["code"] not in (0, "0"):
+        raise _service_failure(parsed.get("message") or parsed["code"])
+    data = parsed.get("data")
+    rows = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(x, dict) or not isinstance(x.get("url"), str) for x in rows):
+        raise PublicSourceError("public_parse_failed", _PARSE_ERROR)
+    return [{"url": x["url"], "title": x.get("title"), "published": x.get("published_at"),
+             "description": x.get("snippet") or x.get("content")} for x in rows[:10]]
+
+
 def query_term(platform: str, query: str, search_type: str) -> str:
     """Exclude the structural part of an author or subreddit query."""
     if search_type == "collection":
@@ -520,7 +620,7 @@ def _term_position(text: str, term: str) -> int:
 
 def label_query_match(item: NormalizedItem, term: str) -> None:
     if term:
-        found = any(_term_position(field or "", term) >= 0 for field in (item.title, item.text, item.author_name))
+        found = any(_term_position(field or "", term) >= 0 for field in (item.title, item.text, item.author_name, item.author_handle))
         item.extra["query_match"] = "literal" if found else "unverified"
 
 
@@ -541,6 +641,10 @@ def discover_platform_links(
     limit: int = 10,
     transport: HttpTransport = default_http_transport,
     mirror_pool: MirrorHealthPool = GLOBAL_MIRROR_POOL,
+    attempts: Optional[List[dict]] = None,
+    candidates: Optional[List[Dict[str, Any]]] = None,
+    disabled: bool = False,
+    spare: bool = False,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     """Zero-key public search fallback that discovers real deep URLs for any of the 16 platforms."""
     plat = normalize_platform(platform)
@@ -549,6 +653,15 @@ def discover_platform_links(
         ("exa_free_mcp", _query_exa_free_mcp),
         ("you_free_mcp", _query_you_free_mcp),
     ]
+    roles = {"exa_free_mcp": "index_a", "you_free_mcp": "index_b", "external": "supplied_links",
+             "anysearch_anonymous": "anonymous_index"}
+    if candidates is not None:
+        engines = [("external", lambda *_args, **_kwargs: candidates)]
+    elif disabled:
+        record(attempts, "public_index", "public_index_disabled")
+        raise PublicSourceError("public_index_disabled", "Public indexes disabled for this run.")
+    elif spare:
+        engines = [("anysearch_anonymous", _query_anonymous)]
     ordered_names = mirror_pool.ordered([name for name, _ in engines])
     engine_map = dict(engines)
 
@@ -559,26 +672,43 @@ def discover_platform_links(
 
     subreddit = re.match(r"^(r/[A-Za-z0-9_]+)(?:\s|$)", query, re.I) if plat == "reddit" else None
     for eng_name in ordered_names:
-        if mirror_pool.limited(eng_name):
-            errors.append(PublicSourceError("public_search_limited", _LIMITED))
+        wait = mirror_pool.remaining(eng_name)
+        if wait:
+            record(attempts, roles[eng_name], "cooldown", wait=wait)
+            errors.append(PublicSourceError("public_search_limited", _LIMITED, delay=wait))
             continue
         fn = engine_map[eng_name]
+        response_delay = None
+
+        def probe(*args: Any, **kwargs: Any) -> Any:
+            nonlocal response_delay
+            resp = transport(*args, **kwargs)
+            response_delay = retry_after(resp.headers)
+            return resp
+
         try:
-            rows = fn(scoped_query, limit=limit, transport=transport)
+            rows = fn(scoped_query, limit=limit, transport=probe)
             mirror_pool.mark_ok(eng_name)
             raw_batches.append({"engine": eng_name, "raw_count": len(rows)})
         except Exception as exc:
-            failure = exc if isinstance(exc, PublicSourceError) else PublicSourceError(
-                "public_search_unavailable", _UNAVAILABLE)
-            if failure.code == "public_search_limited":
-                mirror_pool.mark_limited(eng_name)
+            failure = classify(exc)
+            if failure.code in {"public_search_limited", "public_quota_exhausted"} or response_delay is not None:
+                delay = response_delay
+                if failure.delay is not None:
+                    delay = max(delay or 0, failure.delay)
+                mirror_pool.mark_limited(eng_name, delay)
             else:
                 mirror_pool.mark_failed(eng_name)
+            record(attempts, roles[eng_name], failure.code, wait=mirror_pool.remaining(eng_name))
             errors.append(failure)
             continue
 
+        added = 0
         for row in rows:
             url = str(row.get("url") or "").strip()
+            if spare:
+                from .handoff import _clean_url
+                url = _clean_url(url, plat, search_type)
             if not is_deep_platform_content_url(url, plat, search_type):
                 continue
             identity = _content_identity(url, plat)
@@ -602,6 +732,8 @@ def discover_platform_links(
             label_query_match(item, term)
             if identity not in by_identity or item.extra.get("query_match") == "literal":
                 by_identity[identity] = item
+                added += 1
+        record(attempts, roles[eng_name], "ok" if added else "empty_result", added)
         if len(by_identity) >= limit and (not term or any(
                 it.extra.get("query_match") == "literal" for it in by_identity.values())):
             break
