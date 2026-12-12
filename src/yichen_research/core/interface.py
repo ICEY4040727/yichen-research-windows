@@ -194,6 +194,8 @@ class NormalizedItem:
             "subreddit",
             "non_commercial_only",
             "content_scope",
+            "source_post_url",
+            "query_match",
             "parent_id",
             "transcript_source",
             "event_time_text",

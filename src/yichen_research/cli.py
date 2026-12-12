@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import __version__
+from .core.access import render_setup, setup_guide
 from .core.doctor import render_doctor_markdown, run_doctor
 from .core.interface import NormalizedItem, ResearchEnvelope
 from .core.normalize import render_envelope_markdown
@@ -133,8 +134,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_setup = sub.add_parser("setup", parents=[shared_opts], help="Show offline public sources, limits and official prerequisites")
+    p_setup.add_argument("platform", nargs="?", default="all", help="Platform name, meta, or all (default)")
     p_doc = sub.add_parser("doctor", parents=[shared_opts], help="Check readiness across Free, Official, and Paid tiers")
-    p_doc.add_argument("--live", action="store_true", help="Run zero-cost read-only live checks")
+    p_doc.add_argument("--live", action="store_true", help="Read-only checks for the selected tier. Official probes may consume quota")
 
     p_prov = sub.add_parser("providers", parents=[shared_opts], help="List active research providers")
     p_prov.add_argument("--offline", action="store_true", help="Skip live capability refresh")
@@ -234,7 +237,6 @@ def _require_client(provider: Any, command_name: str) -> Any:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    _autoload_dotenv()
     parser = build_parser()
     args = parser.parse_args(argv)
     as_md = args.format == "markdown"
@@ -258,6 +260,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise ValueError("Credit ceiling must be non-negative.")
         if bool(args.state_file) != bool(args.stream):
             raise ValueError("Use --state-file and --stream together.")
+        if args.command == "setup":
+            guide = setup_guide(args.platform)
+            if as_md:
+                sys.stdout.write(render_setup(guide))
+            else:
+                _emit(guide)
+            return 0
+        _autoload_dotenv()
         if args.command == "matrix":
             matrix = PLATFORM_FUNCTION_MATRIX
             if args.live:

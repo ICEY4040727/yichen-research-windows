@@ -30,6 +30,9 @@ _COUNT_RE = re.compile(
 )
 
 _METRIC_KEYS = ("views", "likes", "comments", "shares", "bookmarks", "followers", "following", "posts")
+# Only surface these units on sources that supply them. A missing heat score is
+# not an omission on a normal post, and a chart score is never a play count.
+_SOURCE_METRICS = ("heat", "search_users", "answers", "question_followers", "participants", "score", "upvotes", "reactions")
 
 
 def clean_text(value: Any, max_chars: Optional[int] = None) -> Optional[str]:
@@ -220,6 +223,14 @@ def extract_metrics(stats: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Optional
             metrics[canonical_key] = None
             missing.append(f"metrics.{canonical_key}")
 
+    for key in _SOURCE_METRICS:
+        if key in source:
+            count, is_approx = parse_metric_count(source[key])
+            metrics[key] = count
+            if is_approx:
+                approx_flags[key] = True
+            if count is None:
+                missing.append(f"metrics.{key}")
     return metrics, approx_flags, missing
 
 
@@ -265,6 +276,10 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
             meta_bits.append(f"url: {item.canonical_url}")
         if item.extra.get("content_scope"):
             meta_bits.append(f"scope: {item.extra['content_scope']}")
+        if item.extra.get("query_match"):
+            meta_bits.append(f"query_match={item.extra['query_match']}")
+        if item.extra.get("source_post_url"):
+            meta_bits.append(f"source_post_url={item.extra['source_post_url']}")
         if item.extra.get("parent_id"):
             meta_bits.append(f"reply to {item.extra['parent_id']}")
         if item.extra.get("non_commercial_only"):

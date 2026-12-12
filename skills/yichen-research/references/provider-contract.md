@@ -34,10 +34,17 @@
 
 ## Routing and live status
 
+`setup` lists public sources and official prerequisites offline. When adding an operation, keep the catalog, examples and access instructions in sync. Regenerate the bundled [access guide](access-guide.md) from the repository root and run the offline tests.
+
+```sh
+python3 -IB skills/yichen-research/scripts/run.py setup --format markdown > skills/yichen-research/references/access-guide.md
+python3 -IB scripts/test_offline.py
+```
+
 `matrix` uses the local adapter catalog. Live paid actions and pauses come from `GET /v1/status`. An omitted platform is unknown. `GET /v1/pricing` reports rates. Use the quote endpoint for the requested operation and options. New targets need catalog entries, parsers and tests before they should be advertised.
 
 Private adapters can run first when explicitly enabled. `--tier local` confines a request to those adapters. The default path tries matching public and official routes. Paid fallback is possible only with a configured paid key. Never silently replace an ad, company, user or filtered query with a paid keyword search. Empty public results and missing optional fields must not initiate paid retries.
 
-`doctor` distinguishes configuration from authorization and successful data retrieval. Live public probes sample one action for each platform. Official checks require their own permissions. The Douyin CLI status check does not enumerate a person's videos. A separate user-authorized sample is required for transcript verification.
+`doctor` distinguishes configuration, authorization and successful data retrieval. Live public probes sample one action for each platform. Compare `declared_actions`, `sampled_actions`, `passed`, `partial` and `index_only`. The last two may overlap. Even a positive `ready` only describes the sampled operations. Official checks require their own permissions. The Douyin CLI status check does not enumerate a person's videos. A separate user-authorized sample is required for transcript verification.
 
 The CLI enables preflight and a local SQLite receipt journal by default. Direct Python provider calls should set `receipt_dir` and request `preflight=True` or pass a per-call `max_credits` when using paid methods. Test failure paths with controlled transports before using real quotas.

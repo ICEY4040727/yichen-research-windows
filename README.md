@@ -17,6 +17,19 @@ python3 -IB scripts/package_skill.py work/build-1/yichen-research
 python3 -IB work/build-1/yichen-research/scripts/run.py --version
 ```
 
+## Check access
+
+The [16-platform guide](skills/yichen-research/references/access-guide.md) lists public sources, limited operations, required tools, official credentials and sample queries for each platform. The guide is in Chinese. The same data is available in JSON.
+
+```sh
+yichen-research setup
+yichen-research setup meta --format markdown
+yichen-research setup douyin --format markdown
+yichen-research doctor --format markdown
+```
+
+`setup` runs offline without reading credentials. `doctor` lists missing configuration names. A live public check returns exit code 2 for a failed, partial or index-only sample. Check the operation and scopes on each row. The 16 samples cannot establish coverage of all actions.
+
 ## Public reads
 
 ```sh
@@ -28,13 +41,16 @@ yichen-research --tier free profiles youtube:@3blue1brown --no-posts
 yichen-research --tier free posts 'https://youtu.be/dQw4w9WgXcQ' --include-transcript
 yichen-research --tier free collection zhihu:daily --limit 5
 yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-limit 2 --limit 5
+yichen-research --tier free search --query 'wechat_channels:腾讯' --read-limit 2 --limit 3
 ```
+
+WeChat Channels exposes share metadata. To retrieve a Kuaishou author card, use a public short-video link with `profiles` and `--no-posts`. A Xiaohongshu detail read can require a fresh share link. Douyin anonymous detail pages can be empty even for a playable video. Preserve the search leads and identify the missing details.
 
 `matrix` separates native, limited, official and paid coverage. `doctor` inspects configuration offline. A live check tests one public operation per platform, configured official channels and paid account access, restricted to the selected tier. Douyin's check reads login status only.
 
 - Choose `--tier free` to use public sources. Keyword discovery can send queries to external search providers. Public body reads default to two candidates per query, configurable via `--read-limit 0` through `10`. Label snippets, previews and archived summaries. `comments --include-replies` shares the TikTok item limit between replies and top-level comments.
 - Choose `--tier official` for permitted API or CLI access. See [.env.example](.env.example). Platform approvals and quotas apply. Meta ad search uses `--search-type ads` and an appropriate `--region`.
-- Try `yichen-research --tier official hot threads --region TW --limit 2` for Threads trends in BR, JP, TW, US (default) or VN. Live diagnostics report trends, keyword search and @threads profile lookup separately under `threads_api.operations`. Only the diagnostic tries AI if technology returns no matches. Until approved, search can be limited to the user's posts and profile lookup to selected Meta accounts.
+- Try `yichen-research --tier official hot threads --region US --limit 2` for Threads trends. The CLI accepts BR, JP, TW, US (default) and VN. Verify regional availability with the current token. Live diagnostics report trends, keyword search and @threads profile lookup separately under `threads_api.operations`. Only the diagnostic tries AI if technology returns no matches. Until approved, search can be limited to the user's posts and profile lookup to selected Meta accounts.
 - With `ZHIHU_OPEN_TOKEN` injected, test the direct API with `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2`. It checks the [daily free allowance](https://developer.zhihu.com/docs?key=quota) before each search and counts requests within the batch. Missing or exhausted allowance blocks that search and its automatic paid fallback. Other clients share this allowance and counters may lag. A separate Zhihu CLI manages its own usage.
 - Choose `--tier local` to keep a query with the configured local adapters. Use `collection wechat:archive` for exported articles. `YICHEN_WECHAT_ARCHIVE` accepts an export directory, batch index or JSONL file. Local bridges are excluded from automatic routing by default. Use explicit local mode for private queries.
 

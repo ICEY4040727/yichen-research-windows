@@ -502,7 +502,7 @@ def extract_data_sjs_blocks(page_html: str) -> List[Any]:
     blocks: List[Any] = []
     for match in pattern.finditer(page_html):
         raw = match.group(1).strip()
-        if not raw or not raw.startswith("{"):
+        if not raw or not raw.startswith(("{", "[")):
             continue
         try:
             blocks.append(json.loads(raw))

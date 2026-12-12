@@ -120,6 +120,28 @@ class SocialOfficialProvider(ResearchProvider):
         return (rc == 0 and result.get("ok") is True and data.get("logged_in") is True
                 and data.get("credential_status") == "valid" and not data.get("reauthorization_required"))
 
+    def setup_status(self) -> Dict[str, Dict[str, Any]]:
+        """Return only missing field names and supported operations. Never expose field values."""
+        def missing(*pairs: Tuple[str, Any]) -> List[str]:
+            return [label for label, configured in pairs if not configured]
+
+        return {
+            "threads_api": {"setup": "threads", "missing": missing(("THREADS_ACCESS_TOKEN", self._threads_token))},
+            "youtube_data_api_v3": {"setup": "youtube", "missing": missing(("YOUTUBE_API_KEY", self._youtube_key))},
+            "reddit_official_oauth": {"setup": "reddit", "missing": missing(
+                ("REDDIT_CLIENT_ID", self._reddit_cid), ("REDDIT_CLIENT_SECRET", self._reddit_secret))},
+            "meta_graph_and_ads": {
+                "setup": "meta", "missing": missing(("META_GRAPH_ACCESS_TOKEN", self._meta_token)),
+                "instagram_profile_configured": bool(self._meta_token and self._meta_ig_uid),
+                "instagram_profile_missing": missing(("META_GRAPH_ACCESS_TOKEN", self._meta_token),
+                                                     ("META_IG_USER_ID", self._meta_ig_uid)),
+            },
+            "zhihu_open_cli": {"setup": "zhihu", "missing": missing(
+                ("ZHIHU_OPEN_TOKEN 或 zhihu-cli", self._has_zhihu_official()))},
+            "douyin_open_cli": {"setup": "douyin", "missing": missing(
+                ("douyin-open-cli 或 DOUYIN_OPEN_CLI", self._has_douyin_cli()))},
+        }
+
     def configured_channels(self) -> Dict[str, bool]:
         return {
             "threads_api": bool(self._threads_token),
@@ -216,7 +238,10 @@ class SocialOfficialProvider(ResearchProvider):
                 continue
             try:
                 if not self.can_handle(plat, "search", search_type=options.get("search_type")):
-                    raise RuntimeError(f"No configured official channel for this search type on '{plat}'.")
+                    if plat in {"facebook", "instagram"}:
+                        raise RuntimeError("广告检索需 --search-type ads 和已授权的 META_GRAPH_ACCESS_TOKEN。"
+                                           "运行 yichen-research setup meta --format markdown 查看核验步骤。")
+                    raise RuntimeError(f"No configured official channel for this search. See yichen-research setup {plat} --format markdown.")
                 if plat == "threads" and self._threads_token:
                     items, raw, meta = self._threads_search(qtext, limit=limit)
                 elif plat == "youtube" and self._youtube_key:
@@ -316,7 +341,10 @@ class SocialOfficialProvider(ResearchProvider):
                 elif act == "post" and plat == "douyin" and self._has_douyin_cli():
                     items, raw, meta = self._douyin_open_cli_text(val)
                 else:
-                    raise RuntimeError(f"No configured official channel for ({plat}, {act}).")
+                    if plat == "instagram" and act == "profile":
+                        raise RuntimeError("Instagram 专业账户资料需 META_GRAPH_ACCESS_TOKEN 和 META_IG_USER_ID。"
+                                           "见 yichen-research setup instagram --format markdown。")
+                    raise RuntimeError(f"No configured official channel for ({plat}, {act}). See yichen-research setup {plat} --format markdown.")
                 if act == "profile":
                     if not include_posts:
                         items = [item for item in items if item.item_type == "profile"]
@@ -939,7 +967,7 @@ class SocialOfficialProvider(ResearchProvider):
         permalink = str(d.get("permalink") or "")
         url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else (permalink or clean_text(d.get("url")))
         metrics, approx, missing = extract_metrics(
-            {"likes": d.get("score") if d.get("score") is not None else d.get("ups"), "comments": d.get("num_comments")}
+            {"score": d.get("score"), "upvotes": d.get("ups"), "comments": d.get("num_comments")}
         )
         extra: Dict[str, Any] = {"subreddit": d.get("subreddit")}
         if rank is not None:
@@ -1065,7 +1093,7 @@ class SocialOfficialProvider(ResearchProvider):
                 if len(items) >= limit or not isinstance(ch, dict) or ch.get("kind") != "t1":
                     continue
                 d = ch.get("data") or {}
-                cm, ca, cmiss = extract_metrics({"likes": d.get("score")})
+                cm, ca, cmiss = extract_metrics({"score": d.get("score"), "upvotes": d.get("ups")})
                 items.append(
                     NormalizedItem(
                         source_domain="social",

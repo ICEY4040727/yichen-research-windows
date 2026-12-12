@@ -35,6 +35,14 @@ from ..social_official.adapter import SocialOfficialProvider
 from ..social_sba.adapter import SocialBatchProvider
 
 
+# A narrower public query or an indeterminate response must never introduce a
+# new paid retry. Configured official readers can still recover the same object.
+_NO_AUTO_CHARGE = frozenset({
+    "empty_result", "unsupported_filter", "public_search_limited", "public_search_unavailable",
+    "public_parse_failed", "share_unavailable", "invalid_target", "public_access_required", "public_read_limited",
+})
+
+
 class TieredSocialProvider(ResearchProvider):
     """Default ``domain='social'`` provider orchestrating Free, Official, and Paid tiers."""
 
@@ -136,7 +144,7 @@ class TieredSocialProvider(ResearchProvider):
                     off_qs.append(raw_q)
                 else:
                     invalid_errs.append({"platform": plat, "query": qtext, "code": "official_required",
-                                         "message": "Ads require authorized Meta Ad Library access on Facebook or Instagram."})
+                                         "message": "Ads require authorized Meta Ad Library access on Facebook or Instagram. See yichen-research setup meta --format markdown."})
             elif search_type == "content" and self.local.can_handle(plat, "search", require_auto=True):
                 local_qs.append(raw_q)
             elif self.free.can_handle_free(plat, "search"):
@@ -188,14 +196,14 @@ class TieredSocialProvider(ResearchProvider):
                     ep = normalize_platform(err.get("platform"))
                     eq = str(err.get("query") or "")
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
-                    if err.get("code") == "empty_result":
+                    if err.get("code") in _NO_AUTO_CHARGE or options.get("location"):
                         no_charge_queries.add((ep, eq))
                     if err.get("code") == "unsupported_filter":
                         rem_f_errs.append(err)
                     elif ep and eq and self.official.can_handle(ep, "search", search_type=search_type):
                         off_qs.append({"platform": ep, "query": eq})
                     elif (ep and eq and sba_ready and search_type == "content" and (cov is None or cov.tier3_sba_live)
-                          and err.get("code") not in {"empty_result", "unsupported_filter"}):
+                          and (ep, eq) not in no_charge_queries):
                         sba_qs.append({"platform": ep, "query": eq})
                     else:
                         rem_f_errs.append(err)
@@ -245,7 +253,7 @@ class TieredSocialProvider(ResearchProvider):
             plat = normalize_platform(targets[0]) if targets else ""
             if self.free.can_handle_natively(plat, "hot"):
                 f_hot = self.free.fetch("hot", targets, **options)
-                if f_hot.status != "failed" or not self.official.can_handle(plat, "hot"):
+                if f_hot.status != "failed" or options.get("board", "all") != "all" or not self.official.can_handle(plat, "hot"):
                     return f_hot
                 return self.official.fetch("hot", targets, **options)
             if self.official.can_handle(plat, "hot"):
@@ -346,13 +354,13 @@ class TieredSocialProvider(ResearchProvider):
                     ep = normalize_platform(err.get("platform"))
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
                     et = err.get("target")
-                    if err.get("code") == "empty_result":
+                    if err.get("code") in _NO_AUTO_CHARGE:
                         no_charge_targets.add(et)
                     if err.get("code") == "unsupported_filter":
                         rem_f_errs.append(err)
                     elif et and ep and self.official.can_handle(ep, act):
                         off_t.append(str(et))
-                    elif et and sba_ready and err.get("code") != "empty_result" and act not in {"collection", "collections"} and (cov is None or cov.tier3_sba_live):
+                    elif et and sba_ready and et not in no_charge_targets and act not in {"collection", "collections"} and (cov is None or cov.tier3_sba_live):
                         sba_t.append(str(et))
                     else:
                         rem_f_errs.append(err)

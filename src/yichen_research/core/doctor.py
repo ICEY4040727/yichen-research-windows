@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Any, Dict, List
 
-from ..providers.social_free.catalog import ALL_SOCIAL_PLATFORMS, paid_availability
+from ..providers.social_free.catalog import ALL_SOCIAL_PLATFORMS, PLATFORM_FUNCTION_MATRIX, paid_availability
 from ..providers.social_free.http_utils import HttpTransport, default_http_transport, has_binary
 from .registry import ProviderRegistry
 
@@ -24,8 +24,8 @@ _OFFICIAL_LABELS: List[tuple[str, str]] = [
 _FREE_SAMPLES = {
     "wechat": ("search", "人工智能"), "wechat_channels": ("search", "腾讯"),
     "youtube": ("profile", "@3blue1brown"), "reddit": ("collection", "r/MachineLearning"),
-    "linkedin": ("search", "OpenAI"), "instagram": ("search", "OpenAI"),
-    "facebook": ("search", "OpenAI"), "threads": ("search", "OpenAI"),
+    "linkedin": ("search", "OpenAI"), "instagram": ("profile", "instagram"),
+    "facebook": ("profile", "facebook"), "threads": ("profile", "@mosseri"),
 }
 _OFFICIAL_SAMPLES = {
     "threads_api": ("threads", "search", "technology"),
@@ -59,7 +59,7 @@ def _probe(provider: Any, platform: str, action: str, value: str, **options: Any
     try:
         target = f"{platform}:{value}" if value else platform
         if action == "search":
-            env = provider.search([target], limit=2, read_limit=0, **options)
+            env = provider.search([target], limit=2, read_limit=options.pop("read_limit", 0), **options)
         else:
             env = provider.fetch(action, [target], limit=2, include_posts=False, **options)
         expected = {"profile": {"profile"}, "hot": {"hot_topic", "post", "topic"}}
@@ -68,6 +68,10 @@ def _probe(provider: Any, platform: str, action: str, value: str, **options: Any
         result.update(ok=bool(good) and env.status != "failed", status=env.status, items=len(good),
                       warnings=env.coverage.get("warnings", []),
                       types=sorted({it.item_type for it in good}))
+        scopes = sorted({it.extra["content_scope"] for it in good if it.extra.get("content_scope")})
+        result["scopes"] = scopes
+        result["index_only"] = bool(good) and all(
+            it.extra.get("content_scope") in {"snippet", "indexed_links"} for it in good)
         if not result["ok"]:
             result["reason"] = env.errors[0].get("code") if env.errors else "no_usable_items"
     except Exception:
@@ -112,11 +116,15 @@ def run_doctor(
         free = SocialFreeProvider(transport=transport)
     channels = official.configured_channels()
     configured = {key: bool(channels.get(key)) for key, _ in _OFFICIAL_LABELS}
-    checks = {key: {"configured": flag, "authorized": None, "data_ok": None} for key, flag in configured.items()}
+    setup = official.setup_status()
+    checks = {key: {"configured": flag, "authorized": None, "data_ok": None, **setup[key]}
+              for key, flag in configured.items()}
     paid: Dict[str, Any] = {"configured": client.has_api_key, "authorized": None, "status_ok": None}
     report: Dict[str, Any] = {
         "ok": True, "live": live, "tier": tier,
-        "free_tier": {"ready": None, "platforms": len(ALL_SOCIAL_PLATFORMS), "yt_dlp": has_binary("yt-dlp")},
+        "free_tier": {"ready": None, "platforms": len(ALL_SOCIAL_PLATFORMS), "yt_dlp": has_binary("yt-dlp"),
+                      "declared_actions": sum(len(row["free"]) for row in PLATFORM_FUNCTION_MATRIX.values()),
+                      "sampled_actions": 0, "index_only": None},
         "official_keys": {"configured": sum(configured.values()), "total": len(configured),
                           "channels": configured, "checks": checks},
         "paid_api": paid,
@@ -128,14 +136,18 @@ def run_doctor(
     if tier in {"auto", "free"}:
         def public_sample(platform: str) -> Dict[str, Any]:
             action, value = _FREE_SAMPLES.get(platform, ("hot", ""))
-            options = {"search_type": "company"} if platform == "linkedin" else {}
+            options: Dict[str, Any] = {"search_type": "company"} if platform == "linkedin" else {}
+            if platform in {"wechat", "wechat_channels"}:
+                options["read_limit"] = 1
             return _probe(free, platform, action, value, **options)
         with ThreadPoolExecutor(max_workers=4) as pool:
             probes = list(pool.map(public_sample, ALL_SOCIAL_PLATFORMS))
         passed = sum(row["ok"] for row in probes)
         report["live_probes"] = probes
         partial = sum(row.get("status") == "partial" for row in probes)
-        report["free_tier"].update(ready=passed == len(probes) and not partial, passed=passed, partial=partial)
+        index_only = sum(bool(row.get("index_only")) for row in probes)
+        report["free_tier"].update(ready=passed == len(probes) and not partial and not index_only,
+                                   passed=passed, partial=partial, sampled_actions=len(probes), index_only=index_only)
         report["ok"] = report["free_tier"]["ready"]
     if tier in {"auto", "official"}:
         if tier == "official" and not any(configured.values()):
@@ -194,7 +206,11 @@ def render_doctor_markdown(report: Dict[str, Any]) -> str:
     lines = [
         "# yichen-research 状态自检", "",
         f"- 免费层覆盖 {ft['platforms']} 个平台，{public}。每个平台只抽测一项操作。",
-        f"- 官方通道已发现 {official['configured']}/{official['total']} 项配置。",
+        f"- 公开层声明 {ft['declared_actions']} 个操作（含预览），本次抽测 {ft['sampled_actions']} 项。"
+        + (f"其中 {ft['index_only']} 项仅有索引或摘要。" if ft["index_only"] is not None else ""),
+        f"- yt-dlp {'已找到' if ft['yt_dlp'] else '未找到，部分视频检索、合集和字幕会受限'}。",
+        f"- 官方通道已发现 {official['configured']}/{official['total']} 项配置。"
+        "配置说明请运行 yichen-research setup 平台名 --format markdown。",
         f"- 付费通道{'已配置' if paid['configured'] else '未配置'}，服务状态{mark(paid['status_ok'])}，账户读取{mark(paid['authorized'])}。自检不提交任务。",
         "", "| 官方通道 | 配置 | 授权 | 取数 |", "|---|---|---|---|",
     ]
@@ -202,7 +218,12 @@ def render_doctor_markdown(report: Dict[str, Any]) -> str:
         ch = official["checks"][key]
         data = "部分通过" if ch.get("partial") else mark(ch["data_ok"])
         auth = "分项见下" if ch.get("partial") else mark(ch["authorized"])
-        lines.append(f"| {label} | {'有' if ch['configured'] else '无'} | {auth} | {data} |")
+        config = "有" if ch["configured"] else "缺 " + "、".join(ch["missing"])
+        lines.append(f"| {label} | {config} | {auth} | {data} |")
+    ig = official["checks"]["meta_graph_and_ads"]
+    if ig["instagram_profile_missing"]:
+        lines += ["", "Instagram 专业账户资料另需核对 " + "、".join(ig["instagram_profile_missing"])
+                  + "。广告检索和资料查询分开配置，见 yichen-research setup meta --format markdown。"]
     operations = official["checks"].get("threads_api", {}).get("operations")
     if operations:
         lines.extend(["", "Threads 只验证下列样本，搜索范围和可查账号取决于应用审核。"])
@@ -220,6 +241,12 @@ def render_doctor_markdown(report: Dict[str, Any]) -> str:
         lines += ["", "| 免费平台 | 操作 | 有效记录 | 耗时 |", "|---|---|---|---|"]
         for row in report["live_probes"]:
             result = f"{row['items']} 条" if row["ok"] else row.get("reason", "失败")
+            if row.get("index_only"):
+                result += "（仅索引或摘要）"
+            elif row.get("scopes"):
+                result += "（" + "、".join(row["scopes"]) + "）"
+            if row.get("status") == "partial":
+                result += "，部分返回"
             if row.get("warnings"):
                 result += " (" + ", ".join(row["warnings"]) + ")"
             lines.append(f"| {row['platform']} | {row['action']} | {result} | {row['latency_ms']} ms |")

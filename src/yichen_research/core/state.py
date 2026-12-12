@@ -118,6 +118,23 @@ class IncrementalCursorStore:
                     lock_file.close()
 
 
+def _report_metrics(item: NormalizedItem) -> Dict[str, int]:
+    """Exclude ambiguous legacy topic counters without mutating imported JSON."""
+    blocked = set()
+    if item.item_type == "hot_topic":
+        blocked.update(("views", "comments", "bookmarks", "likes"))
+    return {k: v for k, v in item.metrics.items() if k not in blocked and type(v) is int}
+
+
+def _engagement(item: NormalizedItem) -> Tuple[int, int]:
+    # Give profiles, hashtags and channels no place in the post-view baseline.
+    metrics = _report_metrics(item)
+    post = item.item_type in {"post", "video", "article", "search_hit"}
+    views = metrics.get("views", -1) if post else -1
+    likes = metrics.get("likes", -1) if post or item.item_type == "comment" else -1
+    return likes, views
+
+
 def aggregate_for_agent(
     items: List[NormalizedItem],
     token_budget: int = 8000,
@@ -145,30 +162,25 @@ def aggregate_for_agent(
         author = item.author_handle or item.author_id or item.author_name
         if author:
             authors.add(f"{item.platform}:{author}")
-        v = item.metrics.get("views")
-        lk = item.metrics.get("likes")
-        if isinstance(v, int):
+        lk, v = _engagement(item)
+        if v >= 0:
             views_vals.append(v)
-        if isinstance(lk, int):
+        if lk >= 0:
             likes_vals.append(lk)
 
     median_views = int(statistics.median(views_vals)) if views_vals else None
     median_likes = int(statistics.median(likes_vals)) if likes_vals else None
 
-    def score(it: NormalizedItem) -> Tuple[int, int]:
-        v = it.metrics.get("views")
-        lk = it.metrics.get("likes")
-        return (lk if isinstance(lk, int) else -1, v if isinstance(v, int) else -1)
-
-    ranked = sorted(deduped, key=score, reverse=True)
+    ranked = sorted(deduped, key=_engagement, reverse=True)
 
     selected: List[Dict[str, Any]] = []
     used_tokens = 0
     for it in ranked[:top_n]:
-        views = it.metrics.get("views")
+        metrics = _report_metrics(it)
+        _, views = _engagement(it)
         outlier_ratio = (
             round(views / median_views, 2)
-            if isinstance(views, int) and median_views and median_views > 0
+            if views >= 0 and median_views and median_views > 0
             else None
         )
         entry: Dict[str, Any] = {
@@ -180,13 +192,15 @@ def aggregate_for_agent(
             "title": clean_text(it.title, max_chars=140),
             "text": clean_text(it.text, max_chars=280),
             "transcript_excerpt": clean_text(it.transcript, max_chars=360),
-            "metrics": {k: v for k, v in it.metrics.items() if v is not None},
+            "metrics": metrics,
             "views_vs_median": outlier_ratio,
         }
         entry = {k: v for k, v in entry.items() if v is not None and v != {}}
-        if it.approx_metrics:
-            entry["approx_metrics"] = dict(it.approx_metrics)
-        for field in ("content_scope", "transcript_source", "parent_id", "non_commercial_only"):
+        flags = {k: v for k, v in it.approx_metrics.items() if k in metrics and v}
+        if flags:
+            entry["approx_metrics"] = flags
+        for field in ("content_scope", "query_match", "source_post_url", "transcript_source", "parent_id",
+                      "non_commercial_only"):
             if it.extra.get(field):
                 entry[field] = it.extra[field]
         tok = estimate_tokens(entry)
@@ -194,7 +208,7 @@ def aggregate_for_agent(
             if not selected and token_budget >= 35:
                 slim = {k: entry[k] for k in (
                     "platform", "item_type", "url", "title", "metrics", "approx_metrics", "views_vs_median",
-                    "content_scope", "non_commercial_only", "parent_id",
+                    "content_scope", "query_match", "source_post_url", "non_commercial_only", "parent_id",
                 ) if k in entry}
                 slim_tok = estimate_tokens(slim)
                 if slim_tok <= token_budget:
@@ -210,6 +224,8 @@ def aggregate_for_agent(
         "unique_authors": len(authors),
         "platform_counts": platforms,
         "median_views": median_views,
+        "view_samples": len(views_vals),
+        "like_samples": len(likes_vals),
         "median_likes": median_likes,
         "selected_count": len(selected),
         "estimated_tokens": used_tokens,

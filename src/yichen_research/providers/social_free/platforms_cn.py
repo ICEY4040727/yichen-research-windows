@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
-from .discovery import GLOBAL_PACER
+from .discovery import GLOBAL_PACER, PublicSourceError, channels_share_id
 from .enrichment import OPTIONAL_ERRORS, _caption_text
 from .http_utils import (
     DEFAULT_UA,
@@ -555,9 +555,9 @@ def bilibili_profile(
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    m = re.search(r"(\d{3,})", target)
+    m = re.fullmatch(r"(?:https?://space\.bilibili\.com/)?([1-9][0-9]*)/?(?:[?#].*)?", target)
     if not m:
-        raise ValueError(f"Bilibili profile requires numeric mid or space URL, got {target!r}")
+        raise ValueError("Bilibili profile requires a positive numeric UID or a space.bilibili.com profile link.")
     mid = m.group(1)
     resp = transport(
         "GET",
@@ -574,9 +574,11 @@ def bilibili_profile(
         raise RuntimeError(f"Bilibili card error code={payload.get('code')}: {payload.get('message')}")
     data = payload.get("data") or {}
     card = data.get("card") or {}
+    if not card or (card.get("mid") is not None and str(card["mid"]) != mid):
+        raise RuntimeError("Bilibili did not return the requested profile.")
     metrics, approx, missing = extract_metrics(
         {
-            "followers": data.get("follower") or card.get("fans"),
+            "followers": _first_not_none(data.get("follower"), card.get("fans")),
             "following": card.get("attention"),
             "posts": data.get("archive_count"),
             "likes": data.get("like_num"),
@@ -1562,9 +1564,13 @@ def douyin_post(
     transport: HttpTransport = default_http_transport,
     cmd_runner: CmdRunner = default_cmd_runner,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    resolved = "https://www.douyin.com/video/" + douyin_video_id(url, transport=transport)
-    data = run_ytdlp_json(resolved, cmd_runner=cmd_runner)
-    if data:
+    video_id = douyin_video_id(url, transport=transport)
+    resolved = "https://www.douyin.com/video/" + video_id
+    data = None
+    with suppress(*OPTIONAL_ERRORS):
+        data = run_ytdlp_json(resolved, cmd_runner=cmd_runner)
+    if (data and str(data.get("id") or video_id) == video_id
+            and clean_text(data.get("title") or data.get("description"))):
         metrics, approx, missing = extract_metrics(
             {
                 "views": data.get("view_count"),
@@ -1580,8 +1586,8 @@ def douyin_post(
                     provider_id="social_free",
                     platform="douyin",
                     item_type="post",
-                    canonical_url=clean_text(data.get("webpage_url") or resolved),
-                    item_id=str(data.get("id") or ""),
+                    canonical_url=resolved,
+                    item_id=video_id,
                     title=clean_text(data.get("title")),
                     text=clean_text(data.get("description")),
                     author_name=clean_text(data.get("uploader")),
@@ -1595,8 +1601,42 @@ def douyin_post(
             data,
             {"backend": "douyin_ytdlp"},
         )
-    raise RuntimeError(
-        "Douyin single-video detail requires official authorization or batch API key."
+    # Some share pages contain only route configuration. Match the actual
+    # work, never the generic description or a recommendation on the page.
+    with suppress(*OPTIONAL_ERRORS):
+        response = transport("GET", f"https://www.iesdouyin.com/share/video/{video_id}/",
+                             {"User-Agent": MOBILE_UA}, None, 12.0, True)
+        if response.status == 200:
+            html = response.text()
+            state = (extract_assigned_json(html, "window._ROUTER_DATA = ")
+                     or extract_assigned_json(html, "window._ROUTER_DATA=") or {})
+            for page in (state.get("loaderData") or {}).values():
+                if not isinstance(page, dict) or str(page.get("itemId", video_id)) != video_id:
+                    continue
+                detail = page.get("videoInfoRes") or {}
+                if detail.get("status_code", 0) != 0:
+                    continue
+                for video in detail.get("item_list") or []:
+                    if not isinstance(video, dict) or str(video.get("aweme_id")) != video_id:
+                        continue
+                    desc = clean_text(video.get("desc"))
+                    if not desc:
+                        continue
+                    stats, author = video.get("statistics") or {}, video.get("author") or {}
+                    metrics, approx, missing = extract_metrics({
+                        "likes": stats.get("digg_count"), "comments": stats.get("comment_count"),
+                        "shares": stats.get("share_count"), "bookmarks": stats.get("collect_count"),
+                    })
+                    item = NormalizedItem(
+                        "social", "social_free", "douyin", "post", resolved, item_id=video_id, text=desc,
+                        author_name=clean_text(author.get("nickname")), published_at=normalize_timestamp(video.get("create_time")),
+                        metrics=metrics, approx_metrics=approx, missing_fields=missing,
+                        extra={"content_scope": "share_metadata"},
+                    )
+                    return [item], video, {"backend": "douyin_public_share"}
+    raise PublicSourceError(
+        "public_access_required",
+        "未取得与作品 ID 匹配的公开详情。可用公开索引找线索。授权文案配置见 yichen-research setup douyin --format markdown。",
     )
 
 
@@ -1787,9 +1827,19 @@ def xiaohongshu_profile(
             flat_notes.extend([x for x in entry if isinstance(x, dict)])
         elif isinstance(entry, dict):
             flat_notes.append(entry)
-    for note in flat_notes[:limit]:
+    skipped = 0
+    seen = set()
+    for note in flat_notes:
+        if len(items) - 1 >= limit:
+            break
         card = note.get("noteCard") if isinstance(note.get("noteCard"), dict) else note
-        nid = str(note.get("id") or card.get("noteId") or "")
+        nid = str(note.get("id") or note.get("noteId") or card.get("noteId") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", nid):
+            skipped += 1
+            continue
+        if nid in seen:
+            continue
+        seen.add(nid)
         xsec = str(note.get("xsecToken") or card.get("xsecToken") or "")
         interact = card.get("interactInfo") or {}
         nm, na, nmiss = extract_metrics({"likes": interact.get("likedCount")})
@@ -1815,7 +1865,8 @@ def xiaohongshu_profile(
                 extra={"type": card.get("type")} if card.get("type") else {},
             )
         )
-    return items, user_mod, {"backend": "xiaohongshu_rednote_en_profile_ssr"}
+    return items, user_mod, {"backend": "xiaohongshu_rednote_en_profile_ssr",
+                             "warnings": ["unlinked_posts_skipped"] if skipped else []}
 
 
 def xiaohongshu_collection(
@@ -1877,10 +1928,9 @@ def wechat_channels_post(
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     raw = url.strip()
-    m_short = re.search(r"(?:weixin\.qq\.com/sph/|[?&]id=)([A-Za-z0-9_-]+)", raw)
-    if not m_short:
-        raise ValueError(f"Expected WeChat Channels share URL (weixin.qq.com/sph/<short>), got {url!r}")
-    short_uri = m_short.group(1)
+    short_uri = channels_share_id(raw)
+    if not short_uri:
+        raise PublicSourceError("unsupported_filter", "Use a public weixin.qq.com/sph/ share link or a finder-preview share URL.")
     body = json.dumps({"baseReq": {"generalToken": ""}, "shortUri": short_uri}).encode("utf-8")
     resp = transport(
         "POST",
@@ -1894,22 +1944,32 @@ def wechat_channels_post(
         15.0,
         True,
     )
-    if resp.status != 200:
+    if resp.status not in (200, 201):
         raise RuntimeError(f"WeChat Channels get_feed_info returned HTTP {resp.status}")
     payload = resp.json()
-    if payload.get("errCode") not in (0, None):
-        raise RuntimeError(f"WeChat Channels error errCode={payload.get('errCode')}: {payload.get('errMsg')}")
-    data = payload.get("data") or payload
-    contact = data.get("contact") or {}
-    obj_desc = data.get("objectDesc") or {}
-    metrics, approx, missing = extract_metrics(
-        {
-            "likes": _first_not_none(data.get("likeCount"), data.get("likeCountFmt")),
-            "bookmarks": _first_not_none(data.get("favCount"), data.get("favCountFmt")),
-            "shares": _first_not_none(data.get("forwardCount"), data.get("forwardCountFmt")),
-            "comments": _first_not_none(data.get("commentCount"), data.get("commentCountFmt")),
-        }
-    )
+    if not isinstance(payload, dict) or payload.get("errCode", None if resp.status == 201 else 0) not in (0, "0"):
+        raise PublicSourceError("share_unavailable", "The public share could not be verified. Check the original share link.")
+    data = payload.get("data", payload)
+    if not isinstance(data, dict):
+        raise PublicSourceError("public_parse_failed", "No Channels share metadata returned.")
+    error = data.get("errMsg")
+    if isinstance(error, dict) and error.get("type", 0) not in (0, "0"):
+        raise PublicSourceError("share_unavailable", "Channels did not expose this share.")
+    feed = data.get("feedInfo", data)
+    if not isinstance(feed, dict):
+        raise PublicSourceError("public_parse_failed", "Unrecognized Channels feed.")
+    contact = data.get("authorInfo") or data.get("contact") or {}
+    contact = contact if isinstance(contact, dict) else {}
+    obj_desc = feed.get("objectDesc") or {}
+    description = feed.get("description") or (obj_desc.get("description") if isinstance(obj_desc, dict) else None)
+    text = clean_text(description) if isinstance(description, str) else None
+    if not text:
+        raise PublicSourceError("share_unavailable", "No public description. Check visibility or obtain a fresh share link.")
+    metrics, approx, missing = extract_metrics({
+        key: _first_not_none(feed.get(raw_key), feed.get(raw_key + "Fmt"))
+        for key, raw_key in (("likes", "likeCount"), ("bookmarks", "favCount"),
+                             ("shares", "forwardCount"), ("comments", "commentCount"))
+    })
     item = NormalizedItem(
         source_domain="social",
         provider_id="social_free",
@@ -1917,14 +1977,14 @@ def wechat_channels_post(
         item_type="post",
         canonical_url=f"https://weixin.qq.com/sph/{short_uri}",
         item_id=str(data.get("dynamicExportId") or data.get("exportId") or short_uri),
-        text=clean_text(obj_desc.get("description") or data.get("description")),
+        text=text,
         author_name=clean_text(contact.get("nickname") or data.get("nickname")),
         author_id=str(contact.get("username") or "") or None,
-        published_at=normalize_timestamp(data.get("createTime")),
+        published_at=normalize_timestamp(feed.get("createtime") or feed.get("createTime")),
         metrics=metrics,
         approx_metrics=approx,
         missing_fields=missing,
-        extra={"note": "Official anonymous preview API returns metadata and engagement counts only (no MP4 stream)."},
+        extra={"content_scope": "share_metadata"},
     )
     return [item], payload, {"backend": "wechat_channels_finder_preview_api"}
 
@@ -1932,6 +1992,86 @@ def wechat_channels_post(
 # =====================================================================
 # 8. KUAISHOU
 # =====================================================================
+
+
+def _room_streams(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    reps = deep_find_dicts(state, lambda d: "url" in d and ("qualityType" in d or "bitrate" in d), max_hits=8)
+    return [
+        {"quality": r.get("name") or r.get("qualityType"), "bitrate": r.get("bitrate"), "url": r.get("url")}
+        for r in reps if r.get("url")
+    ]
+
+
+def kuaishou_profile(
+    target: str, *, transport: HttpTransport = default_http_transport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    """Personal cards only from the exact public room or an explicitly supplied work."""
+    raw = target.strip()
+    p = urllib.parse.urlsplit(raw)
+    if p.hostname == "v.kuaishou.com" or re.fullmatch(r"/(?:short-video|fw/(?:photo|long-video))/[\w-]+/?", p.path):
+        posts, payload, _ = kuaishou_post(raw, transport=transport)
+        post = posts[0]
+        uid = str((payload.get("photo") or {}).get("userEid") or "")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", uid) or not post.author_name:
+            raise PublicSourceError("public_access_required", "The public video did not identify its creator.")
+        counts = payload.get("counts") or {}
+        metrics, approx, missing = extract_metrics({"followers": counts.get("fanCount"), "posts": counts.get("photoCount")})
+        card = NormalizedItem(
+            "social", "social_free", "kuaishou", "profile", f"https://www.kuaishou.com/profile/{uid}",
+            item_id=uid, author_id=uid, author_name=post.author_name, title=post.author_name,
+            metrics=metrics, approx_metrics=approx, missing_fields=missing,
+            extra={"content_scope": "post_author", "source_post_url": post.canonical_url},
+        )
+        return [card], counts, {"backend": "kuaishou_post_author"}
+    if p.hostname:
+        match = re.fullmatch(r"/(?:u|profile)/([a-zA-Z0-9_-]+)/?", p.path)
+        uid = match.group(1) if match else ""
+    else:
+        uid = raw.lstrip("@")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", uid):
+        raise PublicSourceError("unsupported_filter", "Use a Kuaishou creator ID, public room, profile or short-video link.")
+    room = f"https://live.kuaishou.com/u/{uid}"
+    for link, scope in ((room, "live_room"), ("https://live.kuaishou.com/", "featured_author")):
+        r = transport("GET", link, {"User-Agent": DEFAULT_UA, "Accept-Language": "zh-CN,zh;q=0.9"}, None, 12.0, True)
+        if r.status in (401, 403, 429):
+            break
+        if r.status != 200:
+            continue
+        state = extract_assigned_json(r.text(), "window.__INITIAL_STATE__=") or {}
+        if scope == "live_room":
+            rows = [state.get("liveroom") or {}]
+        else:
+            rows = (state.get("home") or {}).get("homeLiveStream") or []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            live = row.get("liveStream") if isinstance(row.get("liveStream"), dict) else {}
+            author = row.get("author") or live.get("user")
+            if not isinstance(author, dict) or author.get("privacy"):
+                continue
+            identifiers = {str(author[k]) for k in ("id", "user_id", "originUserId") if author.get(k)}
+            streams = _room_streams(live) if scope == "live_room" else []
+            # A legacy room can bind its broadcaster via the actual stream on
+            # the requested room page. Never use this exception on a list.
+            if uid not in identifiers and (identifiers or not streams or author is not live.get("user")):
+                continue
+            name = clean_text(author.get("name") or author.get("user_name"))
+            if not name:
+                continue
+            counts = author.get("counts") if isinstance(author.get("counts"), dict) else {}
+            metrics, approx, missing = extract_metrics({
+                "followers": _first_not_none(author.get("fansCount"), counts.get("fan")),
+                "posts": counts.get("photo"), "following": counts.get("follow"),
+            })
+            card = NormalizedItem(
+                "social", "social_free", "kuaishou", "profile", room, item_id=uid, author_id=uid,
+                title=name, author_name=name, text=clean_text(author.get("description")),
+                metrics=metrics, approx_metrics=approx, missing_fields=missing, extra={"content_scope": scope},
+            )
+            if streams:
+                card.extra["live_streams"] = streams
+            return [card], {"scope": scope}, {"backend": "kuaishou_" + scope}
+    raise PublicSourceError("public_access_required", "未找到该 ID 的公开作者卡片。可用 profiles 加快手公开作品链接和 --no-posts 查看作品作者。")
 
 
 def kuaishou_live(
@@ -1948,12 +2088,7 @@ def kuaishou_live(
     if resp.status != 200:
         raise RuntimeError(f"Kuaishou live room returned HTTP {resp.status}")
     state = extract_assigned_json(resp.text(), "window.__INITIAL_STATE__=") or {}
-    reps = deep_find_dicts(state, lambda d: "url" in d and ("qualityType" in d or "bitrate" in d), max_hits=8)
-    streams = [
-        {"quality": r.get("name") or r.get("qualityType"), "bitrate": r.get("bitrate"), "url": r.get("url")}
-        for r in reps
-        if r.get("url")
-    ]
+    streams = _room_streams(state)
     user_hits = deep_find_dicts(state, lambda d: "user_name" in d or ("name" in d and "fansCount" in d), max_hits=2)
     u = user_hits[0] if user_hits else {}
     caption_hits = deep_find_dicts(state, lambda d: "caption" in d and isinstance(d.get("caption"), str), max_hits=1)
@@ -2016,6 +2151,10 @@ def kuaishou_post(
         raise RuntimeError(f"Kuaishou simple/info returned HTTP {resp.status}")
     payload = resp.json()
     photo = payload.get("photo") or {}
+    if (payload.get("result", 1) != 1 or not isinstance(photo, dict)
+            or not (clean_text(photo.get("caption")) or photo.get("mainMvUrls") or
+                    (payload.get("atlas") or {}).get("list"))):
+        raise PublicSourceError("public_access_required", "No accessible Kuaishou work was returned for this link.")
     counts = payload.get("counts") or {}
     metrics, approx, missing = extract_metrics(
         {
@@ -2055,7 +2194,7 @@ def kuaishou_post(
         title=clean_text(photo.get("caption"), max_chars=120),
         text=clean_text(photo.get("caption")),
         author_name=clean_text(photo.get("userName")),
-        author_id=str(photo.get("userId")) if photo.get("userId") else None,
+        author_id=str(photo.get("userEid") or photo.get("userId") or "") or None,
         published_at=normalize_timestamp(photo.get("timestamp")),
         metrics=metrics,
         approx_metrics=approx,

@@ -807,7 +807,7 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
 
         # 2. Updated per Astra BLOCKER #3: even >5 URLs in `auto` mode tries free first to save credits!
         free_6_tr = _RouteTransport(
-            lambda m, u, h, b, f: _json_resp({"tweet": {"id": "1", "text": "Free tweet", "author": {"screen_name": "u"}}})
+            lambda m, u, h, b, f: _json_resp({"tweet": {"id": u.rsplit("/", 1)[1], "text": "Free tweet", "author": {"screen_name": "u"}}})
         )
         sba_unused_6 = _MockSbaTransport([])
         router_free_6 = TieredSocialProvider(
@@ -819,6 +819,7 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         b_env = router_free_6.fetch("post", urls_6)
         self.assertEqual(b_env.status, "completed")
         self.assertEqual(len(b_env.items), 6)
+        self.assertEqual({item.canonical_url for item in b_env.items}, set(urls_6))
         self.assertEqual(len(sba_unused_6.calls), 0)
 
         # 3. Tier-2 official beats SBA for Threads search (0 credits!)

@@ -15,6 +15,7 @@ and zero API key:
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import urllib.parse
@@ -53,6 +54,29 @@ DOUYIN_BOARDS: Dict[str, Dict[str, str]] = {
     "challenge": {"board_type": "2", "board_sub_type": "hotspot_challenge"},
     "seeding": {"board_type": "2", "board_sub_type": "seeding"},
     "city": {"board_type": "1", "board_sub_type": "110000"},
+}
+
+_BOARDS = {
+    "douyin": set(DOUYIN_BOARDS),
+    "bilibili": {"all", "popular", "ranking", "search", "hotword"},
+    "weibo": {"all", "social", "socialevent", "news"},
+    "zhihu": {"all", "search"},
+}
+
+
+def _first_value(*values: Any) -> Any:
+    return next((v for v in values if v is not None and v != ""), None)
+
+
+# Each fallback must describe the same type of chart. Never mix videos and hot words.
+_CHART_MIRRORS = {
+    ("bilibili", "hotword"): ("bilibili-hot-search", None),
+    ("bilibili", "search"): ("bilibili-hot-search", None),
+    ("weibo", "all"): ("weibo", "KqndgxeLl9"),
+    ("zhihu", "all"): ("zhihu", "mproPpoq6O"),
+    ("douyin", "all"): ("douyin", "DpQvNABoNE"),
+    ("wechat", "all"): (None, "WnBe01o371"),
+    **{("weibo", b): (None, "Om4ejl3vxE") for b in ("social", "socialevent", "news")},
 }
 
 
@@ -97,10 +121,26 @@ def fetch_hot(
                 }
             ],
         )
+    board = board.strip().lower()
+    allowed = _BOARDS.get(plat, {"all"})
+    if board not in allowed:
+        return ResearchEnvelope(
+            provider_id="social_free", domain="social", action="hot", status="failed",
+            coverage={"platform": plat}, billing={"charged_credits": 0, "charged_usd": 0.0},
+            errors=[{"platform": plat, "code": "unsupported_filter",
+                     "message": f"Supported --board values for {plat} are {', '.join(sorted(allowed))}."}],
+        )
+    limit = max(1, min(limit, 100))
     try:
-        items, raw_payload, _meta = fn(limit=max(1, min(limit, 100)), board=board, region=region, transport=transport)
-        if not items:
-            raise RuntimeError("The public chart returned no entries.")
+        try:
+            items, raw_payload, meta = fn(limit=limit, board=board, region=region, transport=transport)
+            items = [i for i in items if i.title or i.text]
+            if not items:
+                raise RuntimeError("The public chart returned no entries.")
+        except OPTIONAL_ERRORS:
+            if (plat, board) not in _CHART_MIRRORS:
+                raise
+            items, raw_payload, meta = _chart_fallback(plat, board, limit, transport)
     except Exception as exc:
         from .http_utils import redact_secrets
 
@@ -123,45 +163,74 @@ def fetch_hot(
         coverage={
             "platform": plat,
             "returned": len(items[:limit]),
+            "warnings": meta.get("warnings", []),
         },
         billing={"charged_credits": 0, "charged_usd": 0.0},
         hygiene=compute_hygiene_stats(raw_payload, items[:limit]),
     )
 
 
-def _newsnow_fallback(
-    newsnow_id: str,
-    platform: str,
-    *,
-    limit: int,
-    transport: HttpTransport,
-    primary_err: str = "",
-) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+def _chart_link(url: str, platform: str) -> bool:
     try:
-        nn = transport("GET", f"https://newsnow.busiyi.world/api/s?id={urllib.parse.quote(newsnow_id)}",
-                       {"Accept": "application/json"}, None, 10.0, True)
-        nn_payload = nn.json() if nn.status == 200 else {}
-        nn_rows = [x for x in nn_payload.get("items") or [] if isinstance(x, dict) and x.get("title")]
-    except OPTIONAL_ERRORS:
-        nn_rows = []
-    if not nn_rows:
-        # Do not substitute unrelated charts (e.g. daily videos for hot search terms).
-        board_id = {"zhihu": "mproPpoq6O", "douyin": "DpQvNABoNE", "weibo": "KqndgxeLl9"}.get(platform)
-        if not board_id:
-            raise RuntimeError(f"No alternative public chart for {platform} ({primary_err}).")
-        resp = transport("GET", f"https://tophub.today/n/{board_id}", {"User-Agent": DEFAULT_UA}, None, 10.0, True)
-        rows = re.findall(r'<td[^>]*class="al"[^>]*>.*?<a\s[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
-                          resp.text(), re.DOTALL | re.IGNORECASE) if resp.status == 200 else []
-        nn_rows = [{"title": strip_html(title), "url": url} for url, title in rows
-                   if detect_platform_from_url(url) == platform and strip_html(title)]
-        if not nn_rows:
-            raise RuntimeError(f"The primary and secondary charts are unavailable for {platform}.")
-        nn_payload = {"items": nn_rows}
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme not in {"https", "http"} or parsed.username is not None or
+                parsed.port is not None or detect_platform_from_url(url) != platform):
+            return False
+        if platform == "wechat":
+            return parsed.hostname == "mp.weixin.qq.com" and (
+                parsed.path.startswith("/s/") or (parsed.path == "/s" and bool(parsed.query)))
+        return True
+    except ValueError:
+        return False
+
+
+def _tophub_rows(page: str, platform: str, board: str) -> List[Dict[str, Any]]:
+    page = re.sub(r"<script\b[^>]*>.*?</script\s*>|<!--.*?-->", "", page, flags=re.I | re.S)
+    if platform == "weibo" and board != "all" and not re.search(r"<title>\s*微博社会榜", page, re.I):
+        return []
+    # Current tables use plain cells. Older pages wrap titles in a div or use class="al".
+    row = re.compile(r'<td\b[^>]*>\s*(?:<div\b[^>]*>\s*)?<a\b[^>]*\shref=["\x27]([^"\x27]+)["\x27][^>]*>'
+                     r'(.*?)</a\s*>', re.I | re.S)
+    rows = []
+    seen = set()
+    for target, label in row.findall(page):
+        url = html.unescape(target)
+        if url in seen or re.fullmatch(r"\s*<i\b[^>]*>.*?</i>\s*", label, re.I | re.S):
+            continue
+        title = clean_text(strip_html(label))
+        if title and _chart_link(url, platform):
+            rows.append({"title": title, "url": url})
+            seen.add(url)
+    return rows
+
+
+def _chart_fallback(
+    platform: str, board: str, limit: int, transport: HttpTransport,
+) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+    newsnow_id, board_id = _CHART_MIRRORS[(platform, board)]
+    rows: List[Dict[str, Any]] = []
+    source = "newsnow"
+    if newsnow_id:
+        try:
+            nn = transport("GET", f"https://newsnow.busiyi.world/api/s?id={newsnow_id}",
+                           {"Accept": "application/json"}, None, 10.0, True)
+            payload = nn.json() if nn.status == 200 else {}
+            rows = [x for x in payload.get("items") or [] if isinstance(x, dict) and
+                    clean_text(x.get("title")) and _chart_link(str(x.get("url") or ""), platform)]
+        except OPTIONAL_ERRORS:
+            rows = []
+    if not rows and board_id:
+        source = "tophub"
+        response = transport("GET", f"https://tophub.today/n/{board_id}", {"User-Agent": DEFAULT_UA}, None, 10.0, True)
+        if response.status == 200:
+            rows = _tophub_rows(response.text(), platform, board)
+    if not rows:
+        raise RuntimeError(f"No matching public chart available for {platform} ({board}).")
     items: List[NormalizedItem] = []
-    for idx, row in enumerate(nn_rows[:limit], 1):
+    for idx, row in enumerate(rows[:limit], 1):
         extra_obj = row.get("extra") if isinstance(row.get("extra"), dict) else {}
-        heat_raw = str(extra_obj.get("info") or "").replace("热度", "").strip()
-        metrics, approx, missing = extract_metrics({"views": heat_raw or None})
+        heat_raw = str(extra_obj.get("info", "")).replace("热度", "").strip()
+        metrics, approx, missing = extract_metrics({"heat": heat_raw or None})
         items.append(
             NormalizedItem(
                 source_domain="social",
@@ -178,7 +247,8 @@ def _newsnow_fallback(
                 extra={"hot_rank": idx, "detail_text": clean_text(extra_obj.get("info"))},
             )
         )
-    return items, nn_payload, {"backend": f"{platform}_newsnow_fallback", "newsnow_id": newsnow_id}
+    return items, {"items": rows}, {"backend": f"{platform}_{source}_fallback", "board": board,
+                                    "warnings": [f"chart_fallback_{source}"]}
 
 
 def _hot_douyin(
@@ -188,7 +258,7 @@ def _hot_douyin(
     region: str,
     transport: HttpTransport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    board_key = board.lower() if board.lower() in DOUYIN_BOARDS else "all"
+    board_key = board.lower()
     params = {
         "device_platform": "webapp",
         "aid": "6383",
@@ -208,7 +278,9 @@ def _hot_douyin(
         True,
     )
     if resp.status != 200 or not resp.body:
-        return _newsnow_fallback("douyin", "douyin", limit=limit, transport=transport, primary_err=f"HTTP {resp.status}")
+        if board_key != "all":
+            raise RuntimeError(f"Douyin {board_key} chart unavailable. No general chart was substituted.")
+        raise RuntimeError("Douyin public chart unavailable.")
     payload = resp.json()
     data = payload.get("data") or {}
     words = list(data.get("word_list") or [])
@@ -217,7 +289,7 @@ def _hot_douyin(
         word = clean_text(entry.get("word"))
         if not word:
             continue
-        metrics, approx, missing = extract_metrics({"views": entry.get("hot_value")})
+        metrics, approx, missing = extract_metrics({"heat": entry.get("hot_value")})
         items.append(
             NormalizedItem(
                 source_domain="social",
@@ -254,14 +326,16 @@ def _hot_bilibili(
     if b in {"search", "hotword"}:
         url = f"https://api.bilibili.com/x/web-interface/wbi/search/square?limit={min(limit, 50)}"
         resp = transport("GET", url, headers, None, 15.0, True)
-        payload = resp.json()
+        payload = resp.json() if resp.status == 200 and resp.body else {}
         rows = (((payload.get("data") or {}).get("trending") or {}).get("list")) or []
+        if not rows or payload.get("code", 0) != 0:
+            raise RuntimeError("Bilibili hot words unavailable.")
         items: List[NormalizedItem] = []
         for idx, row in enumerate(rows[:limit], 1):
             kw = clean_text(row.get("show_name") or row.get("keyword"))
             if not kw:
                 continue
-            metrics, approx, missing = extract_metrics({"views": row.get("hot_id")})
+            metrics, approx, missing = extract_metrics({})
             items.append(
                 NormalizedItem(
                     source_domain="social",
@@ -288,10 +362,10 @@ def _hot_bilibili(
 
     resp = transport("GET", url, headers, None, 15.0, True)
     if resp.status != 200:
-        return _newsnow_fallback("bilibili-hot-search", "bilibili", limit=limit, transport=transport, primary_err=f"HTTP {resp.status}")
+        raise RuntimeError(f"Bilibili video chart returned HTTP {resp.status}. Use --board hotword for keywords.")
     payload = resp.json()
     if payload.get("code") != 0:
-        return _newsnow_fallback("bilibili-hot-search", "bilibili", limit=limit, transport=transport, primary_err=f"code={payload.get('code')}")
+        raise RuntimeError("Bilibili video chart is unavailable. Use --board hotword for keywords.")
     rows = (payload.get("data") or {}).get("list") or []
     items = []
     for idx, row in enumerate(rows[:limit], 1):
@@ -386,12 +460,13 @@ def _hot_weibo(
                     break
             if s_items:
                 return s_items, {"board": "socialevent", "count": len(s_items)}, {"backend": "weibo_s_socialevent", "board": "social"}
+        raise RuntimeError("Weibo social chart unavailable. Request --board all separately for general trends.")
 
     headers = {"Referer": "https://weibo.com/hot/search", "Accept": "application/json"}
     url = "https://weibo.com/ajax/statuses/hot_band"
     resp = transport("GET", url, headers, None, 15.0, True)
     if resp.status != 200:
-        return _newsnow_fallback("weibo", "weibo", limit=limit, transport=transport, primary_err=f"HTTP {resp.status}")
+        raise RuntimeError("Weibo general chart unavailable.")
     payload = resp.json()
     band_list = (payload.get("data") or {}).get("band_list") or []
     items: List[NormalizedItem] = []
@@ -399,7 +474,7 @@ def _hot_weibo(
         word = clean_text(entry.get("word") or entry.get("note"))
         if not word:
             continue
-        metrics, approx, missing = extract_metrics({"views": entry.get("raw_hot") or entry.get("num")})
+        metrics, approx, missing = extract_metrics({"heat": _first_value(entry.get("raw_hot"), entry.get("num"))})
         items.append(
             NormalizedItem(
                 source_domain="social",
@@ -476,9 +551,9 @@ def _hot_zhihu(
             heat_str = str(row.get("detail_text") or "").replace("热度", "").strip()
             metrics, approx, missing = extract_metrics(
                 {
-                    "views": heat_str or None,
-                    "comments": target.get("answer_count"),
-                    "bookmarks": target.get("follower_count"),
+                    "heat": heat_str or None,
+                    "answers": target.get("answer_count"),
+                    "question_followers": target.get("follower_count"),
                 }
             )
             items.append(
@@ -501,7 +576,7 @@ def _hot_zhihu(
         if items:
             return items, payload, {"backend": "zhihu_open_hot_list", "max_available": 30}
 
-    return _newsnow_fallback("zhihu", "zhihu", limit=limit, transport=transport, primary_err=f"HTTP {resp.status}")
+    raise RuntimeError("Zhihu public chart unavailable.")
 
 
 def _hot_kuaishou(
@@ -552,7 +627,7 @@ def _hot_kuaishou(
             if photo_ids
             else f"https://www.kuaishou.com/search/video?searchKey={urllib.parse.quote(name)}"
         )
-        metrics, approx, missing = extract_metrics({"views": row.get("hotValue")})
+        metrics, approx, missing = extract_metrics({"heat": row.get("hotValue")})
         items.append(
             NormalizedItem(
                 source_domain="social",
@@ -614,11 +689,12 @@ def _hot_xiaohongshu(
         title = clean_text(entry.get("query") or entry.get("title") or entry.get("name") or entry.get("word"))
         if not title:
             continue
-        slug = entry.get("queryId") or entry.get("id") or entry.get("slug") or urllib.parse.quote(title)
+        slug = entry.get("queryId") or entry.get("id") or entry.get("slug") or title
         metrics, approx, missing = extract_metrics(
             {
-                "views": entry.get("searchUv") or entry.get("hotScore") or entry.get("score"),
-                "posts": entry.get("noteCount") or entry.get("count"),
+                "search_users": entry.get("searchUv"),
+                "heat": _first_value(entry.get("hotScore"), entry.get("score")),
+                "posts": _first_value(entry.get("noteCount"), entry.get("count")),
             }
         )
         items.append(
@@ -627,7 +703,7 @@ def _hot_xiaohongshu(
                 provider_id="social_free",
                 platform="xiaohongshu",
                 item_type="hot_topic",
-                canonical_url=f"https://www.rednote.com/en/trends?topic={urllib.parse.quote(str(slug))}",
+                canonical_url=f"https://www.rednote.com/en/trends?topic={urllib.parse.quote(str(slug), safe='')}",
                 item_id=str(entry.get("queryId") or entry.get("id") or idx),
                 title=title,
                 text=clean_text(entry.get("desc") or entry.get("summary")),
@@ -721,7 +797,7 @@ def _hot_x(
                     name = clean_text(entry.get("name") or entry.get("title") or entry.get("query"))
                     if not name:
                         continue
-                    metrics, approx, missing = extract_metrics({"posts": entry.get("tweet_volume") or entry.get("posts")})
+                    metrics, approx, missing = extract_metrics({"posts": _first_value(entry.get("tweet_volume"), entry.get("posts"))})
                     items.append(
                         NormalizedItem(
                             source_domain="social",
@@ -780,7 +856,8 @@ def _hot_x(
         )
         if len(items) >= limit:
             break
-    return items, {"source": "trends24.in", "count": len(items)}, {"backend": "trends24_html"}
+    return items, {"source": "trends24.in", "count": len(items)}, {"backend": "trends24_html",
+                                                                "warnings": ["chart_fallback_trends24"]}
 
 
 def _hot_wechat(
@@ -827,41 +904,4 @@ def _hot_wechat(
             )
             if len(items) >= limit:
                 break
-        if items:
-            return items, {"count": len(items)}, {}
-
-    # Fallback: TopHub WeChat 24h hot articles board
-    th = transport("GET", "https://tophub.today/n/WnBe01o371", {"User-Agent": DEFAULT_UA, "Accept": "text/html"}, None, 15.0, True)
-    if th.status != 200:
-        raise RuntimeError(f"WeChat trending feed unavailable (HTTP {th.status})")
-    rows = re.findall(
-        r'<td class="al"><a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a></td>',
-        th.text(),
-        re.IGNORECASE | re.DOTALL,
-    )
-    for href, raw_title in rows:
-        title = clean_text(strip_html(raw_title))
-        if not title or title in seen:
-            continue
-        seen.add(title)
-        idx = len(items) + 1
-        verified_url = href.replace("&amp;", "&") if href.startswith("https://mp.weixin.qq.com/") else None
-        metrics, approx, missing = extract_metrics({})
-        items.append(
-            NormalizedItem(
-                source_domain="social",
-                provider_id="social_free",
-                platform="wechat",
-                item_type="hot_topic",
-                canonical_url=verified_url,
-                item_id=str(idx),
-                title=title,
-                metrics=metrics,
-                approx_metrics=approx,
-                missing_fields=missing,
-                extra={"hot_rank": idx},
-            )
-        )
-        if len(items) >= limit:
-            break
-    return items, {"count": len(items)}, {}
+    return items, {"count": len(items)}, {"backend": "wechat_curated_articles"}
