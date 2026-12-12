@@ -36,6 +36,21 @@ from ..social_free.http_utils import (
 )
 
 
+class _QuotaUnavailable(RuntimeError):
+    """Do not turn a failed free-quota check into a billable fallback."""
+
+
+def _zhihu_rows(payload: Any) -> List[Any]:
+    # REST uses Data.Items. Some CLI versions unwrap the list or use lower case.
+    if isinstance(payload, dict) and payload.get("Code", payload.get("code", 0)) not in (0, "0"):
+        raise RuntimeError("Zhihu search returned a service error")
+    data = payload.get("Data", payload.get("data", payload)) if isinstance(payload, dict) else payload
+    rows = data.get("Items", data.get("items")) if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise RuntimeError("Unrecognized Zhihu search response")
+    return rows
+
+
 class SocialOfficialProvider(ResearchProvider):
     """Use configured official credentials and CLIs for supported actions."""
 
@@ -175,6 +190,7 @@ class SocialOfficialProvider(ResearchProvider):
         raw_blobs: List[Any] = []
         errors: List[Dict[str, Any]] = []
         backends: List[str] = []
+        zhihu_budget: Optional[int] = None
 
         for raw_q in queries:
             if isinstance(raw_q, dict):
@@ -202,6 +218,8 @@ class SocialOfficialProvider(ResearchProvider):
                 elif plat in {"facebook", "instagram"} and self._meta_token:
                     items, raw, meta = self._meta_ads_search(plat, qtext, limit=limit, country=str(options.get("region") or "US"))
                 elif plat == "zhihu" and self._has_zhihu_official():
+                    if self._zhihu_token:
+                        zhihu_budget = self._reserve_zhihu_search(zhihu_budget)
                     items, raw, meta = self._zhihu_official_search(qtext, limit=limit)
                 else:
                     raise RuntimeError(f"No configured official free search channel for platform '{plat}'.")
@@ -211,6 +229,8 @@ class SocialOfficialProvider(ResearchProvider):
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:official")
+            except _QuotaUnavailable as exc:
+                errors.append({"platform": plat, "query": qtext, "code": "official_quota_unavailable", "message": str(exc)})
             except Exception as exc:
                 errors.append({"platform": plat, "query": qtext, "code": "official_channel_failed", "message": redact_secrets(exc)})
 
@@ -701,26 +721,43 @@ class SocialOfficialProvider(ResearchProvider):
             )
         return items, payload, {"backend": "meta_ad_library_api"}
 
+    def _zhihu_get(self, path: str, params: Dict[str, Any]) -> Any:
+        resp = self.transport(
+            "GET", f"https://developer.zhihu.com/api/v1/{path}?{urllib.parse.urlencode(params)}",
+            {"Authorization": f"Bearer {self._zhihu_token}", "X-Request-Timestamp": str(int(time.time())),
+             "Content-Type": "application/json", "Accept": "application/json"},
+            None, 15.0, False,
+        )
+        if resp.status != 200:
+            raise RuntimeError(f"Zhihu Open API returned HTTP {resp.status}")
+        return resp.json()
+
+    def _reserve_zhihu_search(self, budget: Optional[int]) -> int:
+        """Bound this batch locally too, because the shared quota counter can lag."""
+        exhausted = "Zhihu free search quota exhausted. Search skipped."
+        if budget == 0:
+            raise _QuotaUnavailable(exhausted)
+        try:
+            payload = self._zhihu_get("quota", {"APIIDs": "zhihu_search"})
+        except Exception as exc:
+            raise _QuotaUnavailable("Could not verify Zhihu free search quota. Search skipped.") from exc
+        unknown = "No reliable Zhihu free search quota. Search skipped."
+        if not isinstance(payload, dict) or str(payload.get("Code")) != "0" or not isinstance(payload.get("Data"), list):
+            raise _QuotaUnavailable(unknown)
+        remaining = [
+            row.get("RemainingQuota") for row in payload["Data"]
+            if isinstance(row, dict) and row.get("APIID") == "zhihu_search"
+        ]
+        if len(remaining) != 1 or type(remaining[0]) is not int or remaining[0] < 0:
+            raise _QuotaUnavailable(unknown)
+        if remaining[0] == 0:
+            raise _QuotaUnavailable(exhausted)
+        verified = remaining[0] if budget is None else min(budget, remaining[0])
+        return verified - 1
+
     def _zhihu_official_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        q_clean = query.lstrip("-").strip() or query.strip()
         if self._zhihu_token:
-            qs = urllib.parse.urlencode({"Query": q_clean, "Count": min(limit, 10)})
-            resp = self.transport(
-                "GET",
-                f"https://developer.zhihu.com/api/v1/content/zhihu_search?{qs}",
-                {
-                    "Authorization": f"Bearer {self._zhihu_token}",
-                    "X-Request-Timestamp": str(int(time.time())),
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
-                None,
-                15.0,
-                True,
-            )
-            if resp.status != 200:
-                raise RuntimeError(f"Zhihu Open API returned HTTP {resp.status}")
-            payload = resp.json()
+            payload = self._zhihu_get("content/zhihu_search", {"Query": query.strip(), "Count": min(limit, 10)})
         else:
             if query.strip().startswith("-"):
                 raise ValueError("Invalid search query starting with '-'.")
@@ -729,13 +766,19 @@ class SocialOfficialProvider(ResearchProvider):
             if rc != 0 or not stdout.strip():
                 raise RuntimeError("zhihu-cli search returned non-zero status")
             payload = json.loads(stdout)
-        rows = payload if isinstance(payload, list) else payload.get("items") or payload.get("data") or []
+        rows = _zhihu_rows(payload)
         items: List[NormalizedItem] = []
         for row in rows[:limit]:
             if not isinstance(row, dict):
                 continue
+            url = clean_text(row.get("Url") or row.get("url"))
+            title = clean_text(row.get("Title") or row.get("title"))
+            text = clean_text(row.get("ContentText") or row.get("snippet") or row.get("excerpt"))
+            if not (url or title or text):
+                continue
             metrics, approx, missing = extract_metrics(
-                {"likes": row.get("voteup_count"), "comments": row.get("comment_count")}
+                {"likes": row.get("VoteUpCount", row.get("voteup_count")),
+                 "comments": row.get("CommentCount", row.get("comment_count"))}
             )
             items.append(
                 NormalizedItem(
@@ -743,17 +786,20 @@ class SocialOfficialProvider(ResearchProvider):
                     provider_id=self.provider_id,
                     platform="zhihu",
                     item_type="search_hit",
-                    canonical_url=clean_text(row.get("url")),
-                    item_id=str(row.get("content_id") or row.get("id") or ""),
-                    title=clean_text(row.get("title")),
-                    text=clean_text(row.get("snippet") or row.get("excerpt")),
-                    author_name=clean_text(row.get("author")),
+                    canonical_url=url,
+                    item_id=clean_text(row.get("ContentID") or row.get("content_id") or row.get("id")),
+                    title=title,
+                    text=text,
+                    author_name=clean_text(row.get("AuthorName") or row.get("author_name") or row.get("author")),
+                    published_at=normalize_timestamp(row.get("CreateTime") or row.get("create_time")),
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
                 )
             )
-        return items, payload, {"backend": "zhihu_open_platform_cli"}
+        if rows and not items:
+            raise RuntimeError("Unrecognized Zhihu search items")
+        return items, payload, {"backend": "zhihu_open_api" if self._zhihu_token else "zhihu_open_platform_cli"}
 
     def _douyin_open_cli_text(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         video_id = douyin_video_id(target, transport=self.transport)

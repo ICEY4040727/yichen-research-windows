@@ -211,7 +211,7 @@ class TieredSocialProvider(ResearchProvider):
                     eq = str(err.get("query") or "")
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
                     if (ep and eq and sba_ready and search_type == "content" and (ep, eq) not in no_charge_queries
-                            and err.get("code") not in {"empty_result", "unsupported_filter"}
+                            and err.get("code") not in {"empty_result", "unsupported_filter", "official_quota_unavailable"}
                             and (cov is None or cov.tier3_sba_live)):
                         sba_qs.append({"platform": ep, "query": eq})
                     else:

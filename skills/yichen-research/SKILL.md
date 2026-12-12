@@ -11,6 +11,7 @@ Use `yichen-research` from PATH. If absent, run `python3 -IB <skill-directory>/s
 
 - Start with `matrix` for supported operations, `doctor` for detected configuration, and `doctor --tier free --live` for one public sample per platform. A positive sample covers that operation only. `matrix --live` overlays paid availability. It submits no jobs.
 - Use **`--tier free`** for public research without SocialBatch charges. Include `--read-limit 0` to skip optional body reads. Use `--tier official` for authorized APIs or CLIs. A detected key or binary alone cannot establish access. Keep platform approval, quota and usage restrictions in view.
+- For Zhihu API searches, inject `ZHIHU_OPEN_TOKEN` through the credential manager. The direct API checks daily free quota before each query. On `official_quota_unavailable`, stop that query. A CLI bridge uses its own account settings. Shared counters can lag across processes.
 - Use **`--tier local`** for local-only lookups. An explicit archive query must stay local. Use public article exports or approved tools only. Do not open desktop messaging apps. Keep private search terms out of automatic fallback.
 - Default `--tier auto` can submit paid jobs if a paid key is present. Use it only with an authorized budget. Opt-in local bridges can run before public data. Ordinary work then tries matching public and official sources before paid fallback. Keep ads on Meta's authorized ad search. Preserve the requested content type, filters and optional fields.
 

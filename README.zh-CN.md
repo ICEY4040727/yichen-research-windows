@@ -32,6 +32,7 @@ yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-lim
 
 - `--tier free` 只走公开渠道。部分搜索会向第三方检索服务发送关键词。每个查询默认尝试补读前两条公开内容，`--read-limit 0` 关闭补读，上限 10。B 站合集预览、微博索引、Reddit 归档及网页摘要不能代表完整历史。TikTok 的 `--include-replies` 与顶层评论共用条数上限。
 - `--tier official` 只走已授权的平台通道。密钥名见 [.env.example](.env.example)，也可使用已授权的抖音或知乎工具。权限、审核和额度由平台决定。Meta 广告搜索要指定 `--search-type ads` 和适用的 `--region`，普通内容不会被算作广告。
+- 通过密钥管理器注入 `ZHIHU_OPEN_TOKEN` 后，可用 `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2` 验证。直连知乎搜索前会查询[每日限免额度](https://developer.zhihu.com/docs?key=quota)。额度不足或无法确认时跳过该次搜索，并阻止该查询自动转付费。同一批次会在本地扣减可用次数。额度在账户内共享，其他进程可能同时消费，平台计数可能延迟。使用独立的知乎 CLI 时，按该工具的规则检查额度。
 - `--tier local` 可读取已配置的本地工具或公众号导出。用 `collection wechat:archive` 读文章归档，可用 `YICHEN_WECHAT_ARCHIVE` 指定目录、索引或 JSONL。默认不把本地扩展加入自动模式。私有检索请明确选择本地层，防止失败后把查询发送到外部。
 
 ## 费用和断点恢复

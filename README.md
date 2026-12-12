@@ -34,6 +34,7 @@ yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-lim
 
 - Choose `--tier free` to use public sources. Keyword discovery can send queries to external search providers. Public body reads default to two candidates per query, configurable via `--read-limit 0` through `10`. Label snippets, previews and archived summaries. `comments --include-replies` shares the TikTok item limit between replies and top-level comments.
 - Choose `--tier official` for permitted API or CLI access. See [.env.example](.env.example). Platform approvals and quotas apply. Meta ad search uses `--search-type ads` and an appropriate `--region`.
+- With `ZHIHU_OPEN_TOKEN` injected, test the direct API with `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2`. It checks the [daily free allowance](https://developer.zhihu.com/docs?key=quota) before each search and counts requests within the batch. Missing or exhausted allowance blocks that search and its automatic paid fallback. Other clients share this allowance and counters may lag. A separate Zhihu CLI manages its own usage.
 - Choose `--tier local` to keep a query with the configured local adapters. Use `collection wechat:archive` for exported articles. `YICHEN_WECHAT_ARCHIVE` accepts an export directory, batch index or JSONL file. Local bridges are excluded from automatic routing by default. Use explicit local mode for private queries.
 
 ## Billing and recovery

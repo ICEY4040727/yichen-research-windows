@@ -1,11 +1,12 @@
-# yichen-research-skill 0.3.0 · 2026-12-12
+# yichen-research-skill 0.3.1 · 2026-12-12
 
 - 目标为 16 个社媒平台的公开、官方、本地和付费查询。网页、电商、SEO、独立广告库和学术插件仍是预留项。
 - 修复了免费能力表、主页和广告类型、可选字段失败、抖音文案参数、快手合集、TikTok 分页与回复，以及公众号导出桥接。
 - 付费 CLI 先查状态与报价，支持单次预算和本地未结批次恢复。已识别批次用 `batch <id> --wait` 或 `batch <id> --offset <next_offset>` 续读。
-- 运行 `python3 -IB scripts/test_offline.py` 复验离线回归。本轮 113 项通过，测试进程未尝试联网。
+- 运行 `python3 -IB scripts/test_offline.py` 复验离线回归。0.3.1 新增知乎原始响应、旧格式、限额和路由测试。
 - 构建可用 `python3 -IB scripts/package_skill.py work/build-1/yichen-research`，输出目录须为新目录，安装通过统一 Skill 同步器完成。
 - 本轮四端入口、公开层 16 平台样本、YouTube 和抖音官方数据、本地 X 与文章归档、64 组付费报价和 5 个付费批次均有验收记录。回执与密钥不入库。
 - `yichen-research --tier free doctor --live` 每个平台只抽一项。Reddit 归档偶发超时，索引回退记为部分结果。B 站合集预览不代表完整投稿。
-- 取得平台授权后再跑 `yichen-research --tier official doctor --live` 验证 Threads、Reddit、Meta 广告库和知乎。当前未完成这四项真实授权验证。
+- 知乎 REST 已实取 2 条，按 `Data.Items` 解析。注入 `ZHIHU_OPEN_TOKEN` 后用 `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2` 复验。额度不足或不明时跳过查询，不自动转付费。共享额度存在计数延迟。
+- Threads、Reddit、Meta 广告库仍缺真实授权验收。取得权限后用 `yichen-research --tier official doctor --live` 和对应业务查询核实。
 - 使用 `yichen-research matrix --live` 比较付费可用操作。不要为了回归重投已结算任务。详见 `README.zh-CN.md`、`skills/yichen-research/SKILL.md`。
