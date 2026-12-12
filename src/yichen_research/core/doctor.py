@@ -40,6 +40,13 @@ _META_ACCESS_HINTS = {
     "meta_graph_token_invalid": "Meta 用户口令无效或已过期。请为广告库应用重新授权。",
 }
 
+_THREADS_ACCESS_HINTS = {
+    "threads_keyword_search_permission_denied": "缺少关键词搜索权限",
+    "threads_profile_discovery_permission_denied": "公开主页查询权限不足",
+    "threads_trending_topics_permission_denied": "热榜权限不足",
+    "threads_token_invalid": "口令无效或已过期",
+}
+
 
 def _probe(provider: Any, platform: str, action: str, value: str, **options: Any) -> Dict[str, Any]:
     started = time.monotonic()
@@ -63,6 +70,30 @@ def _probe(provider: Any, platform: str, action: str, value: str, **options: Any
         result["reason"] = "probe_failed"
     result["latency_ms"] = int((time.monotonic() - started) * 1000)
     return result
+
+
+def _threads_check(official: Any, sample: Dict[str, Any]) -> Dict[str, Any]:
+    # Standard access can restrict queries to the account's own posts.
+    # Preserve the original sample and try one fixed alternative only on a valid empty result.
+    sample["sample_query"] = _OFFICIAL_SAMPLES["threads_api"][2]
+    search = sample
+    if sample.get("reason") == "empty_result":
+        search = _probe(official, "threads", "search", "AI")
+        search["sample_query"] = "AI"
+    operations = {
+        "search": search,
+        "hot": _probe(official, "threads", "hot", "", region="US"),
+        "profile": _probe(official, "threads", "profile", "@threads"),
+    }
+    for row in operations.values():
+        row["authorized"] = True if row["ok"] else None
+        if row.get("reason") in _THREADS_ACCESS_HINTS:
+            row["authorized"] = False
+    passed = sum(row["ok"] for row in operations.values())
+    complete = passed == len(operations)
+    denied = all(row["authorized"] is False for row in operations.values())
+    return {"authorized": True if complete else False if denied else None, "data_ok": complete,
+            "partial": 0 < passed < len(operations), "sample": sample, "operations": operations}
 
 
 def run_doctor(
@@ -118,6 +149,11 @@ def run_doctor(
                 continue
             options = {"search_type": "ads", "region": "DE"} if key == "meta_graph_and_ads" else {}
             probe = _probe(official, *_OFFICIAL_SAMPLES[key], **options)
+            if key == "threads_api":
+                check.update(_threads_check(official, probe))
+                if not check["data_ok"]:
+                    report["ok"] = False
+                continue
             # An explicit denial concerns this operation, not the entire login.
             authorized = True if probe["ok"] else None
             if key == "meta_graph_and_ads" and probe.get("reason") in _META_ACCESS_HINTS:
@@ -158,7 +194,19 @@ def render_doctor_markdown(report: Dict[str, Any]) -> str:
     ]
     for key, label in _OFFICIAL_LABELS:
         ch = official["checks"][key]
-        lines.append(f"| {label} | {'有' if ch['configured'] else '无'} | {mark(ch['authorized'])} | {mark(ch['data_ok'])} |")
+        data = "部分通过" if ch.get("partial") else mark(ch["data_ok"])
+        auth = "分项见下" if ch.get("partial") else mark(ch["authorized"])
+        lines.append(f"| {label} | {'有' if ch['configured'] else '无'} | {auth} | {data} |")
+    operations = official["checks"].get("threads_api", {}).get("operations")
+    if operations:
+        lines.extend(["", "Threads 只验证下列样本，搜索范围和可查账号取决于应用审核。"])
+        if operations["search"].get("sample_query") == "AI":
+            lines.append("- technology 查询为空，补测 AI。")
+        for action, label in [("hot", "美国热榜"), ("search", "关键词搜索"), ("profile", "公开主页 @threads")]:
+            row = operations[action]
+            reason = row.get("reason", "未通过")
+            outcome = f"通过，取得 {row['items']} 条" if row["ok"] else _THREADS_ACCESS_HINTS.get(reason, reason)
+            lines.append(f"- {label}（{outcome}）")
     reason = official["checks"].get("meta_graph_and_ads", {}).get("sample", {}).get("reason")
     if reason in _META_ACCESS_HINTS:
         lines += ["", _META_ACCESS_HINTS[reason]]

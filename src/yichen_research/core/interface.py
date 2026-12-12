@@ -180,6 +180,7 @@ class NormalizedItem:
             out["approx_metrics"] = dict(self.approx_metrics)
         _PUBLIC_EXTRA_KEYS = {
             "hot_rank",
+            "country_code",
             "video_url",
             "audio_url",
             "audio_urls",

@@ -40,7 +40,7 @@ class _QuotaUnavailable(RuntimeError):
     """Do not turn a failed free-quota check into a billable fallback."""
 
 
-class _MetaAdAccessError(RuntimeError):
+class _MetaAccessError(RuntimeError):
     """Only surface known Graph errors. Never forward the raw account response."""
 
     def __init__(self, code: str, message: str):
@@ -239,7 +239,7 @@ class SocialOfficialProvider(ResearchProvider):
                 backends.append(f"{plat}:official")
             except _QuotaUnavailable as exc:
                 errors.append({"platform": plat, "query": qtext, "code": "official_quota_unavailable", "message": str(exc)})
-            except _MetaAdAccessError as exc:
+            except _MetaAccessError as exc:
                 errors.append({"platform": plat, "query": qtext, "code": exc.code, "message": str(exc)})
             except Exception as exc:
                 errors.append({"platform": plat, "query": qtext, "code": "official_channel_failed", "message": redact_secrets(exc)})
@@ -292,7 +292,11 @@ class SocialOfficialProvider(ResearchProvider):
                 continue
             try:
                 if act == "hot" and plat == "threads" and self._threads_token:
-                    items, raw, meta = self._threads_trending(limit=limit)
+                    if region not in {"BR", "JP", "TW", "US", "VN"}:
+                        errors.append({"platform": plat, "target": target, "code": "unsupported_filter",
+                                       "message": "Threads trends support BR, JP, TW, US and VN."})
+                        continue
+                    items, raw, meta = self._threads_trending(region=region, limit=limit)
                 elif act == "hot" and plat == "youtube" and self._youtube_key:
                     items, raw, meta = self._youtube_most_popular(region=region, limit=limit)
                 elif act == "hot" and plat == "reddit" and self._has_reddit_oauth():
@@ -330,6 +334,8 @@ class SocialOfficialProvider(ResearchProvider):
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:official")
+            except _MetaAccessError as exc:
+                errors.append({"platform": plat, "target": target, "code": exc.code, "message": str(exc)})
             except Exception as exc:
                 errors.append({"platform": plat, "target": target, "code": "official_channel_failed", "message": redact_secrets(exc)})
 
@@ -349,22 +355,36 @@ class SocialOfficialProvider(ResearchProvider):
 
     # ---------- Official Channel Implementations ----------
 
-    def _threads_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        params = urllib.parse.urlencode(
-            {
-                "q": query,
-                "search_type": "TOP",
-                "fields": "id,text,username,permalink,timestamp,media_type",
-                "limit": min(limit, 100),
-                "access_token": self._threads_token,
-            }
-        )
-        resp = self.transport("GET", f"https://graph.threads.com/v1.0/keyword_search?{params}", {"Accept": "application/json"}, None, 15.0, True)
+    def _threads_get(self, endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        url = f"https://graph.threads.com/v1.0/{endpoint}?{urllib.parse.urlencode(params)}"
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {self._threads_token}"}
+        resp = self.transport("GET", url, headers, None, 15.0, False)
+        if resp.status in (400, 401, 403):
+            with suppress(ValueError):
+                denied = resp.json()
+                error = denied.get("error") if isinstance(denied, dict) else None
+                if isinstance(error, dict) and error.get("code") == 10:
+                    scope = "profile_discovery" if endpoint == "profile_lookup" else endpoint
+                    raise _MetaAccessError(f"threads_{scope}_permission_denied",
+                                           f"Threads denied {endpoint} (10). Check threads_{scope} access.")
+                if isinstance(error, dict) and error.get("code") == 190:
+                    raise _MetaAccessError("threads_token_invalid", "Threads token is invalid or expired (190).")
         if resp.status != 200:
-            raise RuntimeError(f"Threads keyword_search returned HTTP {resp.status}")
+            raise RuntimeError(f"Threads {endpoint} returned HTTP {resp.status}")
         payload = resp.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Unrecognized Threads {endpoint} response.")
+        return payload
+
+    def _threads_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        payload = self._threads_get("keyword_search", {
+            "q": query, "search_type": "TOP", "fields": "id,text,username,permalink,timestamp,media_type",
+            "limit": min(limit, 100),
+        })
+        if not isinstance(payload.get("data"), list):
+            raise RuntimeError("Unrecognized Threads search response.")
         items: List[NormalizedItem] = []
-        for row in (payload.get("data") or [])[:limit]:
+        for row in payload["data"][:limit]:
             metrics, approx, missing = extract_metrics({})
             items.append(
                 NormalizedItem(
@@ -384,15 +404,21 @@ class SocialOfficialProvider(ResearchProvider):
             )
         return items, payload, {"backend": "threads_official_keyword_search"}
 
-    def _threads_trending(self, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        params = urllib.parse.urlencode({"access_token": self._threads_token})
-        resp = self.transport("GET", f"https://graph.threads.com/v1.0/trending_topics?{params}", {"Accept": "application/json"}, None, 15.0, True)
-        if resp.status != 200:
-            raise RuntimeError(f"Threads trending_topics returned HTTP {resp.status}")
-        payload = resp.json()
+    def _threads_trending(self, *, region: str, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+        payload = self._threads_get("trending_topics", {"country_code": region})
+        rows = payload.get("trends", payload.get("data"))
+        if not isinstance(rows, list):
+            raise RuntimeError("Unrecognized Threads trends response.")
         items: List[NormalizedItem] = []
-        for idx, row in enumerate((payload.get("data") or [])[:limit], 1):
-            topic = clean_text(row.get("name") or row.get("topic") or row.get("title"))
+        for idx, row in enumerate(rows, 1):
+            if len(items) >= limit:
+                break
+            if not isinstance(row, dict):
+                continue
+            title = row.get("title") or row.get("name") or row.get("topic")
+            topic = clean_text(title) if isinstance(title, str) else None
+            if not topic:
+                continue
             metrics, approx, missing = extract_metrics({})
             items.append(
                 NormalizedItem(
@@ -400,30 +426,23 @@ class SocialOfficialProvider(ResearchProvider):
                     provider_id=self.provider_id,
                     platform="threads",
                     item_type="hot_topic",
-                    canonical_url=f"https://www.threads.com/search?q={urllib.parse.quote(topic or '')}",
-                    item_id=str(row.get("id") or idx),
+                    canonical_url=f"https://www.threads.com/search?q={urllib.parse.quote(topic, safe='')}",
+                    item_id=str(row.get("trend_id") or row.get("id") or idx),
                     title=topic,
+                    text=clean_text(row.get("description")),
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
-                    extra={"hot_rank": idx},
+                    extra={"hot_rank": idx, "country_code": region},
                 )
             )
         return items, payload, {"backend": "threads_official_trending"}
 
     def _threads_profile_lookup(self, target: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         handle = re.sub(r"^https?://(?:www\.)?threads\.(?:com|net)/@", "", target.strip()).strip("/").lstrip("@")
-        params = urllib.parse.urlencode(
-            {
-                "username": handle,
-                "fields": "username,name,biography,follower_count,is_verified",
-                "access_token": self._threads_token,
-            }
-        )
-        resp = self.transport("GET", f"https://graph.threads.com/v1.0/profile_lookup?{params}", {"Accept": "application/json"}, None, 15.0, True)
-        if resp.status != 200:
-            raise RuntimeError(f"Threads profile_lookup returned HTTP {resp.status}")
-        prof = resp.json()
+        prof = self._threads_get("profile_lookup", {
+            "username": handle, "fields": "username,name,biography,follower_count,is_verified",
+        })
         if not (prof.get("username") or prof.get("name")):
             raise RuntimeError("Threads response has no profile.")
         metrics, approx, missing = extract_metrics({"followers": prof.get("follower_count")})
@@ -714,12 +733,12 @@ class SocialOfficialProvider(ResearchProvider):
             error = denied.get("error") if isinstance(denied, dict) else None
             if isinstance(error, dict) and error.get("code") == 10:
                 detail = "10/2332002" if error.get("error_subcode") == 2332002 else "10"
-                raise _MetaAdAccessError(
+                raise _MetaAccessError(
                     "meta_ad_library_permission_denied",
                     f"Meta Ad Library permission denied ({detail}). Check https://www.facebook.com/ads/library/api/",
                 )
             if isinstance(error, dict) and error.get("code") == 190:
-                raise _MetaAdAccessError(
+                raise _MetaAccessError(
                     "meta_graph_token_invalid",
                     "The Meta user token is invalid or expired (190). Renew it for the Ad Library app.",
                 )
