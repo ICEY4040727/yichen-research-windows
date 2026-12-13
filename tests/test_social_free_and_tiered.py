@@ -1336,7 +1336,9 @@ class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
 
         # Cookie failure on xreach -> seamless zero-crash fallback to Tier-1 Free!
         x_fb = router.search(["x:FAIL_COOKIE"])
-        self.assertEqual(x_fb.status, "completed")
+        # A reachable public fallback is useful, but its text does not match this query.
+        self.assertEqual(x_fb.status, "partial")
+        self.assertEqual(x_fb.items[0].extra["query_match"], "unverified")
         self.assertEqual(x_fb.items[0].text, "Fallback Nitter hit")
 
         wx_rss = router.fetch("collection", ["wechat:all"])
@@ -1550,7 +1552,7 @@ class TestAstraReleaseGates(unittest.TestCase):
             return _text_resp(
                 '<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><item>'
                 "<link>https://nitter.mie.foundation/bob/status/888#m</link><dc:creator>@bob</dc:creator>"
-                "<description>Free X search result</description></item></channel></rss>"
+                "<description>Free X search result about AI Agent</description></item></channel></rss>"
             )
 
         router_auto_x = TieredSocialProvider(
@@ -1561,6 +1563,7 @@ class TestAstraReleaseGates(unittest.TestCase):
         )
         auto_x_env = router_auto_x.search(["x:AI Agent"])
         self.assertEqual(auto_x_env.status, "completed")
+        self.assertEqual(auto_x_env.items[0].extra["match_fields"], ["text"])
         self.assertGreaterEqual(free_calls[0], 1)
         self.assertEqual(len(sba_tr_auto.calls), 0)
 

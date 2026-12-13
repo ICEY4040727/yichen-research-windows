@@ -154,8 +154,8 @@ class SocialBatchProvider(ResearchProvider):
         if action in {"post", "posts"} and (options.get("expand_thread") or options.get("include_media")):
             raise SocialBatchError("Paid posts do not support direct media or thread expansion.", code="unsupported_filter")
 
-    def _check_cost(self, action: str, targets: List[Any], params: Dict[str, Any], limit: Optional[int]) -> None:
-        """Verify availability and cost immediately before a CLI submission."""
+    def checked_quote(self, action: str, targets: List[Any], params: Dict[str, Any]) -> QuoteResult:
+        """Validate availability and a complete quote without submitting a job."""
         try:
             live = {normalize_platform(r["platform"]): r for r in self.client.status().get("platforms", [])}
             q = self.quote(action, targets, **params)
@@ -173,26 +173,32 @@ class SocialBatchProvider(ResearchProvider):
                     or action in (row.get("paused_actions") or [])
                     or row.get("status") in {"paused", "offline", "unavailable", "down"}):
                 raise SocialBatchError(f"{item.get('platform')} {action} is unavailable.", code="action_unavailable")
-        if (q.estimated_credits is None or not all(type(value) in (float, int) and math.isfinite(value)
-                                                  and value >= 0 for value in (q.estimated_credits, q.reserved_credits or 0))):
+        reserve = q.reserved_credits if q.reserved_credits is not None else 0
+        if not all(type(value) in (float, int) and math.isfinite(value) and value >= 0
+                   for value in (q.estimated_credits, reserve)):
             raise SocialBatchError("No upper bound available.", code="budget_unknown")
-        if limit is None:
-            return
+        return q
+
+    @staticmethod
+    def quote_ceiling(q: QuoteResult, params: Dict[str, Any]) -> float:
+        """Use the same conservative speech and reservation ceiling at review and submission."""
         ceiling = max(q.estimated_credits, q.reserved_credits or 0)
         if params.get("include_transcript"):
             # A free-account ceiling does not bound a paid account's STT bill.
             terms = q.raw.get("transcript_pricing") or {}
             minutes = terms.get("paid_tier_max_minutes_per_item")
             rate = terms.get("speech_to_text_per_minute_credits")
-            if not all(type(v) in (float, int) and v > 0 and math.isfinite(v) for v in (minutes, rate)):
+            maxima = [q.raw[k] for k in ("max_total_credits_paid_tier", "max_total_credits_free_tier")
+                      if q.raw.get(k) is not None]
+            if (not all(type(v) in (float, int) and v > 0 and math.isfinite(v) for v in (minutes, rate))
+                    or not all(type(v) in (float, int) and v >= 0 and math.isfinite(v) for v in maxima)):
                 raise SocialBatchError("Cannot bound speech-to-text cost.", code="budget_unknown")
-            ceiling = max(ceiling + minutes * rate * len(targets),
-                          q.raw.get("max_total_credits_paid_tier") or 0,
-                          q.raw.get("max_total_credits_free_tier") or 0)
+            ceiling = max([ceiling + minutes * rate * q.valid_items] + maxima)
         elif q.raw.get("estimate_is_minimum") or q.raw.get("unexpanded_links"):
             raise SocialBatchError("Only a minimum estimate is available.", code="budget_unknown")
-        if ceiling > limit:
-            raise SocialBatchError(f"Conservative ceiling {ceiling} exceeds budget {limit}.", code="budget_exceeded")
+        if not math.isfinite(ceiling):
+            raise SocialBatchError("No finite upper bound.", code="budget_unknown")
+        return ceiling
 
     def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
         self._enforce_paid_allowed(options)
@@ -274,7 +280,7 @@ class SocialBatchProvider(ResearchProvider):
         if not active[1]:
             return identity, self._unconfirmed(action)
         wait = bool(options.get("poll", options.get("wait", True)))
-        env = self.fetch_batch(active[1], action_hint=action, wait=wait)
+        env = self.fetch_batch(active[1], action_hint=action, wait=wait, match=options.get("_match_batch"))
         if str(env.coverage.get("total_targets")) != str(len(targets)):
             env.coverage.setdefault("warnings", []).append("resumed_paid_batch")
             if env.status == "completed":
@@ -292,7 +298,7 @@ class SocialBatchProvider(ResearchProvider):
         if store:
             operation, known, created = store.reserve(action, targets, params, original=options.get("_auto_receipt"))
             if known:
-                return self.fetch_batch(known, action_hint=action, wait=poll)
+                return self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"))
             if not created:
                 return self._unconfirmed(action)
             if not params["idempotency_key"]:
@@ -302,7 +308,15 @@ class SocialBatchProvider(ResearchProvider):
             try:
                 if not self.client.has_api_key:
                     raise SocialBatchError("Missing SocialBatchAPI key.", code="missing_api_key", status_code=401)
-                self._check_cost(action, targets, params, options.get("max_credits"))
+                q = self.checked_quote(action, targets, params)
+                limit = options.get("max_credits")
+                if limit is not None:
+                    ceiling = self.quote_ceiling(q, params)
+                    if ceiling > limit:
+                        raise SocialBatchError(f"Conservative ceiling {ceiling} exceeds budget {limit}.",
+                                               code="budget_exceeded")
+                    if options.get("_review_quote"):
+                        options["_review_quote"](q, ceiling)
             except Exception:
                 if store:
                     store.resolve(operation=operation)
@@ -319,7 +333,8 @@ class SocialBatchProvider(ResearchProvider):
 
         replayed = payload.pop("_idempotent_replayed", False)
         bid = _extract_batch_id(payload)
-        if not bid and (status_code == 202 or not payload.get("items") and not payload.get("result")):
+        if not (bid or "").strip() and (store is not None or options.get("_match_batch")
+                                        or status_code == 202 or not payload.get("items") and not payload.get("result")):
             return self._unconfirmed(action)
         if status_code == 202 and bid and payload.get("items") is None:
             payload["items"] = []
@@ -367,6 +382,23 @@ class SocialBatchProvider(ResearchProvider):
         action = str(batch.get("action") or action)
         action = {"posts": "post", "profiles": "profile", "comment": "comments"}.get(action, action)
         env = self._to_envelope(action, payload, status_code=status_code)
+        match = options.get("_match_batch")
+        if match:
+            if env.billing.get("settlement_pending") or payload.get("_poll_interrupted"):
+                # Partial pages cannot establish the identity of every approved input.
+                env.items = []
+                env.coverage["normalized_items"] = 0
+                return env
+            if not match(payload, bid):
+                env.items = []
+                env.coverage["normalized_items"] = 0
+                env.status = "failed"
+                env.errors = [{"code": "supplement_target_mismatch",
+                               "message": "Check the original batch. Its rows do not match the approved supplement."}]
+                return env  # keep the receipt until the original batch can be reconciled
+            if env.billing.get("settlement_unknown"):
+                env.status = "partial" if env.items else "failed"
+                env.coverage.setdefault("warnings", []).append("settlement_unknown")
         if action == "post" and options.get("include_transcript") and any(not it.transcript for it in env.items):
             env.coverage.setdefault("warnings", []).append("transcript_unavailable")
             if env.status == "completed":
@@ -382,7 +414,7 @@ class SocialBatchProvider(ResearchProvider):
         return env
 
     def fetch_batch(self, batch_id: str, action_hint: str = "batch", *,
-                    offset: int = 0, wait: bool = False) -> ResearchEnvelope:
+                    offset: int = 0, wait: bool = False, match=None) -> ResearchEnvelope:
         try:
             payload = self.client.get_batch(batch_id, offset=offset)
         except SocialBatchError as exc:
@@ -396,7 +428,8 @@ class SocialBatchProvider(ResearchProvider):
                 )
             payload = {"_poll_interrupted": redact_secrets(exc)}
         payload["batch_id"] = batch_id
-        result = self._read_result(action_hint, payload, 200, wait, {}, self._receipts(), offset=offset)
+        result = self._read_result(action_hint, payload, 200, wait, {"_match_batch": match},
+                                   self._receipts(), offset=offset)
         result.billing.update(batch_lookup=True, new_charged_credits=0, new_charged_usd=0)
         return result
 

@@ -264,6 +264,20 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         "- " + " | ".join(header_bits),
     ]
 
+    if envelope.coverage.get("supplement_inputs"):
+        lines.append("- 补查原输入序号 " + ", ".join(map(str, envelope.coverage["supplement_inputs"])))
+    review = envelope.coverage.get("follow_up")
+    if review:
+        lines.append("- " + review["notice"])
+        for field, kind in (("candidates", "可询价"), ("manual", "需核对")):
+            for row in review[field]:
+                blocked = " · " + row["blocked_by"] if row.get("blocked_by") else ""
+                cooldown = " · 部分来源冷却中" if row.get("cooldown") else ""
+                lines.append(f"- {kind} · #{row['input']} {row['platform']} · {row['reason']}{blocked}{cooldown}")
+        if review.get("plan"):
+            lines.append("- 询价范围 `" + review["plan"] + "`")
+        if review.get("pricing"):
+            lines.append("- [试用资格与积分规则](" + review["pricing"] + ")")
     for warning in envelope.coverage.get("warnings", []):
         lines.append(f"- {warning}")
     for step in envelope.coverage.get("attempts", []):

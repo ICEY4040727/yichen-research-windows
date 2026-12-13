@@ -4,6 +4,16 @@
 
 面向社媒调研的 Python 3.9+ 命令行工具。核心只使用标准库。部分采集方式需要本地 `yt-dlp`、平台 API 或已授权的官方 CLI。平台包括 `bilibili`、`weibo`、`wechat`、`zhihu`、`douyin`、`xiaohongshu`（含 RedNote）、`wechat_channels`、`kuaishou`、`youtube`、`reddit`、`x`、`tiktok`、`linkedin`、`instagram`、`facebook`、`threads`。
 
+## 免费结果与按需补查
+
+0.6.2 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI 或 MCP。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+
+```sh
+yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
+```
+
+CLI 只在加上 `--review-gaps` 时输出 `follow_up`。它在本机列出能询价的缺口和需要人工核对的限制。获准分享后才把缺口交给官网免费询价。用户确认范围和最高积分后才可执行，试用同样消耗积分。已结算的结果可用 `merge-gaps` 在本地合并。详见[用法和费用边界](skills/yichen-research/references/agent-data-spec.md#gap-review)。
+
 ## 构建和验证
 
 在仓库根目录运行。构建脚本要求使用一个尚不存在的输出目录，打包范围只含运行代码、Skill、参考文档和许可。可把构建目录交给统一的 Skill 同步工具。单独使用命令行时，可用 `python3 -m pip install -e .`，也可以始终通过 `scripts/run.py` 启动。

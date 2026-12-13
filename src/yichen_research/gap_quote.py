@@ -1,0 +1,190 @@
+"""Gap-only public quotes and explicitly budgeted supplements. No lookup during free review."""
+from __future__ import annotations
+
+from decimal import Decimal
+import math
+import re
+import time
+
+from .gap_review import PRICING, Review, digest, post_key
+from .providers.social_free.catalog import normalize_platform
+from .providers.social_sba.adapter import SocialBatchProvider, _coerce_sba_profile_targets
+from .providers.social_sba.client import DEFAULT_BASE_URL, SocialBatchError
+
+QUOTE_TTL = 900
+
+
+def validate_flags(args):
+    if not any(getattr(args, k, None) is not None for k in ("review_gaps", "quote_gaps", "fill_gaps")):
+        return
+    if args.state_file or args.stream or args.idempotency_key or args.base_url:
+        raise ValueError("Gap checks require the standard endpoint, no custom replay key and no cursor.")
+    if args.review_gaps:
+        if args.tier not in ("free", "auto") or args.max_credits is not None:
+            raise ValueError("Review only with free or unbudgeted auto. Never combine review and spending.")
+        if getattr(args, "plan", False) or getattr(args, "candidates", None) is not None:
+            raise ValueError("Review the original public request, not a plan or imported evidence.")
+        return
+    if args.tier not in ("auto", "sba") or args.provider not in ("social", "social_tiered", "social_sba"):
+        raise ValueError("Request a separate SocialBatchAPI quote or supplement outside the free or private tier.")
+    if args.quote_gaps is not None and args.max_credits is not None:
+        raise ValueError("Use a separate, unbudgeted gap quote before an approved supplement.")
+    if args.fill_gaps is not None and (args.max_credits is None or args.max_credits <= 0):
+        raise SocialBatchError("An approved positive --max-credits is required.", code="budget_required")
+
+
+def _terms(review, positions, targets, quote, ceiling):
+    """Bind the exact wire inputs, server-resolved identities, limits and price to one quote."""
+    raw = quote.raw
+    def require(condition):
+        if not condition:
+            raise SocialBatchError("Incomplete or mismatched quote. Check inputs and prices.", code="invalid_quote")
+
+    def amount(value):
+        require(type(value) in (int, float) and 0 <= value <= 2**53 and math.isfinite(value))
+        return Decimal(str(value))
+
+    require(raw.get("action") == review.action)
+    for name, expected in (("total_items", len(positions)), ("valid_items", len(positions)),
+                           ("invalid_items", 0), ("duplicate_items", 0), ("unexpanded_links", 0)):
+        require(type(raw.get(name)) is int and raw[name] == expected)
+    estimate = amount(quote.estimated_credits)
+    require(amount(quote.reserved_credits) >= estimate)
+    require(type(raw.get("estimate_is_minimum")) is bool)
+    limit = review.params.get("limit") if review.params.get("include_posts", True) else None
+    if limit is not None:
+        require(type(raw.get("requested_limit")) is int and raw["requested_limit"] == limit)
+    expected = _coerce_sba_profile_targets(targets) if review.action == "profile" else targets
+    identities, subtotal = [], Decimal(0)
+    for n, target, row in zip(positions, expected, quote.items):
+        p = review.keys[n - 1][0]
+        wire_input = target["query"] if review.action == "search" else target
+        require(isinstance(row.get("platform"), str) and normalize_platform(row["platform"]) == p)
+        require(row.get("input") == wire_input and "duplicate_of" not in row and not row.get("unresolved"))
+        canonical = row.get("canonical", wire_input)
+        require(isinstance(canonical, str) and canonical.strip())
+        if review.action in {"comments", "post"}:
+            original = post_key(p, wire_input)
+            require(original and post_key(p, canonical) == original)
+        elif review.action == "search":
+            require(canonical == wire_input)
+        identities.append((p, canonical))
+        if limit is not None:
+            effective = row.get("effective_limit")
+            require(type(effective) is int and 0 < effective <= limit)
+            if "effective_limit" in raw:
+                require(type(raw["effective_limit"]) is int and raw["effective_limit"] == effective)
+        subtotal += amount(row.get("estimated_credits"))
+    require(subtotal == estimate and len(set(identities)) == len(positions))
+    return digest([raw, ceiling]), digest(sorted(identities))
+
+
+def _match_batch(action, count, expected, payload, batch_id):
+    batch = payload.get("batch") or {}
+    rows = payload.get("items") or []
+    if (batch.get("action") != action or batch.get("id", batch_id) != batch_id
+            or payload.get("batch_id", batch_id) != batch_id
+            or type(batch.get("total")) is not int or batch["total"] != count or len(rows) != count):
+        return False
+    identities = []
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("platform"), str)
+                or not isinstance(row.get("target"), str)):
+            return False
+        platform, target = normalize_platform(row["platform"]), row["target"]
+        result = row.get("result")
+        if isinstance(result, dict) and action in {"post", "comments"}:
+            entries = [result] if action == "post" else (result.get("items") or result.get("comments") or [])
+            if not isinstance(entries, list):
+                return False
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    return False
+                url = entry.get("url") or entry.get("canonical_url")
+                # A comment permalink can identify the reply itself on threaded networks.
+                if url and (action == "post" or platform in {"tiktok", "douyin", "youtube", "bilibili"}):
+                    if post_key(platform, url) != post_key(platform, target):
+                        return False
+        identities.append((platform, target))
+    return digest(sorted(identities)) == expected
+
+
+def _check_time(issued):
+    if not 0 <= time.time() - issued <= QUOTE_TTL:
+        raise SocialBatchError("The quote expired. Obtain a fresh quote before approval.", code="quote_expired")
+
+
+def quote_gaps(args):
+    review = Review(args)
+    positions, targets = review.selected(args.quote_gaps)
+    # No ambient key, account lookup, .env or endpoint override even when a key exists.
+    provider = SocialBatchProvider(api_key="", base_url=DEFAULT_BASE_URL)
+    quote = provider.checked_quote(review.action, targets, review.params)
+    ceiling = provider.quote_ceiling(quote, review.params)
+    terms, expected = _terms(review, positions, targets, quote, ceiling)
+    issued = int(time.time())
+    plan = args.quote_gaps
+    binding = digest([plan, issued, terms, expected])
+    code = f"{plan}.{issued}.{terms}.{expected}.{binding}"
+    bonus = quote.raw.get("signup_bonus_credits")
+    out = dict(action=review.action, supplement_inputs=positions, quote=quote.to_public_dict(),
+               ceiling_credits=ceiling, submitted=False, charged_credits=0,
+               confirmation=code, expires_at_unix=issued + QUOTE_TTL, pricing=PRICING,
+               notice="本次仅询价，未扣积分。试用额度按符合条件的新账号计算，不能据此判断当前账户余额。"
+                      "确认范围与最高积分后才可提交。按量补查不保证有结果。")
+    if type(bonus) is int and bonus >= 0:
+        out["signup_bonus_credits"] = bonus
+        out["ceiling_within_signup_bonus"] = ceiling <= bonus
+        if ceiling > bonus:
+            out["notice"] += "本次保守上限超过新户试用积分。仅接受试用时请停在报价。"
+    out["estimates"] = [dict(input=n, estimated_credits=row["estimated_credits"],
+                             effective_limit=row.get("effective_limit")) for n, row in zip(positions, quote.items)]
+    return out
+
+
+def fill_gaps(args, provider):
+    review = Review(args)
+    parts = args.fill_gaps.rsplit(".", 4)
+    if len(parts) != 5 or not re.fullmatch(r"[0-9]{10}", parts[1]):
+        raise ValueError("Supply the confirmation from the reviewed quote.")
+    plan, stamp, terms, expected, binding = parts
+    issued = int(stamp)
+    if (not all(re.fullmatch("[0-9a-f]{32}", x) for x in (terms, expected))
+            or digest([plan, issued, terms, expected]) != binding):
+        raise ValueError("Invalid quote confirmation.")
+    positions, targets = review.selected(plan)
+    _check_time(issued)
+    if not provider.client.has_api_key:
+        raise SocialBatchError("Configure the authorized SocialBatchAPI account to submit.",
+                               code="missing_api_key")
+    if provider.client.base_url != DEFAULT_BASE_URL:
+        raise SocialBatchError("Use the official SocialBatchAPI endpoint.", code="untrusted_base_url")
+
+    def check(quote, ceiling):
+        _check_time(issued)
+        if _terms(review, positions, targets, quote, ceiling) != (terms, expected):
+            raise SocialBatchError("The estimate or terms changed. Request a new quote and confirmation.",
+                                   code="quote_changed")
+
+    # Tie replays to this approval. Also retain the ordinary unkeyed fingerprint while pending,
+    # so a re-quote of the same missing subset cannot create a second unresolved batch.
+    action = review.action
+    def match(payload, batch_id):
+        return _match_batch(action, len(targets), expected, payload, batch_id)
+
+    pending, known = provider.auto_receipt(action, targets, {**review.params, "wait": not args.no_wait,
+                                                           "_match_batch": match})
+    if known is not None:
+        result = known
+    else:
+        options = dict(review.params, wait=not args.no_wait, preflight=True, tier="sba",
+                       max_credits=args.max_credits, idempotency_key="yr-gap-" + binding,
+                       _auto_receipt=pending, _review_quote=check, _match_batch=match)
+        if action == "search":
+            result = provider.search(targets, **options)
+        else:
+            result = provider.fetch(action, targets, **options)
+    if result.batch_id and not any(e.get("code") == "supplement_target_mismatch" for e in result.errors):
+        result.coverage["supplement_inputs"] = positions
+        result.coverage["supplement_plan"] = plan
+    return result

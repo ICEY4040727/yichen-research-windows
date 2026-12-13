@@ -642,7 +642,7 @@ def label_query_match(item: NormalizedItem, term: str) -> None:
         matches = [name for name in ("title", "text", "author_name", "author_handle")
                    if _term_position(without_links(getattr(item, name) or "") if name in {"title", "text"}
                                      else (getattr(item, name) or ""), term) >= 0]
-        if item.platform == "x" and item.extra.get("content_scope") in {"body", "repost_original"}:
+        if item.platform == "x" and item.extra.get("content_scope") in {"body", "repost_original", "rss_excerpt"}:
             matches = ["text"] if literal_post_text(item.text or "", term) else []
         item.extra["query_match"] = "literal" if matches else "unverified"
         item.extra["match_fields"] = matches

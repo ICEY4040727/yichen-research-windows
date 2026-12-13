@@ -107,6 +107,7 @@ class SocialFreeProvider(ResearchProvider):
         self.transport = public_transport if transport is default_http_transport else transport
         self.cmd_runner = cmd_runner
         self.discovery_pool = GLOBAL_MIRROR_POOL if transport is default_http_transport else MirrorHealthPool()
+        self.gap_review = None  # opt-in, per CLI invocation, never a network callback
         self.no_index = False
         self.no_primary_index = False
         self.explain = False
@@ -209,6 +210,7 @@ class SocialFreeProvider(ResearchProvider):
                 errors.append({"platform": plat, "query": qtext, "code": "unsupported_filter",
                                "message": f"No public {search_type} search for {plat}. See yichen-research setup {plat} --format markdown."})
                 continue
+            first_item, first_error, first_warning = len(all_items), len(errors), len(warnings)
             try:
                 items, raw, _meta = self._with_history(
                     plat, qtext, search_type, options,
@@ -282,7 +284,8 @@ class SocialFreeProvider(ResearchProvider):
                     items = [i for i in items if not i.extra.get("_pending_read")][:limit]
                     if not items:
                         raise PublicSourceError("empty_result", "No supplied URL yielded matching public evidence.")
-                if _meta.get("backend") in {"public_discovery", "reddit_feed", "scoped_feed", "tag_posts"}:
+                if (_meta.get("backend") in {"public_discovery", "reddit_feed", "scoped_feed", "tag_posts"}
+                        or (_meta.get("backend") == "x_nitter_search_rss" and search_type == "content")):
                     term = query_term(plat, qtext, search_type)
                     if term:
                         for item in items:
@@ -305,6 +308,9 @@ class SocialFreeProvider(ResearchProvider):
                 )
 
             finally:
+                if self.gap_review is not None:
+                    self.gap_review.observe(plat, qtext, all_items[first_item:], errors[first_error:],
+                                            warnings[first_warning:], attempts)
                 if plat == "weibo" and any(
                         a["route"] in {"screen_name", "profile"} and a["outcome"] in
                         {"public_login_required", "public_access_required", "public_read_limited", "cooldown"}
@@ -658,6 +664,7 @@ class SocialFreeProvider(ResearchProvider):
         options["_browser_stops"] = {}
         for index, target in enumerate(targets):
             attempts: List[dict] = []
+            first_item, first_error, first_warning = len(all_items), len(errors), len(warnings)
             options.update(_attempts=attempts)
             plat, val = parse_target_with_platform(target, default_platform=default_platform)
             if not plat:
@@ -740,6 +747,9 @@ class SocialFreeProvider(ResearchProvider):
                     record(attempts, "direct", code, wait=getattr(exc, "delay", None) or 0)
                 errors.append({"platform": plat, "target": target, "code": code, "message": redact_secrets(exc)})
             finally:
+                if self.gap_review is not None:
+                    self.gap_review.observe(plat, val, all_items[first_item:], errors[first_error:],
+                                            warnings[first_warning:], attempts)
                 self._report(traces, attempts, options, index, plat, warnings)
 
         status = "partial" if all_items else "failed"

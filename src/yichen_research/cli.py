@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import __version__, tiktok_comments
+from . import gap_quote
+from .gap_review import Review
 from .core.access import render_setup, setup_guide
 from .core.doctor import render_doctor_markdown, run_doctor
 from .core.interface import CHARGE_FIELDS, NormalizedItem, ResearchEnvelope
@@ -93,6 +95,8 @@ def _acknowledge_output() -> None:
 
 def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
     """Do not mark unseen rows as read or release a batch on interrupted output."""
+    if getattr(args, "_gap_review", None) is not None:
+        args._gap_review.finish(envelope)
     delivered = False
 
     def write(items, skipped):
@@ -318,6 +322,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     for command in (p_posts, p_prof, p_comm, p_srch):
         command.add_argument("--max-credits", type=int, help="Approve a paid fallback up to this many credits (default off)")
+        follow = command.add_mutually_exclusive_group()
+        follow.add_argument("--review-gaps", action="store_true", default=None,
+                            help="Group public evidence gaps locally, without quoting or spending")
+        follow.add_argument("--quote-gaps", metavar="PLAN",
+                            help="Share only the selected public inputs for a keyless quote. No job or charge")
+        follow.add_argument("--fill-gaps", metavar="CONFIRMATION",
+                            help="After approval, fetch the quoted subset only. Requires --max-credits")
 
     p_bat = sub.add_parser("batch", parents=[shared_opts], help="Retrieve a queued/completed batch by batch_id")
     p_bat.add_argument("batch_id")
@@ -328,6 +339,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_agg.add_argument("input_json", help="Path to a saved JSON file")
     p_agg.add_argument("--token-budget", type=int, default=8000)
     p_agg.add_argument("--top-n", type=int, default=15)
+
+    merge = sub.add_parser("merge-gaps", help="Combine a saved public review and its settled supplement offline")
+    merge.add_argument("free_json")
+    merge.add_argument("supplement_json")
 
     return parser
 
@@ -361,6 +376,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 raise SocialBatchError(f"Conflicting options: --provider {args.provider} and --tier {args.tier}.",
                                        status_code=400, code="tier_conflict")
             args.tier = forced
+        gap_quote.validate_flags(args)
         cache_hours = getattr(args, "cache_hours", 0)
         within = getattr(args, "within", None)
         supplied = getattr(args, "candidates", None)
@@ -437,6 +453,9 @@ def _run(argv: Optional[List[str]] = None) -> int:
             if result.get("settlement") == "reported":
                 _acknowledge_output()
             return code
+        if getattr(args, "quote_gaps", None) is not None:
+            _emit(gap_quote.quote_gaps(args))
+            return 0
         if args.tier == "sba" and hasattr(args, "max_credits") and not args.max_credits:
             raise SocialBatchError("Paid requests require an approved positive --max-credits budget.",
                                    code="budget_required")
@@ -450,6 +469,11 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 sys.stdout.write(render_setup(guide))
             else:
                 _emit(guide)
+            return 0
+        if args.command == "merge-gaps":
+            from .gap_merge import merge_gaps
+            _emit(merge_gaps(*(json.loads(Path(name).read_text(encoding="utf-8"))
+                               for name in (args.free_json, args.supplement_json))))
             return 0
         if args.tier != "free" and args.command != "aggregate" and (args.command != "matrix" or args.live):
             provider_options = _autoload_dotenv()
@@ -473,7 +497,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
             items = [_item_from_dict(it) for it in raw["items"] if isinstance(it, dict)]
             summary = aggregate_for_agent(items, token_budget=args.token_budget, top_n=args.top_n)
             # Keep evidence gaps and recovery information when shortening a public result.
-            source = {key: raw[key] for key in ("status", "batch_id", "next_offset", "warnings")
+            source = {key: raw[key] for key in ("status", "batch_id", "next_offset", "warnings", "follow_up",
+                                               "supplement_inputs", "review_required")
                       if key in raw}
             if isinstance(raw.get("billing"), dict):
                 billing = raw["billing"]
@@ -492,6 +517,13 @@ def _run(argv: Optional[List[str]] = None) -> int:
         reg = default_registry(base_url=args.base_url, include_local=False, **provider_options)
 
         reg.get("social_sba").receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state")
+        if getattr(args, "fill_gaps", None) is not None:
+            return _deliver(gap_quote.fill_gaps(args, reg.get("social_sba")), args)
+        if getattr(args, "review_gaps", False):
+            if args.tier == "auto" and reg.get("social").local.auto_enabled:
+                raise ValueError("Keep private bridges separate. Use --tier free for an explicitly public review.")
+            args._gap_review = Review(args)
+            reg.get("social_free").gap_review = args._gap_review
 
         if args.tier == "free" and (browser_read or source or allow_aihot or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
             free = reg.get("social_free")

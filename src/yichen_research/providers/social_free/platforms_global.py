@@ -1319,6 +1319,7 @@ def x_search_nitter_rss(
                         item_id=m_id[1],
                         text=desc,
                         author_handle=handle,
+                        extra={"content_scope": "rss_excerpt"},
                         published_at=_parse_rfc2822_iso(node.findtext("pubDate")),
                         metrics=metrics,
                         approx_metrics=approx,

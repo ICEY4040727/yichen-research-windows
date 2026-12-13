@@ -6,6 +6,16 @@ Research public social content across 16 platforms. The core runs on Python 3.9+
 
 `bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu` (including RedNote), `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`.
 
+## Free results and optional supplements
+
+The 0.6.2 Skill bundles a CLI. Public reads work without a SocialBatchAPI account or MCP. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+
+```sh
+yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
+```
+
+The CLI adds `follow_up` only on request. Review happens locally. Share the missing public inputs for a free quote only with permission. Execution requires a separate approved credit ceiling, even for trial credits. Use `merge-gaps` to combine settled results offline. See the [workflow and billing rules](skills/yichen-research/references/agent-data-spec.md#gap-review).
+
 ## Build and test
 
 Run from the checkout. The packager creates a new self-contained directory for your Skill manager and refuses to overwrite an existing one. The runner works in the checkout and in the bundle. A standalone CLI is also available via `python3 -m pip install -e .`.

@@ -512,6 +512,11 @@ class ResearchEnvelope:
             out["resume_offset"] = self.coverage["resume_offset"]
         if self.coverage.get("warnings"):
             out["warnings"] = list(self.coverage["warnings"])
+        if self.coverage.get("follow_up"):
+            out["follow_up"] = self.coverage["follow_up"]
+        if self.coverage.get("supplement_inputs"):
+            out["supplement_inputs"] = self.coverage["supplement_inputs"]
+            out["supplement_plan"] = self.coverage.get("supplement_plan")
         if self.provider_id == "social_free":
             for key in ("attempts", "leads"):
                 if self.coverage.get(key):

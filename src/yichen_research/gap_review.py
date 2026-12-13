@@ -1,0 +1,243 @@
+"""Local, opt-in review of original inputs. Never build billable targets from returned text."""
+from __future__ import annotations
+
+from collections import Counter
+import hashlib
+import json
+import re
+from urllib.parse import unquote, urlsplit
+
+from .providers.social_free.catalog import PLATFORM_FUNCTION_MATRIX, detect_platform_from_url, parse_target_with_platform
+from .providers.social_free.discovery import _content_identity
+from .providers.social_free.http_utils import PRIVATE_TEXT, redact_secrets, validate_public_url
+
+ACTIONS = {"posts": "post", "profiles": "profile", "comments": "comments", "search": "search"}
+# A hint is not consent. Nothing in this list relaxes the router's _NO_AUTO_CHARGE.
+_RETRY = {"public_search_limited", "public_search_unavailable", "public_quota_exhausted",
+          "public_read_limited", "public_timeout", "public_parse_failed", "fetch_failed",
+          "search_unavailable", "unavailable"}
+_RESTRICTED = {"public_login_required", "public_access_required", "public_identity_mismatch",
+               "public_index_disabled", "browser_gate", "invalid_target", "invalid_query",
+               "unsupported_filter", "public_profile_not_found", "fresh_share_required",
+               "official_quota_unavailable", "private", "share_unavailable"}
+_ELIGIBLE = "符合条件的新账号通过 Google 登录可获免费试用积分，到账以账户为准。"
+PRICING = "https://socialbatchapi.com/zh/pricing"
+
+
+def digest(value):
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
+                         separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()[:32]
+
+
+def post_key(platform, value):
+    """Compare stable post identities without expanding links or fetching any content."""
+    if not isinstance(value, str) or not value.startswith(("https://", "http://")):
+        return None
+    try:
+        if detect_platform_from_url(value) != platform:
+            return None
+        u = urlsplit(value)
+        if u.username or u.password:
+            return None
+        if platform in {"tiktok", "douyin"}:
+            match = re.search(r"/(?:video|v|note|photo|slides)/(\d{15,21})(?:\.html)?(?:/|$)", u.path)
+            if match:
+                return platform, match[1]
+        if platform == "facebook" and re.fullmatch(r"/videos/\d{8,20}/?", u.path):
+            return platform, u.path.strip("/").split("/")[-1]
+        if platform == "reddit" and u.hostname == "redd.it":
+            return platform, u.path.strip("/").lower()
+        if platform == "linkedin":
+            match = re.search(r"activity[:-](\d+)", u.path)
+            if match:
+                return platform, match[1]
+        return _content_identity(value, platform)
+    except (ValueError, TypeError, IndexError):
+        return None
+
+
+def _public_value(action, platform, value):
+    """Only public CLI inputs may cross providers. No returned URLs or private bridge IDs."""
+    decoded = unquote(unquote(value))
+    if (not value or len(value) > 2048 or PRIVATE_TEXT.search(decoded) or redact_secrets(decoded) != decoded
+            or any(ord(c) < 32 or ord(c) == 127 for c in decoded) or "\\" in decoded
+            or re.search(r"(?i)(?:^|[?&;])(?:code|auth|key|sig|token|access_token|session|sessionid|ticket|pwd)=", decoded)):
+        return False
+    if action == "search":
+        return (platform != "linkedin" and not re.search(
+            r"(?i)://|www\.|[\w.+-]+@[\w.-]+\.\w+|(?:^|\s)(?:archive[:/]|file:|(?:\+?\d[ -]?){9,})", decoded))
+    if action == "profile" and not value.startswith(("http://", "https://")):
+        return bool(re.fullmatch(r"@?[\w.-]{1,160}", value) and value.casefold() != "archive")
+    try:
+        validate_public_url(value, enforce_allowlist=True, check_dns=False)
+        u = urlsplit(value)
+    except ValueError:
+        return False
+    # Signed/share URLs, ad searches and fragments must be reviewed manually.
+    if u.fragment or "/ads/library" in u.path.lower():
+        return False
+    if u.query and not ((platform == "youtube" and u.path == "/watch"
+                         and re.fullmatch(r"v=[a-zA-Z0-9_-]{11}", u.query)) or
+                        (platform == "facebook" and u.path.rstrip("/") == "/watch"
+                         and re.fullmatch(r"v=\d{8,20}", u.query, re.ASCII))):
+        return False
+    return True
+
+
+def _scope_issue(args):
+    if (getattr(args, "search_type", "content") != "content" or getattr(args, "region", None)
+            or (args.command == "search" and args.sort != "relevance")
+            or (args.command == "comments" and args.sort != "popular")
+            or getattr(args, "location", "") or getattr(args, "feed_kind", "all") != "all"
+            or any(getattr(args, k, None) for k in (
+                "expand_thread", "include_media", "include_replies", "within", "free_source",
+                "allow_aihot", "candidates", "no_index", "no_primary_index", "cache_hours",
+                "recheck_cache", "state_file", "browser_read", "plan"))):
+        return "different_scope"
+    return None
+
+
+class Review:
+    """The selector checks the request shape, not permission. The caller retains the targets."""
+    def __init__(self, args):
+        self.action = ACTIONS[args.command]
+        self.targets = list(getattr(args, {"post": "urls", "comments": "urls", "search": "query",
+                                         "profile": "targets"}[self.action]))
+        self.keys = [parse_target_with_platform(t, args.platform) for t in self.targets]
+        self.params = {}
+        if self.action == "post":
+            self.params["include_transcript"] = args.include_transcript
+        else:
+            self.params["limit"] = args.limit
+            if self.action == "profile":
+                self.params["include_posts"] = not args.no_posts
+            else:
+                self.params["sort"] = args.sort
+        self.scope_issue = _scope_issue(args)
+        self.counts = Counter(self._identity(key) for key in self.keys)
+        self.rows = {}
+
+    def _identity(self, key):
+        return (post_key(*key) or key) if self.action in {"post", "comments"} else key
+
+    def blocked(self, key):
+        plat, value = key
+        if self.scope_issue or (plat == "linkedin" and self.action == "search"):
+            return "different_scope"
+        if self.action not in PLATFORM_FUNCTION_MATRIX.get(plat, {}).get("paid", []):
+            return "unsupported"
+        if not _public_value(self.action, plat, value):
+            return "check_public_input"
+        if plat == "facebook" and self.action in {"post", "comments"}:
+            u = urlsplit(value)
+            if not u.query and not re.fullmatch(r"/(?:reel|(?:[^/]+/)?videos)/\d{8,20}/?", u.path, re.ASCII):
+                return "unsupported_facebook_post"
+        if self.counts[self._identity(key)] != 1:
+            return "duplicate_input"
+        return None
+
+    def observe(self, platform, value, items, errors, warnings, attempts):
+        key = (platform, value)
+        evidence = set(warnings) | {e.get("code") for e in errors}
+        evidence.update(step.get("outcome") for step in attempts)
+        code = errors[0].get("code") if errors else None
+        # Reject an access barrier even when another route only returned a title.
+        has_count = any(step.get("outcome") == "public_comment_count_only"
+                        and type(step.get("reported_total")) is int and step["reported_total"] > 0
+                        for step in attempts)
+        reason = None
+        if self.action == "comments" and not items and has_count and code == "empty_result":
+            reason = "count_without_text"
+        elif not items and code in _RETRY | _RESTRICTED:
+            reason = code
+        elif not items:
+            reason = "empty_or_unverified"
+        elif "identity_candidates_only" in warnings:
+            reason = "identity_candidates_only"
+        elif self.action == "post" and self.params.get("include_transcript") and not any(i.transcript for i in items):
+            reason = "transcript_unavailable"
+        elif self.action == "profile" and self.params.get("include_posts") and "recent_posts_unavailable" in warnings:
+            reason = "recent_posts_unavailable"
+        elif self.action == "post" and all(not (i.transcript or i.text) for i in items) and (
+                "title_only" in warnings or all(i.extra.get("content_scope") == "title" for i in items)):
+            reason = "title_only"
+        elif self.action == "search" and all(i.extra.get("query_match") == "unverified"
+                                             or i.extra.get("content_scope") == "indexed_links" for i in items):
+            reason = "unverified_leads"
+        if reason:
+            blocked = next(iter(sorted(evidence & _RESTRICTED)), None)
+            if reason in {"empty_or_unverified", "identity_candidates_only"}:
+                blocked = blocked or "check_access_or_scope"
+            self.rows[key] = (reason, code, items, blocked, "cooldown" in evidence)
+
+    def selector(self, positions):
+        scope = digest([self.action, self.keys, self.params, positions])
+        return "g1." + "-".join(map(str, positions)) + "." + scope
+
+    def selected(self, selector):
+        if not re.fullmatch(r"g1\.[1-9]\d{0,5}(?:-[1-9]\d{0,5}){0,99}\.[0-9a-f]{32}", selector, re.ASCII):
+            raise ValueError("Invalid gap plan. Review the original public inputs again.")
+        positions = [int(s) for s in selector.split(".")[1].split("-")]
+        if (positions != sorted(set(positions)) or positions[-1] > len(self.keys)
+                or self.selector(positions) != selector):
+            raise ValueError("The action, targets, filters or limits changed. Review again.")
+        targets = []
+        for n in positions:
+            key = self.keys[n - 1]
+            if self.blocked(key):
+                raise ValueError("This input requires a separate public scope review.")
+            p, value = key
+            if self.action == "search":
+                targets.append({"platform": p, "query": value})
+            elif self.action == "profile" and not value.startswith(("https://", "http://")):
+                targets.append(p + ":" + value)
+            else:
+                targets.append(value)
+        return positions, targets
+
+    def finish(self, env):
+        candidates, manual = [], []
+        for position, key in enumerate(self.keys, 1):
+            platform, value = key
+            remaining = {e.get("code") for e in env.errors if e.get("platform") == platform
+                         and (e.get("query") == value if self.action == "search" else
+                              e.get("target") == self.targets[position - 1])}
+            if key not in self.rows:
+                # Validation errors and official-only reads can precede the free adapter's observer.
+                if remaining:
+                    reason = next(iter(sorted(remaining & _RESTRICTED)), "check_access_or_scope")
+                    manual.append(dict(input=position, platform=platform, reason=reason,
+                                       blocked_by=self.blocked(key) or reason))
+                continue
+            reason, code, items, blocked, cooldown = self.rows[key]
+            if code and not remaining:
+                continue  # subsequently handled by an official channel
+            if reason in {"title_only", "transcript_unavailable"} and any(i.transcript for i in items):
+                continue
+            if remaining - {code}:
+                blocked = next(iter(sorted(remaining & _RESTRICTED)), "check_access_or_scope")
+            blocked = blocked or self.blocked(key)
+            row = dict(input=position, platform=platform, reason=reason)
+            if cooldown:
+                row["cooldown"] = True
+            if blocked:
+                row["blocked_by"] = blocked
+                manual.append(row)
+            else:
+                candidates.append(row)
+        out = {"candidates": candidates, "manual": manual, "submitted": False, "quoted": False}
+        if candidates and len(candidates) <= 100:
+            out["plan"] = self.selector([r["input"] for r in candidates])
+            out["notice"] = (f"还有 {len(candidates)} 个目标可尝试用 SocialBatchAPI 按量付费补查，结果不保证。"
+                             + _ELIGIBLE + "同意分享这些公开目标后可先免费询价，本次未提交。")
+        elif candidates:
+            out["notice"] = "可选补查目标超过 100 个，请分组复核。"
+        elif manual or env.errors or self.scope_issue or env.status != "completed" or any(
+                not _public_value(self.action, *key) for key in self.keys):
+            out["notice"] = "没有适合直接询价的缺口。保留已有结果，核对权限、范围或原始链接。"
+        else:
+            out["notice"] = "免费查询已完成。如需批量扩展，可选 SocialBatchAPI 按量付费服务。" + _ELIGIBLE
+        if "SocialBatchAPI" in out["notice"]:
+            out["pricing"] = PRICING
+        env.coverage["follow_up"] = out

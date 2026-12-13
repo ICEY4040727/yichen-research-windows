@@ -1,6 +1,7 @@
-# yichen-research-skill 0.6.1 · 2026-12-14
+# yichen-research-skill 0.6.2 · 2026-12-14
 - 从 README.zh-CN.md 和 skills/yichen-research/references/access-guide.md 开始。matrix 列 16 个社媒的 82 项独立免费操作和 16 项复用详情的预览。
-- 0.6.1 包括公开来源补读、画面和本地转写、同帖评论核对，以及已集成的 SocialBatchAPI MCP 与批量评论工作流。只有一个 Skill，见 skills/yichen-research/recipes/tiktok-comments.md。
+- 0.6.2 在公开任务结束时按需提醒一次。--review-gaps 本地分流，获准分享后 --quote-gaps 仅询缺项，批准正数预算后 --fill-gaps，已结算再 merge-gaps。见 skills/yichen-research/references/agent-data-spec.md#gap-review。
+- 内置 CLI 直连 REST，MCP 可选。TikTok 批量评论单独按 skills/yichen-research/recipes/tiktok-comments.md 处理。网址、条件、报价变化须复核，试用积分按账户实际到账，不能假设能锁定赠额。
 - --tier free 跳过工作目录 .env。auto 或 sba 可能计费，提交须明确同意及正数 --max-credits。tiktok-comments fetch 另需 --confirm。预算只做本地预检，不保证服务端锁价。
 - 付费请求重跑先查原任务。缺批次编号先对账，原批费用与新增费用分列。MCP 与匿名 REST 仅曾核对报价，未据此推断真实结算。
 - yichen-research setup 平台名 --format markdown 查看条件。--free-source 可手选 22 个来源，--explain 查看尝试顺序和冷却。自动路径不提交第三方归档。
@@ -10,10 +11,10 @@
 - --cache-hours 1 至 168 显式保存公开链接，加 --recheck-cache 重读匹配链接且不续期。历史指针、未核实候选、仅标题的作品和单纯数量不计为实质资料。
 - --browser-read 须获准使用浏览器，限公开页面，遇到验证或登录即停。抖音 3 至 60 秒普通话短片可另加 --include-transcript，先查看 setup douyin 的本机依赖。
 - 2026-12-13 的 694 次动作和分批传输统计见 docs/free-sources-2026-12-13.md。0.6.0 默认 72/80，0.6.1 首包也为 72/80，补回和回退各 5 项。
-- 现版关索引 69/80、70/82，旧版同设置 60/80、61/82。现版晚间默认仅复查原 8 项，X 有 5 个匹配结果，计为 1/8。未完成额度恢复后的默认和备用全量复测。
+- 0.6.1 关索引 69/80、70/82，0.6.0 同设置 60/80、61/82。0.6.1 晚间默认仅复查原 8 项，X 有 5 个匹配结果，计为 1/8。未完成额度恢复后的默认和备用全量复测。
 - Facebook 指定帖只见评论总数 1，对照帖核实 4 条但不能移用。另测知乎同一主页、抖音同视频 51.9 秒本地机器稿，二者均不回填默认分数。
 - LinkedIn 默认查职位。用户同名须回读核实。Reddit 归档限非商业。X 与 Threads 公开样本、推荐流和聚合热榜均不代表全站结果。
 - setup meta 列出广告库及专业账户配置。缺少真实身份、所在地、角色或权限时暂停相关验证。普通帖子搜索不可替代广告检索。
 - 修改配置说明后按 provider-contract.md 从 src/yichen_research/core/access.py 重新生成 access-guide.md。后续联网检查先看 --explain，勿清空限流记录。
-- python3 -IB scripts/test_offline.py 在 Python 3.9、3.12 各通过 501 项。python3 -IB scripts/package_skill.py 新目录/yichen-research 输出 64 个文件，SHA-256 为 9ca438a18c61cedeb7e775ca4a6b5de9f78ae5c34ad93cea2ce9224d52e7eb3b。
-- 通过 yichen-agent-sync 统一安装。Codex、Claude Code、Antigravity、WorkBuddy 和 CLI 各核对 24 组计划与导入及 8 项参数行为，联网矩阵使用共享运行包。
+- python3 -IB scripts/test_offline.py 在 Python 3.9、3.12 各通过 518 项。python3 -IB scripts/package_skill.py 新目录/yichen-research 输出 67 个文件，SHA-256 为 5d36c520a9c5f189c0315afc1acab61f28ad1bc37db11a8d3cf04dd921689c6c。
+- 四端同步仓 5cdcc11 已回读。四端、全局命令、独立包各通过 17 项补查测试。联网四平台搜索仅询价 3 个缺口，另验 6 种匿名报价。提交、续查、结算与合并为模拟，未花积分，未重跑全网矩阵。
