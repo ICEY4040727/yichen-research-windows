@@ -37,6 +37,13 @@ MAX_HTTP_BYTES = 8 * 1024 * 1024
 MAX_REDIRECT_HOPS = 5
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 
+# Supplemental services are exact-host only. They must not broaden the
+# general-purpose redirect or media allowlist to other subdomains.
+_PUBLIC_SOURCE_HOSTS = {
+    "redlib.hbubli.cc", "api.anysearch.com", "uapis.cn", "v1.apizero.cn", "api.carryfeed.com",
+    "v2.xxapi.cn", "api.pullpush.io", "www.wikidata.org", "getdaytrends.com",
+}
+
 # Strict outbound domain allowlist for public platforms, official APIs, CDNs, and discovery endpoints.
 _ALLOWED_OUTBOUND_HOST_RE = re.compile(
     r"(?:^|\.)(?:"
@@ -159,7 +166,7 @@ def validate_public_url(
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("Only public http/https URLs are allowed.")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         raise ValueError("URLs containing credentials are not allowed.")
     try:
         port = parsed.port
@@ -185,7 +192,7 @@ def validate_public_url(
             raise ValueError(f"Blocked numeric host: {host!r}")
 
     if enforce_allowlist:
-        if is_literal_ip or (host not in {"redlib.hbubli.cc", "api.anysearch.com"}
+        if is_literal_ip or (host not in _PUBLIC_SOURCE_HOSTS
                              and not _ALLOWED_OUTBOUND_HOST_RE.search(host)):
             raise ValueError(f"Blocked unapproved outbound host: {host!r}")
 

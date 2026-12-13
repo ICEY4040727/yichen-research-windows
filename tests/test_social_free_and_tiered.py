@@ -552,7 +552,7 @@ class TestTier1Global8Platforms(unittest.TestCase):
             # Facebook
             if "facebook.com/openai/posts/12345" in url:
                 self.assertEqual(headers.get("Sec-Fetch-Mode"), "navigate")
-                sjs = {"node": {"message": {"text": "FB announcement"}, "reaction_count": {"count": 456}, "comment": {"id": "fbc1", "body": {"text": "Awesome!"}, "author": {"name": "FB Fan"}, "feedback": {"reactors": {"count": 5}}}}}
+                sjs = {"node": {"post_id": "12345", "message": {"text": "FB announcement"}, "reaction_count": {"count": 456}, "comment": {"id": "fbc1", "body": {"text": "Awesome!"}, "author": {"name": "FB Fan"}, "feedback": {"reactors": {"count": 5}}}}}
                 return _text_resp(f'<meta property="og:title" content="OpenAI"/><script type="application/json" data-sjs>{json.dumps(sjs)}</script>')
 
             # Threads
@@ -990,7 +990,11 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
 
         prov = SocialFreeProvider(transport=tr)
         wx_srch = prov.search(["wechat:Agent架构"])
-        self.assertEqual(wx_srch.status, "completed")
+        # Only the index title matched. A successful read must not transfer
+        # the index's claim to text that never mentions the search term.
+        self.assertEqual(wx_srch.status, "partial")
+        self.assertEqual(wx_srch.items[0].extra["query_match"], "unverified")
+        self.assertIn("query_match_unconfirmed", wx_srch.coverage["warnings"])
         self.assertEqual(wx_srch.items[0].canonical_url, "https://mp.weixin.qq.com/s/WxDeepArticle1")
         self.assertEqual(wx_srch.items[0].text, "Article content")
 

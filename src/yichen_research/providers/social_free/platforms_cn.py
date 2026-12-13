@@ -257,23 +257,44 @@ def bilibili_post(
     include_transcript: bool = False,
     include_media: bool = False,
     transport: HttpTransport = default_http_transport,
+    source: str = "detail",
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     bvid, aid = _bili_extract_bvid_or_aid(url_or_id, transport)
     if not bvid and not aid:
         raise ValueError(f"Could not parse Bilibili BV/AV ID from {url_or_id!r}")
     qs = f"bvid={bvid}" if bvid else f"aid={aid}"
-    resp = transport("GET", f"https://api.bilibili.com/x/web-interface/view/detail?{qs}", _BILI_HEADERS, None, 15.0, True)
+    if source == "uapi":
+        from .public_data import load, require
+        require(bvid and re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid), "invalid_target")
+        info = load(transport, "https://uapis.cn/api/v1/social/bilibili/videoinfo", {"bvid": bvid})
+        require(info.get("bvid") == bvid and info.get("title"))
+        # Ignore all third-party media, caption and redirect URLs.
+        view = {k: info[k] for k in ("bvid", "aid", "title", "desc", "owner", "stat", "pubdate", "duration") if k in info}
+        return _bili_view(url_or_id, {"data": {"View": view}}, bvid, aid, False, False, transport, source)
+    path = "view" if source == "bili-basic" else "view/detail"
+    resp = transport("GET", f"https://api.bilibili.com/x/web-interface/{path}?{qs}", _BILI_HEADERS, None, 15.0, True)
     if resp.status == 429:
         raise PublicSourceError("public_read_limited", "Bilibili detail rate limited.", delay=retry_after(resp.headers))
     if resp.status != 200:
         raise RuntimeError(f"Bilibili view/detail returned HTTP {resp.status}")
     payload = resp.json()
+    if payload.get("code") in {-412, -352, -509}:
+        raise PublicSourceError("public_read_limited", "Bilibili detail rate limited.")
     if payload.get("code") != 0:
-        raise RuntimeError(f"Bilibili view/detail error code={payload.get('code')}: {payload.get('message')}")
+        raise RuntimeError("Bilibili video details unavailable.")
+    if source == "bili-basic":
+        payload = {"data": {"View": payload.get("data")}}
+    return _bili_view(url_or_id, payload, bvid, aid, include_transcript, include_media, transport, source)
+
+
+def _bili_view(url_or_id: str, payload: dict, bvid: Optional[str], aid: Optional[int],
+               include_transcript: bool, include_media: bool, transport: HttpTransport,
+               source: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     data = payload.get("data") or {}
     view = data.get("View") or {}
-    if ((bvid and view.get("bvid") and view["bvid"] != bvid) or
-            (aid and view.get("aid") is not None and str(view["aid"]) != str(aid))):
+    if not view or not clean_text(view.get("title") or view.get("desc")):
+        raise PublicSourceError("public_parse_failed", "Bilibili provided no video metadata.")
+    if ((bvid and view.get("bvid") != bvid) or (aid and str(view.get("aid")) != str(aid))):
         raise PublicSourceError("public_identity_mismatch", "Bilibili returned a different video.")
     stat = view.get("stat") or {}
     owner = view.get("owner") or {}
@@ -388,7 +409,7 @@ def bilibili_post(
         missing_fields=missing,
         extra=extra_info,
     )
-    return [item], payload, {"backend": "bilibili_view_detail"}
+    return [item], payload, {"backend": "bilibili_view_detail" if source == "detail" else source}
 
 
 def bilibili_comments(
@@ -396,56 +417,100 @@ def bilibili_comments(
     *,
     limit: int = 20,
     sort: str = "popular",
+    include_replies: bool = False,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     bvid, aid = _bili_extract_bvid_or_aid(url_or_id, transport)
     if not aid:
-        posts, _, _ = bilibili_post(url_or_id, transport=transport)
-        aid = posts[0].extra.get("aid") if posts else None
-    if not aid:
-        raise ValueError(f"Could not resolve Bilibili aid from {url_or_id!r}")
+        for source in ("detail", "bili-basic"):
+            try:
+                posts, _, _ = bilibili_post(url_or_id, transport=transport, source=source)
+                aid = posts[0].extra.get("aid") if posts else None
+                if aid:
+                    break
+            except OPTIONAL_ERRORS as exc:
+                if source == "bili-basic" or (isinstance(exc, PublicSourceError)
+                                               and exc.code != "public_parse_failed"):
+                    raise
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", str(aid)):
+        raise PublicSourceError("public_parse_failed", "Bilibili did not supply a video ID.")
     mode = 3 if sort == "popular" else 2
     url = f"https://api.bilibili.com/x/v2/reply/main?type=1&oid={aid}&mode={mode}&next=0&ps={min(limit, 30)}"
     resp = transport("GET", url, _BILI_HEADERS, None, 15.0, True)
+    if resp.status == 429:
+        raise PublicSourceError("public_read_limited", "Bilibili rate limited.", delay=retry_after(resp.headers))
     if resp.status != 200:
         raise RuntimeError(f"Bilibili reply/main returned HTTP {resp.status}")
     payload = resp.json()
+    if payload.get("code") in {-352, -412, -509}:
+        raise PublicSourceError("public_read_limited", "Bilibili rate limited.")
     if payload.get("code") != 0:
-        raise RuntimeError(f"Bilibili reply/main error code={payload.get('code')}: {payload.get('message')}")
+        raise PublicSourceError("public_search_unavailable", "Bilibili comments are unavailable.")
     replies = (payload.get("data") or {}).get("replies") or []
+    from .public_data import load, require
+    from .quality import visible_body
     items: List[NormalizedItem] = []
-    for rep in replies[:limit]:
+    seen = set()
+    warnings: List[str] = []
+    batches = 0
+
+    def add(rep: dict, root: str = "") -> bool:
+        if not isinstance(rep, dict) or len(items) >= limit:
+            return False
+        key = str(rep.get("rpid_str") or rep.get("rpid") or "")
+        if not key or key in seen or str(rep.get("oid", "" if root else aid)) != str(aid):
+            return False
+        if root and (str(rep.get("root_str") or rep.get("root")) != root or not key.isdigit()):
+            return False
+        if not root and str(rep.get("root") or "0") != "0":
+            return False
+        text = visible_body((rep.get("content") or {}).get("message"))
+        if not text:
+            return False
+        seen.add(key)
         member = rep.get("member") or {}
-        content = rep.get("content") or {}
         metrics, approx, missing = extract_metrics({"likes": rep.get("like"), "comments": rep.get("rcount")})
-        sub_replies = [
-            {
-                "author": (sr.get("member") or {}).get("uname"),
-                "text": clean_text((sr.get("content") or {}).get("message"), max_chars=240),
-                "likes": sr.get("like"),
-            }
-            for sr in (rep.get("replies") or [])[:3]
-            if isinstance(sr, dict)
-        ]
-        items.append(
-            NormalizedItem(
-                source_domain="social",
-                provider_id="social_free",
-                platform="bilibili",
-                item_type="comment",
-                canonical_url=url_or_id,
-                item_id=str(rep.get("rpid") or ""),
-                text=clean_text(content.get("message")),
-                author_name=clean_text(member.get("uname")),
-                author_id=str(member.get("mid")) if member.get("mid") is not None else None,
-                published_at=normalize_timestamp(rep.get("ctime")),
-                metrics=metrics,
-                approx_metrics=approx,
-                missing_fields=missing,
-                extra={"sub_replies": sub_replies} if sub_replies else {},
-            )
-        )
-    return items, payload, {"backend": "bilibili_non_wbi_reply_main", "aid": aid}
+        attrs: Dict[str, Any] = {}
+        if root:
+            attrs = {"root_id": root, "parent_id": str(rep.get("parent_str") or rep.get("parent") or root),
+                     "content_scope": "reply", "public_source": "bili-replies"}
+        elif rep.get("replies"):
+            attrs["sub_replies"] = [
+                {"author": (s.get("member") or {}).get("uname"), "text": clean_text(
+                    (s.get("content") or {}).get("message"), max_chars=240), "likes": s.get("like")}
+                for s in rep["replies"][:3] if isinstance(s, dict) and str(s.get("root", key)) == key
+                and str(s.get("oid", aid)) == str(aid)]
+        items.append(NormalizedItem(
+            "social", "social_free", "bilibili", "comment", url_or_id, item_id=key, text=text,
+            author_name=clean_text(member.get("uname")),
+            author_id=str(member["mid"]) if member.get("mid") is not None else None,
+            published_at=normalize_timestamp(rep.get("ctime")), metrics=metrics,
+            approx_metrics=approx, missing_fields=missing, extra=attrs))
+        return True
+
+    for rep in replies:
+        if len(items) >= limit:
+            break
+        if not add(rep) or not include_replies or len(items) >= limit or batches >= 3:
+            continue
+        key = items[-1].item_id or ""
+        if not key.isdigit() or str(rep.get("oid")) != str(aid) or not rep.get("rcount"):
+            continue
+        batches += 1
+        try:
+            children = load(transport, "https://api.bilibili.com/x/v2/reply/reply",
+                            {"type": 1, "oid": aid, "root": key, "pn": 1, "ps": 10}, headers=_BILI_HEADERS)
+            require(children.get("code") == 0, "public_parse_failed")
+            for child in (children.get("data") or {}).get("replies") or []:
+                add(child, key)
+        except OPTIONAL_ERRORS as exc:
+            warnings.append("replies_unavailable")
+            if isinstance(exc, PublicSourceError) and exc.code in {"public_read_limited", "public_access_required"}:
+                warnings.append(exc.code)
+                batches = 3
+    if include_replies and not any(i.extra.get("root_id") for i in items):
+        warnings.append("replies_unavailable")
+    return items, payload, {"backend": "bilibili_non_wbi_reply_main", "aid": aid, "warnings": warnings}
 
 
 def _first_not_none(*vals: Any) -> Any:
@@ -1281,23 +1346,29 @@ def zhihu_profile(
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     GLOBAL_PACER.wait("zhihu", enabled=(transport in (default_http_transport, public_transport)))
-    token = target.strip().rstrip("/")
-    m = re.search(r"zhihu\.com/people/([^/?#]+)", token)
-    if m:
-        token = m.group(1)
-    token = token.lstrip("@")
-    inc = "follower_count,following_count,answer_count,articles_count,voteup_count,thanked_count,favorited_count,pins_count,headline,description,ip_info"
+    m = re.fullmatch(r"(?:https?://(?:www\.)?zhihu\.com/people/|@)?([a-zA-Z0-9_-]{1,80})/?", target.strip())
+    if not m:
+        raise PublicSourceError("invalid_target", "Use the public Zhihu /people/ slug or profile link.")
+    token = m[1]
+    inc = "follower_count,following_count,answer_count,articles_count,voteup_count,thanked_count,favorited_count,pins_count,headline,description"
     url = f"https://www.zhihu.com/api/v4/members/{urllib.parse.quote(token)}?include={urllib.parse.quote(inc)}"
     resp = transport("GET", url, {"Accept": "application/json"}, None, 15.0, True)
+    if resp.status == 429:
+        raise PublicSourceError("public_read_limited", "Zhihu rate limited.", delay=retry_after(resp.headers))
+    if resp.status in {401, 403, 451}:
+        raise PublicSourceError("public_access_required", "The anonymous profile endpoint is unavailable.")
     if resp.status != 200:
-        raise RuntimeError(f"Zhihu v4/members returned HTTP {resp.status}")
+        raise PublicSourceError("public_search_unavailable", "Zhihu profile unavailable.")
     member = resp.json()
+    if (not isinstance(member, dict) or not member.get("name")
+            or str(member.get("url_token", token)).casefold() != token.casefold()):
+        raise PublicSourceError("public_identity_mismatch", "The requested public profile could not be verified.")
     metrics, approx, missing = extract_metrics(
         {
             "followers": member.get("follower_count"),
             "following": member.get("following_count"),
-            "posts": (member.get("answer_count") or 0) + (member.get("articles_count") or 0)
-            if member.get("answer_count") is not None
+            "posts": member["answer_count"] + member["articles_count"]
+            if all(type(member.get(k)) is int for k in ("answer_count", "articles_count"))
             else None,
             "likes": member.get("voteup_count"),
             "bookmarks": member.get("favorited_count"),
@@ -1322,7 +1393,6 @@ def zhihu_profile(
                 "answer_count": member.get("answer_count"),
                 "articles_count": member.get("articles_count"),
                 "pins_count": member.get("pins_count"),
-                "ip_info": member.get("ip_info"),
             },
         )
     ]
@@ -1336,6 +1406,11 @@ def zhihu_profile(
             try:
                 for pin in (p_resp.json().get("data") or [])[:limit]:
                     pid = str(pin.get("id") or "")
+                    who = pin.get("author") or {}
+                    if not pid or not isinstance(who, dict) or str(who.get("url_token", token)).casefold() != token.casefold():
+                        continue
+                    if who.get("id") and member.get("id") and str(who["id"]) != str(member["id"]):
+                        continue
                     pm, pa, pmiss = extract_metrics(
                         {
                             "likes": pin.get("like_count"),
@@ -1671,7 +1746,7 @@ def douyin_post(
     data = None
     with suppress(*OPTIONAL_ERRORS):
         data = run_ytdlp_json(resolved, cmd_runner=cmd_runner)
-    if (data and str(data.get("id") or video_id) == video_id
+    if (data and str(data.get("id")) == video_id
             and clean_text(data.get("title") or data.get("description"))):
         metrics, approx, missing = extract_metrics(
             {
@@ -1705,9 +1780,12 @@ def douyin_post(
         )
     # Some share pages contain only route configuration. Match the actual
     # work, never the generic description or a recommendation on the page.
-    with suppress(*OPTIONAL_ERRORS):
+    try:
         response = transport("GET", f"https://www.iesdouyin.com/share/video/{video_id}/",
                              {"User-Agent": MOBILE_UA}, None, 12.0, True)
+        if response.status in {401, 403, 429, 999}:
+            raise PublicSourceError("public_read_limited" if response.status in {429, 999} else "public_login_required",
+                                    "Douyin share page blocked anonymous access.", delay=retry_after(response.headers))
         if response.status == 200:
             html = response.text()
             state = (extract_assigned_json(html, "window._ROUTER_DATA = ")
@@ -1736,6 +1814,10 @@ def douyin_post(
                         extra={"content_scope": "share_metadata"},
                     )
                     return [item], video, {"backend": "douyin_public_share"}
+    except PublicSourceError:
+        raise
+    except OPTIONAL_ERRORS:
+        pass
     raise PublicSourceError(
         "public_access_required",
         "未取得与作品 ID 匹配的公开详情。可用公开索引找线索。授权文案配置见 yichen-research setup douyin --format markdown。",

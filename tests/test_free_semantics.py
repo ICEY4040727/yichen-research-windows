@@ -38,7 +38,11 @@ class FreeSemanticsTests(unittest.TestCase):
                     else:
                         res = free.fetch(act, [platform if act=="hot" else platform+":1234567"])
                     self.assertNotIn("does not support action=", str(res.errors))
-        for platform, action in (("youtube","hot"), ("youtube","comments"), ("reddit","hot")):
+        # The optional keyless extractor is now a second, explicitly limited route.
+        self.assertIn("comments", PLATFORM_FUNCTION_MATRIX["youtube"]["limited"])
+        self.assertIn("comments", PLATFORM_FUNCTION_MATRIX["youtube"]["official"])
+        self.assertIn("profile", PLATFORM_FUNCTION_MATRIX["douyin"]["limited"])
+        for platform, action in (("youtube","hot"), ("reddit","hot")):
             self.assertIn(action, PLATFORM_FUNCTION_MATRIX[platform]["official"])
             self.assertNotIn(action, PLATFORM_FUNCTION_MATRIX[platform]["free"])
 

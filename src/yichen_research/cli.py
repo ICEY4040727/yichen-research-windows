@@ -20,6 +20,7 @@ from .core.state import IncrementalCursorStore, aggregate_for_agent
 from .providers.social_free.catalog import PLATFORM_FUNCTION_MATRIX, paid_availability
 from .providers.social_free.http_utils import redact_secrets as _redact_secrets
 from .providers.social_free.handoff import load_candidates, plan
+from .providers.social_free.routes import SOURCES
 from .providers.social_sba.client import SocialBatchError
 
 
@@ -138,6 +139,10 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Free tier only. Disable all built-in public indexes")
         group.add_argument("--no-primary-index", action="store_true", default=argparse.SUPPRESS,
                            help="Free tier only. Disable the two primary indexes, keeping the anonymous fallback")
+        group.add_argument("--browser-read", action="store_true", default=argparse.SUPPRESS,
+                           help="Opt into ego-flow for visible text on supported public posts and Zhihu profiles in the free tier")
+        group.add_argument("--free-source", choices=SOURCES, default=argparse.SUPPRESS,
+                           help="Free tier only. Run one supplemental source without automatic failover")
         group.add_argument("--explain", action="store_true", default=argparse.SUPPRESS,
                            help="Free tier only. Show attempted routes, results and rate limits")
 
@@ -206,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comm.add_argument("--platform", default=None)
     p_comm.add_argument("--limit", type=int, default=20)
     p_comm.add_argument("--sort", default="popular", choices=["popular", "latest"])
-    p_comm.add_argument("--include-replies", action="store_true", help="Expand TikTok replies within the same item limit")
+    p_comm.add_argument("--include-replies", action="store_true", help="Expand Bilibili, YouTube or TikTok replies within the same item limit")
     p_comm.add_argument("--no-wait", action="store_true")
     p_comm.add_argument("--idempotency-key", default=None)
 
@@ -276,6 +281,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         no_index = getattr(args, "no_index", False)
         no_primary_index = getattr(args, "no_primary_index", False)
         explain = getattr(args, "explain", False)
+        source = getattr(args, "free_source", "")
+        browser_read = getattr(args, "browser_read", False)
+        if browser_read and (source or args.tier != "free" or args.command not in {"posts", "profiles", "preview", "search"}
+                             or offline_plan or within or has_cursor or cache_hours):
+            raise ValueError("Use --browser-read with --tier free posts, profiles, preview or search without history or cursors.")
+        if source and (args.tier != "free" or args.command not in {
+                "search", "collection", "posts", "profiles", "comments", "preview", "hot"}
+                or offline_plan or supplied is not None or within or cache_hours or has_cursor):
+            raise ValueError("--free-source requires one free read mode without plans, imports, history or cursors.")
         if (cache_hours or supplied is not None or offline_plan or no_index or no_primary_index or explain or within) and (
                 args.tier != "free" or args.command not in
                 {"search", "collection", "doctor", "posts", "profiles", "comments", "preview", "hot"}):
@@ -355,12 +369,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         reg.get("social_sba").receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state")
 
-        if args.tier == "free" and (explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
+        if args.tier == "free" and (browser_read or source or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
             free = reg.get("social_free")
             free.within = within or []
             free.no_index = bool(no_index or within)
             free.no_primary_index = no_primary_index
             free.explain = explain
+            free.free_source = source
+            free.browser_read = browser_read
             free.cache_hours = cache_hours
             if supplied is not None:
                 free.candidates = candidates

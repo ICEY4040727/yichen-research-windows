@@ -40,19 +40,28 @@ yichen-research --tier free search --query "xiaohongshu:旅行攻略" --read-lim
 yichen-research --tier local collection wechat:archive --limit 5
 ```
 
-For TikTok, `comments --include-replies` shares one result limit between parents and replies.
+For Bilibili, YouTube and TikTok, `comments --include-replies` shares one result limit between parents and replies.
 
 For a Kuaishou author, pass a public short-video link to `profiles` with `--no-posts` when a UID alone has no public card. For WeChat Channels, a valid share link can yield `share_metadata`. For Xiaohongshu detail reads, obtain a current public share URL. Treat `repost_original` as the original author's content. Cite that URL for its metrics. Keep topic heat, search users, Reddit scores and Facebook reactions separate from plays and likes.
+
+## 0.6.0 免费层
+
+- 16 个平台声明 82 项独立操作和 16 项复用详情的预览。用 `setup 平台名 --format markdown` 查接入条件和具体来源。矩阵和抽查均不能证明全部路由可用。
+- 默认在同一操作和目标下补查。排障可用 `--tier free --free-source 来源名 --explain` 指定一条路径。检查实际数据、`extra.public_source`、`content_scope` 和 `match_fields`。不要把标题、嵌卡、搜索建议、抽样回复或归档扩写成全文、全站结果、全部评论或实时排名。
+- 第三方可收到公开链接、标识或查询词。不要提交私密内容、会话或授权参数。`apizero-archive` 会将文章提交给第三方归档，只在用户要求归档且有权提交时使用。
+- 默认不调用浏览器。仅在工作环境、用户和浏览器路由规则均允许时，用 `--browser-read` 或 `--free-source ego` 补读知乎专栏、回答、公开主页，或抖音和小红书支持的公开作品链接。知乎 `visible_profile` 只返回可见资料。遇到登录或验证要求立即停止。浏览器上下文单列，不冒充匿名接口结果。
 
 ## 免费来源故障时
 
 1. 对已知公开链接优先直读。搜索和合集用 `--tier free --explain`。按 `attempts` 区分主来源失败、冷却跳过、局部返回、网页摘要和正文。遇到登录、验证码、地区或用途限制时停用受限路径。保留原词、账号、版块、地点和榜单，不换题补数。
 2. CLI 按操作尝试站内公开数据、RSS、网页索引或限定范围的替代来源。主要索引为 Exa 和 You.com。匿名 AnySearch 只作备用，绝不传入账号密钥。可用 `--within profile:平台:账号`、`--within post:网址` 或 `--within collection:平台:合集` 在最多三处来源内匹配。视频号可用 `--within article:公众号文章网址`，卡片只算线索。
 3. 仍有缺口、整组待核或用户需要原文时，用 `--plan` 生成站点检索式。允许外查且宿主有独立免费搜索工具时，按 `site_query` 补查一次。把可信公开结果填入 `input.results`，只传 `input` 给同参数的 `--candidates -`。可导入已获准的公开导出。不要重试冷却中的服务，不要调用可能扣费的密钥或自动开通账号。
-4. `--no-primary-index` 跳过主要两家，`--no-index` 关闭三个内置通用索引。用户禁止外部索引时也不要用宿主搜索。平台和公开 RSS 仍会联网。仅在用户接受本地保留公开链接时使用 `--cache-hours`。历史链接带 `cached_at`，缺少实时验证。候选、受限样本、历史链接和 `leads` 分列。
+4. `--no-primary-index` 跳过主要两家，`--no-index` 关闭三个内置通用索引和 Wikidata。用户禁止外部索引时也不要用宿主搜索。平台和公开 RSS 仍会联网。仅在用户接受本地保留公开链接时使用 `--cache-hours`。历史链接带 `cached_at`，缺少实时验证。候选、受限样本、历史链接和 `leads` 分列。
 5. LinkedIn 默认查职位，公开动态与文章用 `--search-type posts`，生成计划和导入时维持同一种类型。B 站和 YouTube 的 `video_description` 只算简介。X 转发补读到原帖时，按原帖归属互动指标并保留转发链接。
 
 ```sh
+yichen-research --tier free hot weibo --free-source uapi --explain --limit 3
+yichen-research --tier free comments youtube:dQw4w9WgXcQ --include-replies --limit 5
 yichen-research --tier free search --query 'reddit:machine learning' --explain --limit 3
 yichen-research --tier free search --query 'zhihu:人工智能' --within collection:zhihu:daily
 yichen-research --tier free search --query 'weibo:央视新闻' --plan

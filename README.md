@@ -44,15 +44,28 @@ yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-lim
 yichen-research --tier free search --query 'wechat_channels:腾讯' --read-limit 2 --limit 3
 ```
 
-WeChat Channels exposes share metadata. To retrieve a Kuaishou author card, use a public short-video link with `profiles` and `--no-posts`. A Xiaohongshu detail read can require a fresh share link. Douyin anonymous detail pages can be empty even for a playable video. Preserve the search leads and identify the missing details.
+WeChat Channels exposes share metadata. To retrieve a Kuaishou author card, use a public short-video link with `profiles` and `--no-posts`. A Xiaohongshu detail read can require a fresh share link. Douyin may expose only a verified player title. Its public profile reader requires the full public user link or sec_uid. Treat metadata, descriptions and transcripts separately.
 
 `matrix` separates native, limited, official and paid coverage. `doctor` inspects configuration offline. A live check tests one public operation per platform, configured official channels and paid account access, restricted to the selected tier. Douyin's check reads login status only.
 
-- Choose `--tier free` to use public sources. Keyword discovery can send queries to external search providers. Public body reads default to two candidates per query, configurable via `--read-limit 0` through `10`. Label snippets, previews and archived summaries. `comments --include-replies` shares the TikTok item limit between replies and top-level comments.
+- Choose `--tier free` to use public sources. Keyword discovery can send queries to external search providers. Public body reads default to two candidates per query, configurable via `--read-limit 0` through `10`. Label snippets, previews and archived summaries. `comments --include-replies` shares the Bilibili, YouTube or TikTok item limit between replies and top-level comments.
 - Choose `--tier official` for permitted API or CLI access. See [.env.example](.env.example). Platform approvals and quotas apply. Meta ad search uses `--search-type ads` and an appropriate `--region`.
 - Try `yichen-research --tier official hot threads --region US --limit 2` for Threads trends. The CLI accepts BR, JP, TW, US (default) and VN. Verify regional availability with the current token. Live diagnostics report trends, keyword search and @threads profile lookup separately under `threads_api.operations`. Only the diagnostic tries AI if technology returns no matches. Until approved, search can be limited to the user's posts and profile lookup to selected Meta accounts.
 - With `ZHIHU_OPEN_TOKEN` injected, test the direct API with `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2`. It checks the [daily free allowance](https://developer.zhihu.com/docs?key=quota) before each search and counts requests within the batch. Missing or exhausted allowance blocks that search and its automatic paid fallback. Other clients share this allowance and counters may lag. A separate Zhihu CLI manages its own usage.
 - Choose `--tier local` to keep a query with the configured local adapters. Use `collection wechat:archive` for exported articles. `YICHEN_WECHAT_ARCHIVE` accepts an export directory, batch index or JSONL file. Local bridges are excluded from automatic routing by default. Use explicit local mode for private queries.
+
+## Additional free sources in 0.6.0
+
+The 16 social platforms expose 82 free operations plus 16 previews that reuse post readers. Availability varies with the input, region and upstream quotas. Run `setup PLATFORM --format markdown` to see the prerequisites and source names. The [access guide](skills/yichen-research/references/access-guide.md) is generated from the same data.
+
+```sh
+yichen-research --tier free comments youtube:dQw4w9WgXcQ --include-replies --limit 5
+yichen-research --tier free hot weibo --free-source uapi --explain --limit 5
+yichen-research --tier free collection bilibili:tags/BV1GJ411x7h7 --limit 3
+yichen-research --tier free collection reddit:r/python/rules --explain
+```
+
+Use `--free-source NAME` to test one route. A route can require multiple calls to verify an identity. Third parties may receive public identifiers, links or search terms. `--free-source apizero-archive` explicitly submits a clean public WeChat article link to an archival service. Automatic recovery never requests archival. `--browser-read` and `--free-source ego` opt into a separate browser context for supported public pages. Anonymous reads do not open it by default. Stop on a challenge or login prompt.
 
 ## Recover from a public source outage
 

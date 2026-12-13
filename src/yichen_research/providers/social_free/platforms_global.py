@@ -32,6 +32,7 @@ from datetime import timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
+from .quality import facebook_id, facebook_nodes, instagram_comments, threads_replies, visible_body
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
 from .free_state import retry_after
 from .discovery import (
@@ -578,7 +579,7 @@ def _reddit_norm_post(row: Dict[str, Any], backend: str) -> NormalizedItem:
         canonical_url=clean_text(canonical),
         item_id=pid or None,
         title=clean_text(row.get("title")),
-        text=clean_text(row.get("selftext")),
+        text=visible_body(row.get("selftext")),
         author_handle=clean_text(row.get("author")),
         published_at=normalize_timestamp(row.get("created_utc")),
         metrics=metrics,
@@ -747,12 +748,16 @@ def reddit_comments(
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     m = re.search(r"/comments/([a-z0-9]+)", url_or_id, re.IGNORECASE)
     pid = m.group(1) if m else url_or_id.strip()
-    url = f"{_ARCTIC_BASE}/comments/tree?link_id={urllib.parse.quote(pid)}&limit={min(limit, 500)}"
+    if not re.fullmatch(r"[a-zA-Z0-9]{1,20}", pid):
+        raise PublicSourceError("invalid_target", "Reddit needs a post ID or a comment thread URL.")
+    url = f"{_ARCTIC_BASE}/comments/tree?link_id={urllib.parse.quote(pid)}&limit={min(limit * 3, 500)}"
     resp = transport("GET", url, {"Accept": "application/json"}, None, 20.0, True)
     if resp.status != 200:
         raise RuntimeError(f"Reddit comments lookup returned HTTP {resp.status}")
     payload = resp.json()
     items: List[NormalizedItem] = []
+
+    seen = set()
 
     def _walk(nodes: Any, depth: int = 0) -> None:
         if not isinstance(nodes, list) or len(items) >= limit:
@@ -763,8 +768,12 @@ def reddit_comments(
             if not isinstance(node, dict):
                 continue
             data = node.get("data") if isinstance(node.get("data"), dict) else node
-            body = clean_text(data.get("body"))
-            if body:
+            if data.get("link_id") and str(data["link_id"]).removeprefix("t3_").lower() != pid.lower():
+                continue
+            body = visible_body(data.get("body"))
+            key = data.get("id") or (data.get("author"), body, data.get("created_utc"))
+            if body and key not in seen:
+                seen.add(key)
                 metrics, approx, missing = extract_metrics({"score": data.get("score"), "upvotes": data.get("ups")})
                 items.append(
                     NormalizedItem(
@@ -791,7 +800,8 @@ def reddit_comments(
                 _walk(replies, depth + 1)
 
     _walk(payload.get("data") or [])
-    return items, payload, {"backend": "reddit_arctic_shift_comment_tree", "non_commercial_only": True}
+    return items, payload, {"backend": "reddit_arctic_shift_comment_tree", "non_commercial_only": True,
+                            "warnings": ["short_comment_sample"] if 0 < len(items) < limit else []}
 
 
 # =====================================================================
@@ -1764,6 +1774,21 @@ def linkedin_post_or_profile(
         activity = re.search(r"(?:activity-|activity:)(\d+)", path)
         return bool(activity and re.search(rf"(?:activity-|activity:){activity.group(1)}(?!\d)", other))
 
+    def profile_link(node: Dict[str, Any]) -> Optional[str]:
+        # Do not authenticate a name by echoing the requested URL. JSON-LD
+        # sometimes identifies a Person with @id or mainEntityOfPage alone.
+        page = node.get("mainEntityOfPage")
+        if isinstance(page, dict):
+            page = page.get("@id")
+        for candidate in (node.get("url"), node.get("@id"), page):
+            if not isinstance(candidate, str) or not candidate.startswith("https://"):
+                continue
+            parsed = urllib.parse.urlsplit(candidate)
+            if parsed.netloc != "www.linkedin.com" or parsed.path.rstrip("/") != path:
+                return None
+            return "https://www.linkedin.com" + parsed.path
+        return None
+
     nodes = [n for n in nodes if linked_to_target(n) or (
         action == "profile" and n.get("@type") in ("SocialMediaPosting", "Article", "DiscussionForumPosting")
         and re.match(r"https?://(?:[a-z0-9-]+\.)*linkedin\.com/(?:posts|pulse|feed/update)/", str(n.get("url") or ""))
@@ -1803,6 +1828,7 @@ def linkedin_post_or_profile(
         if ntype in {"Organization", "Person"}:
             if action != "profile" or (ntype == "Person") != path.startswith("/in/"):
                 continue
+            identity_url = profile_link(node)
             emp = (node.get("numberOfEmployees") or {}).get("value") if isinstance(node.get("numberOfEmployees"), dict) else None
             m_f = re.search(r"([\d,]+)\s+followers", metas.get("description", ""), re.IGNORECASE)
             metrics, approx, missing = extract_metrics({"followers": m_f.group(1) if m_f else None})
@@ -1812,14 +1838,14 @@ def linkedin_post_or_profile(
                     provider_id="social_free",
                     platform="linkedin",
                     item_type="profile",
-                    canonical_url=clean_text(node.get("url") or raw),
+                    canonical_url=identity_url or clean_text(node.get("url") or raw),
                     title=clean_text(node.get("name")),
                     text=clean_text(node.get("description") or metas.get("description")),
                     author_name=clean_text(node.get("name")),
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
-                    extra={"employees": emp, "type": ntype},
+                    extra={"employees": emp, "type": ntype, "profile_url_present": bool(identity_url)},
                 )
             )
         elif ntype in {"SocialMediaPosting", "Article", "DiscussionForumPosting"}:
@@ -2045,13 +2071,7 @@ def instagram_ssr(
             return [], {}, {"backend": "instagram_post_ssr_top_comments"}
         media_ids = {str(m[k]) for m in media_hits for k in ("pk", "id") if m.get(k) is not None}
         captions = {id(m.get("caption")) for m in media_hits}
-        comment_hits = deep_find_dicts(
-            blocks,
-            lambda d: isinstance(d.get("text"), str) and ("user" in d or "owner" in d)
-            and ("comment_like_count" in d or ("created_at" in d and ("pk" in d or "id" in d)))
-            and id(d) not in captions and (not d.get("media_id") or str(d["media_id"]) in media_ids),
-            max_hits=max(32, limit * 3),
-        )
+        comment_hits = (d for d in instagram_comments(blocks, code, media_ids) if id(d) not in captions)
         items: List[NormalizedItem] = []
         seen = set()
         for cm in comment_hits:
@@ -2206,12 +2226,11 @@ def facebook_ssr(
     metas = extract_meta_tags(html_text)
     blocks = extract_data_sjs_blocks(html_text)
 
+    target = facebook_id(raw)
+    scoped = facebook_nodes(blocks, target)
     if action == "comments":
-        cm_dicts = deep_find_dicts(
-            blocks,
-            lambda d: isinstance(d.get("body"), dict) and isinstance((d.get("body") or {}).get("text"), str) and "author" in d,
-            max_hits=max(32, limit * 3),
-        )
+        cm_dicts = (d for d in scoped if isinstance(d.get("body"), dict)
+                    and visible_body(d["body"].get("text")) and "author" in d)
         items: List[NormalizedItem] = []
         seen = set()
         for cm in cm_dicts:
@@ -2232,6 +2251,7 @@ def facebook_ssr(
                     canonical_url=raw,
                     item_id=str(cm.get("id") or ""),
                     text=clean_text((cm.get("body") or {}).get("text")),
+                    extra={"parent_id": target, "content_scope": "target_comments"},
                     author_name=clean_text(author.get("name")),
                     published_at=normalize_timestamp(cm.get("created_time")),
                     metrics=metrics,
@@ -2316,10 +2336,13 @@ def facebook_ssr(
         )
 
     # Single post via SSR + optional plugins/post.php clean text fallback & yt-dlp HD video
-    msg_dicts = deep_find_dicts(blocks, lambda d: isinstance(d.get("message"), dict) and isinstance((d.get("message") or {}).get("text"), str), max_hits=3)
-    text = clean_text((msg_dicts[0].get("message") or {}).get("text")) if msg_dicts else clean_text(metas.get("og:description"))
-    react_dicts = deep_find_dicts(blocks, lambda d: "reaction_count" in d and isinstance(d["reaction_count"], dict), max_hits=1)
-    reactions = (react_dicts[0].get("reaction_count") or {}).get("count") if react_dicts else None
+    if target and facebook_id(metas.get("og:url")) not in {None, target}:
+        raise PublicSourceError("public_identity_mismatch", "Facebook returned a different post.")
+    msg_dicts = [d for d in scoped if isinstance(d.get("message"), dict)
+                 and visible_body(d["message"].get("text")) and d.get("__typename") in {None, "Story"}]
+    text = clean_text(msg_dicts[0]["message"]["text"]) if msg_dicts else clean_text(metas.get("og:description"))
+    story = msg_dicts[0] if msg_dicts else {}
+    reactions = (story.get("reaction_count") or {}).get("count")
     fb_extra: Dict[str, Any] = {}
     if include_media:
         ytd = run_ytdlp_json(raw, cmd_runner=cmd_runner)
@@ -2472,8 +2495,9 @@ def threads_free(
     posts = deep_find_dicts(
         blocks,
         lambda d: "code" in d and isinstance(d.get("user"), dict) and ("text_post_app_info" in d or "caption" in d or "audio" in d),
-        max_hits=max(limit, 10),
+        max_hits=max(limit, 120) if action in {"comments", "post"} else max(limit, 10),
     )
+    all_posts = posts
     if action in {"profile", "collection"}:
         posts = [p for p in posts if str(p["user"].get("username", "")).casefold() == handle.casefold()]
         if action == "profile":
@@ -2489,10 +2513,11 @@ def threads_free(
                 raise PublicSourceError("public_parse_failed", "Threads page did not identify the requested post.")
             posts = posts[root:]
     if action == "comments":
-        # Replies must follow this root. Deduplicate repeated embedded copies.
-        seen_codes = {posts[0]["code"]} if posts else set()
+        if not posts or not m_code:
+            return [], {}, {"backend": "threads_ssr_top_replies"}
+        seen_codes = {posts[0]["code"]}
         reply_items: List[NormalizedItem] = []
-        for p in posts[1:]:
+        for p in threads_replies(blocks, all_posts, posts[0]):
             if len(reply_items) >= limit:
                 break
             if not p.get("code") or p["code"] in seen_codes:
@@ -2512,6 +2537,7 @@ def threads_free(
                     item_type="comment",
                     canonical_url=raw,
                     item_id=str(p.get("code") or p.get("pk") or ""),
+                    extra={"parent_id": posts[0]["code"], "content_scope": "target_comments"},
                     text=clean_text(cap.get("text") if isinstance(cap, dict) else cap),
                     author_handle=clean_text(user.get("username")),
                     published_at=normalize_timestamp(p.get("taken_at")),

@@ -64,6 +64,7 @@ def _probe(provider: Any, platform: str, action: str, value: str, **options: Any
             env = provider.fetch(action, [target], limit=2, include_posts=False, **options)
         expected = {"profile": {"profile"}, "hot": {"hot_topic", "post", "topic"}}
         good = [it for it in env.items if it.platform == platform and (it.title or it.text or it.author_name)
+                and it.extra.get("query_match") != "unverified" and not it.extra.get("cached_at")
                 and (action not in expected or it.item_type in expected[action])]
         result.update(ok=bool(good) and env.status != "failed", status=env.status, items=len(good),
                       warnings=env.coverage.get("warnings", []),

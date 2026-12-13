@@ -206,7 +206,14 @@ def public_transport(method: str, url: str, headers: Dict[str, str], body: Optio
     if wait:
         raise PublicSourceError("public_read_limited", "Public source cooling down.", delay=wait)
     response = default_http_transport(method, url, headers, body, timeout, follow_redirects)
-    if response.status == 429 or (host == "www.linkedin.com" and response.status == 999):
+    limited = response.status == 429 or (host == "www.linkedin.com" and response.status == 999)
+    if response.status == 200 and host in {"uapis.cn", "v1.apizero.cn", "api.bilibili.com"}:
+        try:
+            code = str(response.json().get("code"))
+            limited = code == "429" or (host == "api.bilibili.com" and code in {"-412", "-352", "-509"})
+        except (ValueError, AttributeError):
+            pass
+    if limited:
         GLOBAL_MIRROR_POOL.mark_limited(key, retry_after(response.headers))
     return response
 
@@ -267,8 +274,9 @@ def is_deep_platform_content_url(url: str, expected_platform: str, search_type: 
         if expected_platform == "bilibili" and host != "space.bilibili.com":
             return False
         if expected_platform == "weibo" and host in {"weibo.com", "www.weibo.com"} and not p.query:
-            if (re.fullmatch(r"/[A-Za-z][A-Za-z0-9_]{4,31}", path) and path.casefold()[1:] not in
-                    {"profile", "detail", "status", "explore", "search", "about", "signup", "index",
+            if (re.fullmatch(r"/[A-Za-z][A-Za-z0-9_]{3,31}", path) and path.casefold()[1:] not in
+                    {"home", "help", "live", "login", "ajax", "page", "user", "edit", "feed", "wiki", "shop",
+                     "profile", "detail", "status", "explore", "search", "about", "signup", "index",
                      "mygroups", "register", "discover", "media", "video", "videos", "friends", "messages",
                      "share", "public", "download", "logout", "passport", "service", "topics", "trending"}):
                 return True
@@ -335,6 +343,9 @@ def build_site_discovery_query(platform: str, query: str, search_type: str = "co
         sub = re.fullmatch(r"(r/[A-Za-z0-9_]+)(?:\s+(.*))?", query, re.I)
         if sub:
             return f"site:reddit.com/{sub.group(1)}/comments/ {sub.group(2) or ''}".strip()
+    if plat == "weibo" and st in {"user", "account", "profile"}:
+        name = query.strip().strip('"').lstrip("@")
+        return f'site:weibo.com "{name}"'
     if plat == "weibo" and st == "collection" and query.isdecimal():
         return f"site:weibo.com/{query}/"
     if st in {"user", "account", "profile"} and "profile" in templates:
@@ -620,8 +631,10 @@ def _term_position(text: str, term: str) -> int:
 
 def label_query_match(item: NormalizedItem, term: str) -> None:
     if term:
-        found = any(_term_position(field or "", term) >= 0 for field in (item.title, item.text, item.author_name, item.author_handle))
-        item.extra["query_match"] = "literal" if found else "unverified"
+        matches = [name for name in ("title", "text", "author_name", "author_handle")
+                   if _term_position(getattr(item, name) or "", term) >= 0]
+        item.extra["query_match"] = "literal" if matches else "unverified"
+        item.extra["match_fields"] = matches
 
 
 def _snippet(value: Any, term: str) -> Optional[str]:
@@ -738,7 +751,15 @@ def discover_platform_links(
                 it.extra.get("query_match") == "literal" for it in by_identity.values())):
             break
 
-    matched_items = sorted(by_identity.values(), key=lambda item: item.extra.get("query_match") == "unverified")
+    def rank(item: NormalizedItem) -> tuple:
+        unmatched = item.extra.get("query_match") == "unverified"
+        if search_type in {"user", "account", "profile"} and plat in {"weibo", "linkedin"}:
+            name = re.split(r"的微博| - | [|] | – ", item.title or "", 1)[0].strip().casefold()
+            generic = urllib.parse.urlsplit(item.canonical_url or "").path.startswith("/u/")
+            return unmatched, name != term.casefold(), generic
+        return (unmatched,)
+
+    matched_items = sorted(by_identity.values(), key=rank)
     if not matched_items and errors:
         raise next((e for e in errors if e.code == "public_search_limited"), errors[0])
     return (

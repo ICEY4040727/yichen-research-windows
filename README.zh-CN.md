@@ -42,15 +42,31 @@ yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-lim
 yichen-research --tier free search --query 'wechat_channels:腾讯' --read-limit 2 --limit 3
 ```
 
-视频号 `share_metadata` 是分享资料。快手可在 `profiles` 后使用公开短视频链接并加 `--no-posts` 读取该作品的作者卡片。遇到小红书 `fresh_share_required` 时需新的公开分享链接。抖音匿名详情可能只有空页面，此时使用热榜或搜索索引，并明确缺少作品详情。热度与播放量、反应与点赞、主页总量与单篇指标分别统计。
+视频号 `share_metadata` 是分享资料。快手可在 `profiles` 后使用公开短视频链接并加 `--no-posts` 读取该作品的作者卡片。遇到小红书 `fresh_share_required` 时需新的公开分享链接。抖音分享页不可用时，播放器可能只返回标题。公开作者资料需要完整主页网址或 sec_uid。热度与播放量、反应与点赞、主页总量与单篇指标分别统计。
 
 `matrix` 区分公开原生、公开受限、官方授权和付费操作。`doctor` 默认只看配置，`doctor --live` 逐平台抽查一项，并按配置读取官方接口和付费账户。抖音只核实登录状态，需另用有权访问的视频验证文案。免费样本通过仅代表本次操作成功。
 
-- `--tier free` 只走公开渠道。部分搜索会向第三方检索服务发送关键词。每个查询默认尝试补读前两条公开内容，`--read-limit 0` 关闭补读，上限 10。B 站合集预览、微博索引、Reddit 归档及网页摘要不能代表完整历史。TikTok 的 `--include-replies` 与顶层评论共用条数上限。
+- `--tier free` 只走公开渠道。部分搜索会向第三方检索服务发送关键词。每个查询默认尝试补读前两条公开内容，`--read-limit 0` 关闭补读，上限 10。B 站合集预览、微博索引、Reddit 归档及网页摘要不能代表完整历史。B 站、YouTube 和 TikTok 的 `--include-replies` 与顶层评论共用条数上限。
 - `--tier official` 只走已授权的平台通道。密钥名见 [.env.example](.env.example)，也可使用已授权的抖音或知乎工具。权限、审核和额度由平台决定。Meta 广告搜索要指定 `--search-type ads` 和适用的 `--region`，普通内容不会被算作广告。
 - Threads [热榜](https://developers.facebook.com/documentation/threads/trending-topics)的命令行接受 BR、JP、TW、US（默认）和 VN，实际地区以当前授权为准。例如 `yichen-research --tier official hot threads --region US --limit 2`。联网体检在 `threads_api.operations` 分列热榜、关键词搜索与 @threads 主页。若 technology 查询为空，仅在体检中补测 AI，并保留首个结果。未经相应审核，[关键词搜索](https://developers.facebook.com/documentation/threads/keyword-search)仅限授权者本人帖子，[主页查询](https://developers.facebook.com/documentation/threads/threads-profiles)只支持部分官方账号。
 - 通过密钥管理器注入 `ZHIHU_OPEN_TOKEN` 后，可用 `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2` 验证。直连知乎搜索前会查询[每日限免额度](https://developer.zhihu.com/docs?key=quota)。额度不足或无法确认时跳过该次搜索，并阻止该查询自动转付费。同一批次会在本地扣减可用次数。额度在账户内共享，其他进程可能同时消费，平台计数可能延迟。使用独立的知乎 CLI 时，按该工具的规则检查额度。
 - `--tier local` 可读取已配置的本地工具或公众号导出。用 `collection wechat:archive` 读文章归档，可用 `YICHEN_WECHAT_ARCHIVE` 指定目录、索引或 JSONL。默认不把本地扩展加入自动模式。私有检索请明确选择本地层，防止失败后把查询发送到外部。
+
+## 0.6.0 的免费入口
+
+16 个社媒平台共声明 82 项独立操作，另有 16 项复用详情的预览。适用范围、来源名、配置与示例见[接入指南](skills/yichen-research/references/access-guide.md)，也可用 `setup 平台名 --format markdown` 离线查询。接口能否取到资料取决于样本、地区和实时额度。
+
+```sh
+yichen-research --tier free comments youtube:dQw4w9WgXcQ --include-replies --limit 5
+yichen-research --tier free hot weibo --free-source uapi --explain --limit 5
+yichen-research --tier free collection bilibili:tags/BV1GJ411x7h7 --limit 3
+yichen-research --tier free collection reddit:r/python/rules --explain
+```
+
+- `--free-source 来源名` 指定一条路径，便于确认究竟是哪条路径在工作。核对作者、评论或视频时可能访问多个服务。第三方可能收到公开链接、编号或关键词。
+- `apizero-archive` 会向第三方提交公开文章链接，只有明确点名才会归档。自动回退只允许对干净的公众号文章短路径做正文提取，拒绝转交查询参数。
+- `--browser-read` 和 `--free-source ego` 需要可用的 ego-flow，会使用浏览器上下文。只在允许的公开链接上启用。默认关闭。遇到登录提示或验证页立即停用该路径。
+- `extra.public_source` 说明补充来源。`title` 只有标题，`embed_link` 只验证嵌卡指向，`archive_only` 是历史样本提示。关键词核实要按条查看 `query_match` 与 `match_fields`。
 
 ## 搜索中断时怎样补查
 

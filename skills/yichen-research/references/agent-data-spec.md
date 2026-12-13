@@ -56,7 +56,25 @@ Use `--tier free` for all recovery options. Public reads and free diagnostics sk
 - `--explain` adds `attempts`. Each entry names the zero-based input, platform, logical route, outcome and count. A route may make multiple HTTP requests. `cooldown` skips that route, `retry_after_seconds` is the remaining delay. Keep the first failure visible. `public_login_required`, `public_timeout`, `public_identity_mismatch` and `public_quota_exhausted` describe different failures. A failed body read can still leave a usable link.
 - `index_a` and `index_b` are Exa and You.com. `--no-primary-index` skips them. The independent `anonymous_index` sends a public site query to [AnySearch without credentials](https://www.anysearch.com/docs/auth). The [keyless allowance](https://www.anysearch.com/docs/usage-and-rate-limits) is shared by client IP and can change. HTTP 402 pauses this route until the UTC daily reset or a longer server delay. No key, payment or account switch is attempted. `--no-index` disables all three general indexes. It still permits public platform tools, feeds and mirrors.
 - `--within` filters visible post titles and text locally across up to three supplied sources, with up to 30 records requested per profile or collection. Use `post:URL`, `profile:PLATFORM:HANDLE` or `collection:PLATFORM:TARGET` for the same platform. For Channels only, `article:URL` matches embedded public cards in a WeChat article. No keyword is submitted to a search engine. A card cites its parent article. Only matching posts count as results. Trends, suggestions and cards in `leads` can remain when the result count is zero.
-- `photo_posts` is the verified public image-wall subset of a Weibo account. `verified_profile` indicates a successful lookup of an indexed Weibo profile. `feed_identity` confirms only a Reddit username. `community_feed` and `feed_title` cover public RSS samples. Respect the Reddit non-commercial marker. `topic_posts` requires exact TikTok hashtag evidence. `featured_feed`, `discovery_feed`, `chart_title` and `trend_post` cover their respective feeds. A scope is never evidence of exhaustiveness.
+- `photo_posts` is the verified public image-wall subset of a Weibo account. `verified_profile` indicates that a Weibo or LinkedIn profile was read back with a matching identity and name. This describes a lookup, independent of any platform verification badge. `feed_identity` confirms only a Reddit username. `community_feed` and `feed_title` cover public RSS samples. Respect the Reddit non-commercial marker. `topic_posts` requires exact TikTok hashtag evidence. `featured_feed`, `discovery_feed`, `chart_title` and `trend_post` cover their respective feeds. A scope is never evidence of exhaustiveness.
+
+#### Interpreting supplemental reads
+
+`--tier free --free-source NAME` selects a single route for diagnosis. Some routes cross-check an identifier with a second service. Read `setup PLATFORM` for valid modes. Source-specific results expose `extra.public_source`. Normal fallback may leave earlier failures under `attempts` or `warnings`. For unconfirmed identities, a Wikidata candidate remains an `indexed_links` record marked `unverified`. `--no-index` also disables Wikidata. In query results check `match_fields` and `query_match` after body reads. An unverified hit contributes no view sample to the median.
+
+| Scope or flag | Interpretation |
+| --- | --- |
+| `title`, `video_description`, `profile_metadata`, `live_room` | Public metadata. An offline room or replay does not establish a live stream. |
+| `visible_text`, `visible_profile`, `browser_context` | Visible page text from an explicitly allowed ego-flow read. Stop on a challenge. Do not imply an anonymous API delivered this. |
+| `extracted_text`, `third_party_text` | A third party extracted text for the requested article URL. Independently check the original for publication. |
+| `target_comments`, `top_level`, `reply`, `federated_reply` | Bounded samples. Inspect the parent and root IDs where present. YouTube and Bilibili share the result budget with replies. |
+| `archive_summary`, `archived_post`, `archived_comment`, `community_*` | Archive data for non-commercial research only. No real-time or completeness guarantee. |
+| `daily_archive`, `music_archive`, `trend_link` | A dated issue, archived music data or trend references, respectively. Exclude from live platform rankings. |
+| `aggregated_chart` | Secondary list. Check the timestamp when present. Treat `chart_time_unconfirmed` as unknown freshness. |
+| `embed_link`, `suggestion`, `topic_metadata`, `video_tags`, `related_videos`, `public_favorites`, `related_questions`, `episode_list`, `season_ranking` | References or scoped lists only. A card verifies a link. It conveys no evidence of ad delivery or post body. |
+| `machine_translation_zh` | Requested machine translation in a separate field. Use original text for quotations. |
+
+`--free-source apizero-archive` sends an eligible public URL for third-party archival. Use only for an explicitly authorized archive. Ordinary reads never make that request. A browser read must be opted into with `--browser-read` or `--free-source ego`. Use the browser only where permitted. Neither option is needed by the default free layer.
 
 #### Import public search results
 

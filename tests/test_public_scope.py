@@ -194,7 +194,7 @@ class OriginalAndReplyScope(unittest.TestCase):
         self.assertEqual((item.metrics["likes"],item.metrics["followers"]),(5040,2100))
         self.assertTrue(item.approx_metrics["followers"])
         comment={"id":"c","body":{"text":"ok"},"author":{"name":"A"},"feedback":{"reactors":{"count":4}}}
-        data={"message":{"text":"test"},"reaction_count":{"count":8},"comments":[comment,comment]}
+        data={"post_id":"12345","message":{"text":"test"},"reaction_count":{"count":8},"comments":[comment,comment]}
         client=SocialFreeProvider(transport=lambda *_:reply('<script type="application/json">'+json.dumps(data)+'</script>'))
         url="https://www.facebook.com/demo/posts/12345"
         post=client.fetch("post",[url]).items[0]

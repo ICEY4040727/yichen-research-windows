@@ -25,7 +25,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from ...core.interface import NormalizedItem, ResearchEnvelope
 from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
 from .catalog import normalize_platform, detect_platform_from_url
-from .discovery import classify, record
+from .discovery import PublicSourceError, classify, record
+from .chart_sources import CHART_SOURCES, SPECIAL_BOARDS, chart
 from .enrichment import OPTIONAL_ERRORS
 from .http_utils import (
     DEFAULT_UA,
@@ -59,8 +60,9 @@ DOUYIN_BOARDS: Dict[str, Dict[str, str]] = {
 }
 
 _BOARDS = {
-    "douyin": set(DOUYIN_BOARDS),
-    "bilibili": {"all", "popular", "ranking", "search", "hotword"},
+    "douyin": set(DOUYIN_BOARDS) | {"music-archive"},
+    "x": {"all", "global-links"},
+    "bilibili": {"all", "popular", "ranking", "search", "hotword", "precious"},
     "weibo": {"all", "social", "socialevent", "news"},
     "zhihu": {"all", "search"},
 }
@@ -90,6 +92,7 @@ def fetch_hot(
     region: str = "US",
     transport: HttpTransport = default_http_transport,
     attempts: Optional[List[dict]] = None,
+    free_source: str = "",
 ) -> ResearchEnvelope:
     """Fetch zero-login trending/hot list for a supported platform."""
     plat = normalize_platform(platform)
@@ -134,19 +137,34 @@ def fetch_hot(
                      "message": f"Supported --board values for {plat} are {', '.join(sorted(allowed))}."}],
         )
     limit = max(1, min(limit, 100))
+    selected = free_source or SPECIAL_BOARDS.get((plat, board), "")
+    routes = [selected] if selected else ["hot"]
+    if not selected:
+        if (plat, board) in _CHART_MIRRORS:
+            routes.append("mirrors")
+        if board == "all":
+            routes.extend(source for source, platforms in CHART_SOURCES.items() if plat in platforms)
     try:
-        try:
-            items, raw_payload, meta = fn(limit=limit, board=board, region=region, transport=transport)
-            items = [i for i in items if i.title or i.text]
-            if not items:
-                raise RuntimeError("The public chart returned no entries.")
-            record(attempts, "hot", "ok", len(items[:limit]))
-        except OPTIONAL_ERRORS as exc:
-            failure = classify(exc)
-            record(attempts, "hot", failure.code, wait=failure.delay or 0)
-            if (plat, board) not in _CHART_MIRRORS:
-                raise
-            items, raw_payload, meta = _chart_fallback(plat, board, limit, transport, attempts)
+        for route in routes:
+            try:
+                if route == "hot":
+                    items, raw_payload, meta = fn(limit=limit, board=board, region=region, transport=transport)
+                elif route == "mirrors":
+                    items, raw_payload, meta = _chart_fallback(plat, board, limit, transport, attempts)
+                else:
+                    items, raw_payload, meta = chart(route, plat, board, limit, transport)
+                items = [i for i in items if i.title or i.text]
+                if not items:
+                    raise RuntimeError("The public chart returned no entries.")
+                if route != "mirrors":
+                    record(attempts, route, "ok", len(items[:limit]))
+                break
+            except OPTIONAL_ERRORS as exc:
+                failure = classify(exc)
+                if route != "mirrors":
+                    record(attempts, route, failure.code, wait=failure.delay or 0)
+                if route == routes[-1]:
+                    raise
     except Exception as exc:
         from .http_utils import redact_secrets
 
@@ -157,14 +175,15 @@ def fetch_hot(
             status="failed",
             coverage={"platform": plat},
             billing={"charged_credits": 0, "charged_usd": 0.0},
-            errors=[{"platform": plat, "code": "hot_fetch_failed", "message": redact_secrets(exc)}],
+            errors=[{"platform": plat, "code": exc.code if selected and isinstance(exc, PublicSourceError) else "hot_fetch_failed",
+                     "message": redact_secrets(exc)}],
         )
 
     return ResearchEnvelope(
         provider_id="social_free",
         domain="social",
         action="hot",
-        status="completed",
+        status="partial" if meta.get("partial") else "completed",
         items=items[:limit],
         coverage={
             "platform": plat,
@@ -406,7 +425,10 @@ def _hot_bilibili(
             )
         return items, payload, {"backend": "bilibili_search_square", "board": "hotword"}
 
-    if b == "ranking":
+    if b == "precious":
+        url = "https://api.bilibili.com/x/web-interface/popular/precious?page=1&page_size=5"
+        backend = "bilibili_precious"
+    elif b == "ranking":
         url = "https://api.bilibili.com/x/web-interface/ranking/v2?rid=0&type=all"
         backend = "bilibili_ranking_v2"
     else:
@@ -423,6 +445,8 @@ def _hot_bilibili(
     items = []
     for idx, row in enumerate(rows[:limit], 1):
         bvid = str(row.get("bvid") or "")
+        if b == "precious" and not re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid):
+            continue
         owner = row.get("owner") or {}
         stat = row.get("stat") or {}
         metrics, approx, missing = extract_metrics(
@@ -460,6 +484,11 @@ def _hot_bilibili(
                 },
             )
         )
+    if b == "precious":
+        for item in items:
+            item.extra.update(content_scope="curated_collection", public_source="bili-precious")
+            item.extra.pop("hot_rank", None)
+        return items, payload, {"backend": backend, "partial": True, "warnings": ["curated_collection_only"]}
     return items, payload, {"backend": backend, "board": b}
 
 

@@ -201,7 +201,7 @@ class Recovery(unittest.TestCase):
     def test_reddit_double_timeout_falls_back_only_to_exact_user(self):
         for name in ("sample", "sampleOther"):
             def wire(method, url, *_):
-                if "arctic" in url:
+                if "arctic" in url or url == "https://api.pullpush.io/reddit/search/submission/?author=sample&size=5":
                     return reply({"error": "Timeout. Maybe slow down a bit."}, 422)
                 self.assertIn("/user/sample.rss", url)
                 return reply(f"<rss><channel><title>u/{name}</title>"

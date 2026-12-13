@@ -209,7 +209,7 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
     "douyin": PlatformTierCoverage(
         platform="douyin",
         tier1_native=("hot",),
-        tier1_limited=("post", "preview", "search"),
+        tier1_limited=("post", "preview", "search", "profile"),
         tier2_official=("post",),
         tier3_sba_live=True,
     ),
@@ -237,7 +237,7 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
     "youtube": PlatformTierCoverage(
         platform="youtube",
         tier1_native=("search", "profile", "post", "preview", "collection"),
-        tier1_limited=(),
+        tier1_limited=("comments",),
         tier2_official=("hot", "profile", "comments", "search"),
         tier3_sba_live=True,
     ),

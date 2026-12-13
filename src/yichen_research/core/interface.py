@@ -171,6 +171,8 @@ class NormalizedItem:
             out["author_name"] = self.author_name
         if self.author_handle:
             out["author_handle"] = self.author_handle
+        if self.provider_id == "social_free" and self.platform == "bilibili" and str(self.author_id).isdigit():
+            out["author_id"] = str(self.author_id)
         if self.published_at:
             out["published_at"] = self.published_at
         clean_metrics = {k: v for k, v in self.metrics.items() if v is not None}
@@ -196,6 +198,12 @@ class NormalizedItem:
             "content_scope",
             "cached_at",
             "chart_updated_at",
+            "public_source",
+            "match_fields",
+            "machine_translation_zh",
+            "chart_label",
+            "root_id",
+            "room_status",
             "search_scope",
             "source_post_url",
             "query_match",

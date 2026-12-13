@@ -284,6 +284,11 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
             meta_bits.append(f"url: {item.canonical_url}")
         if item.extra.get("content_scope"):
             meta_bits.append(f"scope: {item.extra['content_scope']}")
+        for field in ("public_source", "chart_updated_at", "chart_label", "root_id"):
+            if item.extra.get(field):
+                meta_bits.append(f"{field}={item.extra[field]}")
+        if item.extra.get("match_fields"):
+            meta_bits.append("matched=" + ",".join(item.extra["match_fields"]))
         if item.extra.get("search_scope"):
             meta_bits.append(f"within {item.extra['search_scope']}")
         if item.extra.get("cached_at"):
@@ -299,6 +304,8 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         if meta_bits:
             lines.append("- " + " | ".join(meta_bits))
 
+        if item.extra.get("machine_translation_zh"):
+            lines.append("- 中文机译　" + item.extra["machine_translation_zh"])
         metric_bits = [
             f"{k}={v}{'*' if item.approx_metrics.get(k) else ''}"
             for k, v in item.metrics.items()
