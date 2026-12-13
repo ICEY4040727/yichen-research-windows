@@ -8,7 +8,7 @@ import os
 import statistics
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 try:
     import fcntl
@@ -24,6 +24,10 @@ class IncrementalCursorStore:
 
     def __init__(self, state_path: Path) -> None:
         self.state_path = Path(state_path)
+
+    def validate(self) -> None:
+        """Reject a corrupt existing cursor before any network or billing work."""
+        self._load()
 
     def _load(self) -> Dict[str, Any]:
         if not self.state_path.exists():
@@ -81,6 +85,8 @@ class IncrementalCursorStore:
         stream_name: str,
         items: Iterable[NormalizedItem],
         commit: bool = True,
+        *,
+        before_commit: Optional[Callable[[List[NormalizedItem], int], None]] = None,
     ) -> Tuple[List[NormalizedItem], int]:
         """Return ``(new_items, skipped_seen_count)`` for ``stream_name``."""
         lock_file = None
@@ -105,6 +111,8 @@ class IncrementalCursorStore:
                 new_items.append(item)
 
             if commit:
+                if before_commit is not None:
+                    before_commit(new_items, skipped)
                 stream["seen_keys"] = sorted(seen)
                 stream["updated_at"] = utc_now_iso()
                 self._save(data)
@@ -206,6 +214,7 @@ def aggregate_for_agent(
                       "non_commercial_only"):
             if it.extra.get(field):
                 entry[field] = it.extra[field]
+        entry.update(it.public_evidence())
         tok = estimate_tokens(entry)
         if used_tokens + tok > token_budget:
             if not selected and token_budget >= 35:
@@ -213,6 +222,7 @@ def aggregate_for_agent(
                     "platform", "item_type", "url", "title", "metrics", "approx_metrics", "views_vs_median",
                     "content_scope", "query_match", "match_fields", "public_source", "search_scope", "cached_at",
                       "root_id", "chart_label", "chart_updated_at", "source_post_url", "non_commercial_only", "parent_id",
+                    "corroborating_posts", "reference_source", "reference_home", "usage_restricted",
                 ) if k in entry}
                 slim_tok = estimate_tokens(slim)
                 if slim_tok <= token_budget:

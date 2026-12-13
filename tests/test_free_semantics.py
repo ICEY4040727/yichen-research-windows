@@ -50,7 +50,7 @@ class FreeSemanticsTests(unittest.TestCase):
         def wire(method,url,*_):
             self.assertNotIn("/feeds/", url)
             page = {"metadata":{"channelMetadataRenderer":{
-                "title":"Example channel", "externalId":CHANNEL, "description":"Example bio"}}}
+                "title":"Example channel", "externalId":CHANNEL, "description":"Example bio", "vanityChannelUrl":url}}}
             return response("<script>var ytInitialData = "+json.dumps(page)+";</script>")
         e = SocialFreeProvider(transport=wire).fetch("profile", ["youtube:@example"], include_posts=False)
         self.assertEqual([it.item_type for it in e.items], ["profile"])

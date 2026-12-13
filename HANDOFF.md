@@ -1,19 +1,19 @@
-# yichen-research-skill 0.6.0 · 2026-12-13
-- 先看 README.zh-CN.md 和 skills/yichen-research/references/access-guide.md。yichen-research matrix 列 16 个社媒的 82 项独立免费操作，另有 16 项复用详情的预览。
-- 显式选 --tier free，只使用公开路径，跳过工作目录 .env。配置密钥后 auto 可能提交付费任务。不得用付费层补免费层验收。
-- 查看平台条件用 yichen-research setup 平台名 --format markdown。--free-source 可指定 21 种来源，受支持的平台和目标各异。--explain 显示尝试路径与冷却。
-- --no-primary-index 关闭 Exa、You.com，保留 AnySearch。--no-index 再关闭后者。平台和 RSS 仍可能接收关键词。冷却跨进程保存，不清空限额记录。
-- --plan 离线列计划，--candidates - 接收填好 results 的 input，--read-limit 0 禁止补读。--within 限 1 至 3 个目标。--cache-hours 可选 1 至 168，历史链接只供复核。
-- --browser-read 需明确允许使用浏览器上下文，仅限公开页，遇到登录与验证即停。公众号第三方归档只在明确指定 apizero-archive 后执行，拒绝转交访问参数。
-- 0.6.0 新增抖音作者资料和 YouTube 评论。分享长链接与普通地址核对作品编号后可补标题。B 站、YouTube、TikTok 的回复与顶层共享条数上限。视频简介不算字幕。
-- 12 月 13 日台北时间，定稿安装版三轮各执行 98 次命令。扣除预览，各轮 82 项独立操作按有资料、仅标题、仅索引、未核实、未取得依次为默认 74/2/3/0/3，关两家 65/1/0/1/15，关三家 61/1/0/0/20。
-- 61 项三轮都有资料。默认 63 项常规、7 项部分、4 项有限。AnySearch 较早样本返回 402 后第二轮未再请求。第三轮 LinkedIn 冷却，抖音主页 429，TikTok 热榜超时。不同时间样本不能推算单一接口贡献。
-- 默认 X 搜索无结果，另导入 5 条公开链接并核到 5 份正文。知乎主页 403，显式开启网页补读可核对同一主页。Facebook 原帖评论为空，另一帖的 4 条均核对父帖。补查不改写首测。
-- 已知链接逐平台限定匹配与导入 16/16，补得 11 份正文、2 份视频简介、1 份视频号分享资料、1 个抖音标题、1 份小红书摘要。小红书详情优先使用有效的公开分享链接。
-- 核关键词时排除 query_match=unverified，区分作者命中与正文命中。LinkedIn 默认搜职位，公开动态用 --search-type posts。Reddit 归档仅限非商业，跳过删除占位，历史资料单列。
-- 运行 yichen-research --tier free doctor --live --explain 各抽一项。16 个平台有返回，Reddit 为部分资料，LinkedIn 仅索引，退出 2。另有 30 项范围与故障检查通过，额外 20 项中知乎热搜词 403。
-- yichen-research setup meta --format markdown 列广告库和专业账户条件。核实真实身份和所在地，缺选项就暂停。10/2332002 表示权限不足。普通在投广告优先查公开网页。
-- 官方层曾取到 YouTube、抖音、知乎和 Threads 样本。Threads 搜索和主页分别核实审核范围，知乎先核日额度。Reddit 官方客户端已清空，不为例行调研重建。
-- 改配置说明时编辑 src/yichen_research/core/access.py，按 provider-contract.md 重新生成 access-guide.md。授权与额度不能从工具是否存在推断。
-- 回归用 python3 -IB scripts/test_offline.py。Python 3.9、3.12 各 308 项通过，测试解释器联网尝试为零。用 python3 -IB scripts/package_skill.py work/build-060/yichen-research 输出到新目录。
-- 通过 yichen-agent-sync 同步四端。四端与全局 CLI 各 24 组计划及导入一致。仅推既有私有 main，回读提交与文件树，远端重建后比对 51 份文件。原始验收材料只存本地。
+# yichen-research-skill 0.6.1 · 2026-12-14
+- 从 README.zh-CN.md 和 skills/yichen-research/references/access-guide.md 开始。matrix 列 16 个社媒的 82 项独立免费操作和 16 项复用详情的预览。
+- 0.6.1 包括公开来源补读、画面和本地转写、同帖评论核对，以及已集成的 SocialBatchAPI MCP 与批量评论工作流。只有一个 Skill，见 skills/yichen-research/recipes/tiktok-comments.md。
+- --tier free 跳过工作目录 .env。auto 或 sba 可能计费，提交须明确同意及正数 --max-credits。tiktok-comments fetch 另需 --confirm。预算只做本地预检，不保证服务端锁价。
+- 付费请求重跑先查原任务。缺批次编号先对账，原批费用与新增费用分列。MCP 与匿名 REST 仅曾核对报价，未据此推断真实结算。
+- yichen-research setup 平台名 --format markdown 查看条件。--free-source 可手选 22 个来源，--explain 查看尝试顺序和冷却。自动路径不提交第三方归档。
+- --no-primary-index 停 Exa 和 You.com。--no-index 再停 AnySearch、Wikidata 与 Hacker News 的 Algolia 搜索。平台和 RSS 仍可联网。按共享冷却时间重试。
+- AIHOT 需显式启用，保留归因。免费限组织内部、个人非商业和公益非商业用途，客户交付、商业产品与再分发等先获书面授权。
+- --plan 离线生成计划。--candidates - 可为 X、三个 Meta 平台的内容和微博、LinkedIn 的搜人导入公开网址。--read-limit 0 禁止补读。--within 限 1 至 3 个目标。
+- --cache-hours 1 至 168 显式保存公开链接，加 --recheck-cache 重读匹配链接且不续期。历史指针、未核实候选、仅标题的作品和单纯数量不计为实质资料。
+- --browser-read 须获准使用浏览器，限公开页面，遇到验证或登录即停。抖音 3 至 60 秒普通话短片可另加 --include-transcript，先查看 setup douyin 的本机依赖。
+- 2026-12-13 的 694 次动作和分批传输统计见 docs/free-sources-2026-12-13.md。0.6.0 默认 72/80，0.6.1 首包也为 72/80，补回和回退各 5 项。
+- 现版关索引 69/80、70/82，旧版同设置 60/80、61/82。现版晚间默认仅复查原 8 项，X 有 5 个匹配结果，计为 1/8。未完成额度恢复后的默认和备用全量复测。
+- Facebook 指定帖只见评论总数 1，对照帖核实 4 条但不能移用。另测知乎同一主页、抖音同视频 51.9 秒本地机器稿，二者均不回填默认分数。
+- LinkedIn 默认查职位。用户同名须回读核实。Reddit 归档限非商业。X 与 Threads 公开样本、推荐流和聚合热榜均不代表全站结果。
+- setup meta 列出广告库及专业账户配置。缺少真实身份、所在地、角色或权限时暂停相关验证。普通帖子搜索不可替代广告检索。
+- 修改配置说明后按 provider-contract.md 从 src/yichen_research/core/access.py 重新生成 access-guide.md。后续联网检查先看 --explain，勿清空限流记录。
+- python3 -IB scripts/test_offline.py 在 Python 3.9、3.12 各通过 501 项。python3 -IB scripts/package_skill.py 新目录/yichen-research 输出 64 个文件，SHA-256 为 9ca438a18c61cedeb7e775ca4a6b5de9f78ae5c34ad93cea2ce9224d52e7eb3b。
+- 通过 yichen-agent-sync 统一安装。Codex、Claude Code、Antigravity、WorkBuddy 和 CLI 各核对 24 组计划与导入及 8 项参数行为，联网矩阵使用共享运行包。

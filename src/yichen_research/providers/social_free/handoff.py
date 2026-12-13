@@ -87,6 +87,11 @@ def _clean_url(url: str, platform: str, mode: str) -> str:
         return ""
 
 
+def bare_link_supported(platform: str, mode: str) -> bool:
+    return ((mode == "content" and platform in {"x", "instagram", "facebook", "threads"})
+            or (mode == "user" and platform in {"weibo", "linkedin"}))
+
+
 def load_candidates(name: str, expected: Dict[str, Any]) -> List[Dict[str, str]]:
     if name == "-":
         raw = sys.stdin.read(_MAX_BYTES + 1).encode("utf-8")
@@ -118,6 +123,6 @@ def load_candidates(name: str, expected: Dict[str, Any]) -> List[Dict[str, str]]
             val = row.get(key)
             if isinstance(val, str) and val.strip() and not PRIVATE_TEXT.search(urllib.parse.unquote(val)):
                 hit[key] = redact_secrets(val[:2500 if key == "description" else 400])
-        if len(hit) > 1:
+        if len(hit) > 1 or (set(row) == {"url"} and bare_link_supported(data["platform"], data["mode"])):
             rows.append(hit)
     return rows

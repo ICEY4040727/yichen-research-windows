@@ -351,8 +351,10 @@ class TestTier1Domestic8Platforms(unittest.TestCase):
                 return _json_resp({"ok": 1, "data": {"longTextContent": "这是完整展开后的长微博正文！"}})
             if "weibo.com/ajax/statuses/buildComments" in url:
                 return _json_resp({"ok": 1, "data": [{"idstr": "c1", "text_raw": "赞同这个观点", "like_counts": 9, "user": {"screen_name": "网友1", "id": 11}}]})
+            if "weibo.com/ajax/profile/getImageWall?uid=1234567&sinceid=0" in url:
+                return _json_resp({"ok": 1, "data": {"list": []}})
             if "weibo.com/ajax/profile/info" in url:
-                return _json_resp({"ok": 1, "data": {"user": {"screen_name": "官方号", "description": "简介", "followers_count": 88000, "friends_count": 10, "statuses_count": 500}}})
+                return _json_resp({"ok": 1, "data": {"user": {"id": "1234567", "screen_name": "官方号", "description": "简介", "followers_count": 88000, "friends_count": 10, "statuses_count": 500}}})
 
             # WeChat OA
             if "mp.weixin.qq.com/s?__biz=MzA=&mid=1&chksm=good" in url:
@@ -480,7 +482,9 @@ class TestTier1Global8Platforms(unittest.TestCase):
             if "youtube.com/feeds/videos.xml?playlist_id=UULF" in url:
                 return _text_resp(
                     '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">'
-                    '<entry><yt:videoId>vid00000001</yt:videoId><title>Long Form Video</title><author><name>Chan</name></author><published>2026-12-01T00:00:00Z</published><media:group><media:description>Hi</media:description><media:community><media:statistics views="4200"/></media:community></media:group></entry></feed>'
+                    '<yt:channelId>UC1234567890123456789012</yt:channelId>'
+                    '<entry><yt:videoId>vid00000001</yt:videoId><title>Long Form Video</title><author><name>Chan</name></author><published>2026-12-01T00:00:00Z</published><media:group><media:description>Hi</media:description><media:community><media:statistics views="4200"/></media:community></media:group></entry></feed>',
+                    url=url,
                 )
 
             # Reddit (Arctic Shift)
@@ -497,11 +501,14 @@ class TestTier1Global8Platforms(unittest.TestCase):
             if "api.fxtwitter.com/2/thread/111111" in url:
                 return _json_resp({"thread": [{"id": "111111", "text": "1/ Thread start", "author": {"screen_name": "alice"}}, {"id": "111112", "text": "2/ Thread end", "author": {"screen_name": "alice"}}]})
             if "api.fxtwitter.com/2/conversation/2002118205729562949" in url:
-                return _json_resp({"replies": [{"id": "r1", "text": "Insightful!", "likes": 10, "author": {"screen_name": "bob"}}]})
+                return _json_resp({"replies": [{"id": "2002118205729562950", "text": "Insightful!", "likes": 10,
+                                                "replying_to": {"status": "2002118205729562949", "screen_name": "karpathy"},
+                                                "author": {"screen_name": "bob"}}]})
             if "api.fxtwitter.com/2/profile/karpathy/statuses" in url:
-                return _json_resp({"tweets": [{"id": "t9", "text": "Recent post", "author": {"screen_name": "karpathy"}}]})
+                return _json_resp({"tweets": [{"id": "123456789", "url": "https://x.com/karpathy/status/123456789",
+                                                  "text": "Recent post", "author": {"id": "11111", "screen_name": "karpathy"}}]})
             if "api.fxtwitter.com/2/profile/karpathy" in url:
-                return _json_resp({"user": {"id": "u1", "name": "Andrej", "screen_name": "karpathy", "followers": 1000000, "description": "AI"}})
+                return _json_resp({"user": {"id": "11111", "name": "Andrej", "screen_name": "karpathy", "followers": 1000000, "description": "AI"}})
             if "syndication.twitter.com/srv/timeline-list/list-id/12345678" in url:
                 nd = {"props": {"pageProps": {"timeline": {"entries": [{"content": {"tweet": {"id_str": "lt1", "full_text": "List tweet", "favorite_count": 5, "user": {"screen_name": "list_author"}}}}]}}}}
                 return _text_resp(f'<script id="__NEXT_DATA__">{json.dumps(nd)}</script>')
@@ -1117,7 +1124,9 @@ class TestV2Step2DeepMediaTranscriptsAndFeeds(unittest.TestCase):
             if "returnyoutubedislikeapi.com" in url:
                 return _json_resp({"likes": 50, "dislikes": 1})
             if "youtube.com/@commchan" in url:
-                return _text_resp('"INNERTUBE_API_KEY":"IT_BROWSE_KEY","externalId":"UC9999999999999999999999"')
+                channel = {"title": "CommChan", "externalId": "UC9999999999999999999999", "vanityChannelUrl": url}
+                page = {"metadata": {"channelMetadataRenderer": channel}}
+                return _text_resp("<script>var ytInitialData = " + json.dumps(page) + ";</script>", url=url)
             if "youtubei/v1/browse" in url:
                 return _json_resp(
                     {

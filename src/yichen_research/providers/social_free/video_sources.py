@@ -53,8 +53,11 @@ def douyin_title(target: str, transport: HttpTransport) -> Result:
     require((p.scheme, p.netloc, p.path) == ("https", "open.douyin.com", "/player/video")
             and parse_qs(p.query, keep_blank_values=True).get("vid") == [vid])
     # The player label contains no evidence of a full post, transcript or metrics.
+    extra = {"content_scope": "title", "player_url": "https://open.douyin.com/player/video?vid=" + vid}
+    if all(type(detail.get(k)) is int and 0 < detail[k] < 20000 for k in ("video_width", "video_height")):
+        extra.update(player_width=detail["video_width"], player_height=detail["video_height"])
     item = NormalizedItem("social", "social_free", "douyin", "post", f"https://www.douyin.com/{kind}/{vid}",
-                          item_id=vid, title=title, extra={"content_scope": "title"})
+                          item_id=vid, title=title, extra=extra)
     return [item], {"verified": True}, {"backend": "douyin_player", "warnings": ["title_only"]}
 
 

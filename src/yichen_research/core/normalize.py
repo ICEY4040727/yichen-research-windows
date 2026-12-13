@@ -199,7 +199,7 @@ def extract_metrics(stats: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Optional
     aliases = {
         "views": ("views", "play_count", "view_count", "plays"),
         "likes": ("likes", "like_count", "digg_count", "favorite_count"),
-        "comments": ("comments", "comment_count", "reply_count"),
+        "comments": ("comments", "comment_count", "reply_count", "replies_count"),
         "shares": ("shares", "share_count", "repost_count", "retweets"),
         "bookmarks": ("bookmarks", "collect_count", "bookmark_count", "saves"),
         "followers": ("followers", "follower_count", "subscribers"),
@@ -242,6 +242,10 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
     if envelope.billing:
         credits = envelope.billing.get("charged_credits")
         usd = envelope.billing.get("charged_usd")
+        if envelope.billing.get("idempotent_replayed"):
+            header_bits.append("Idempotent replay · original batch")
+        elif envelope.billing.get("batch_lookup"):
+            header_bits.append("Existing batch")
         if envelope.billing.get("settlement_unknown"):
             header_bits.append("credits: `unknown`")
         elif credits not in (None, 0, 0.0):
@@ -250,6 +254,8 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
             envelope.status in {"queued", "processing"} and envelope.batch_id and not envelope.billing.get("settlement_unknown")
         ):
             header_bits.append("credits: `pending`")
+        if "new_charged_credits" in envelope.billing:
+            header_bits.append(f"new credits charged `{envelope.billing['new_charged_credits']}`")
     if envelope.coverage.get("next_offset") is not None:
         header_bits.append(f"next_offset: `{envelope.coverage['next_offset']}`")
 
@@ -287,6 +293,12 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         for field in ("public_source", "chart_updated_at", "chart_label", "root_id"):
             if item.extra.get(field):
                 meta_bits.append(f"{field}={item.extra[field]}")
+        public = item.public_evidence()
+        if public.get("reference_source") == "aihot":
+            meta_bits.append("经 [AIHOT](https://aihot.news/) 发现 · [使用限制](https://aihot.news/terms)")
+        for field, value in public.items():
+            if field not in {"frame_text", "frame_same_video", "reference_source", "reference_home", "usage_restricted"}:
+                meta_bits.append(f"{field}={value}")
         if item.extra.get("match_fields"):
             meta_bits.append("matched=" + ",".join(item.extra["match_fields"]))
         if item.extra.get("search_scope"):
@@ -304,6 +316,11 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         if meta_bits:
             lines.append("- " + " | ".join(meta_bits))
 
+        if public.get("frame_text"):
+            lines.append("- 画面文字取样（本地 OCR，可能有误，非完整转写）")
+            for row in public["frame_text"]:
+                hits = row["reads"]
+                lines.append(f"  - {hits[0]['at']:.2f}–{hits[-1]['at']:.2f}s · {row['text']}")
         if item.extra.get("machine_translation_zh"):
             lines.append("- 中文机译　" + item.extra["machine_translation_zh"])
         metric_bits = [

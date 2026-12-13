@@ -147,9 +147,13 @@ class FreeState:
             for u in urls[:50]:
                 if len(links) >= limit:
                     break
-                if not self._cacheable(u, platform, mode) or u in seen:
+                if not self._cacheable(u, platform, mode):
                     continue
-                seen.add(u)
+                from .discovery import _content_identity
+                identity = _content_identity(u, platform)
+                if identity in seen:
+                    continue
+                seen.add(identity)
                 extra: Dict[str, Any] = {"content_scope": "historical_link", "cached_at": stamp,
                                          "query_match": "unverified"}
                 if platform == "reddit":

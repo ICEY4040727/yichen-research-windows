@@ -15,6 +15,21 @@ python3 -IB scripts/package_skill.py work/build-1/yichen-research
 python3 -IB work/build-1/yichen-research/scripts/run.py --version
 ```
 
+## 批量调研模板
+
+SocialBatchAPI 是 yichen-research 的 MCP 数据服务。先用[批量分析 TikTok 评论](skills/yichen-research/recipes/tiktok-comments.md)整理公开长链接，每行一条。离线预览会把去重后的前 3 个视频和其余视频分开。已有逐条 CSV 就直接分析。两条命令都不联网，不读密钥。
+
+```sh
+yichen-research tiktok-comments plan --links videos.txt
+yichen-research tiktok-comments analyze comments.items.csv --evidence-csv evidence.csv
+```
+
+用户同意公开试读后，用 `trial --confirm-public` 取前三个视频的样本。获准分享链接后，Agent 优先通过宿主已授权的 SocialBatchAPI MCP 调用 `batch_quote`，用 `quote --part remaining --mcp-result quote.json` 离线核对剩余组。没有宿主报价时，`quote --part remaining` 默认直连免密钥 `POST /v1/quote`。仅在获准使用运行环境中的 `SOCIALBATCH_API_KEY` 时才加 `--mcp`。
+
+优先由用户在控制台核价、执行并导出逐条 CSV。空 `comment_id` 不合并，匿名样本按唯一 `reference` 对照即可。缺少编号时按来源文件和行号，或视频链接、日期和完整正文去重。本地分析列出样本、缺口、引文出处和 AI 提示，不自动调用模型。
+
+另有[机构周报](skills/yichen-research/recipes/agency-weekly.md)、[小红书笔记](skills/yichen-research/recipes/xiaohongshu.md)、[达人筛选](skills/yichen-research/recipes/creator-review.md)和[品牌反馈](skills/yichen-research/recipes/brand-feedback.md)。五份模板都有中英文。
+
 ## 先查所需配置
 
 打开[16 个社媒平台的来源和配置指南](skills/yichen-research/references/access-guide.md)，或按平台查入口。每个平台都有公开来源、受限操作、示例和缺少授权时的处理方式。具备官方通道的平台另列账号条件、变量名、权限和复验命令。
@@ -47,12 +62,15 @@ yichen-research --tier free search --query 'wechat_channels:腾讯' --read-limit
 `matrix` 区分公开原生、公开受限、官方授权和付费操作。`doctor` 默认只看配置，`doctor --live` 逐平台抽查一项，并按配置读取官方接口和付费账户。抖音只核实登录状态，需另用有权访问的视频验证文案。免费样本通过仅代表本次操作成功。
 
 - `--tier free` 只走公开渠道。部分搜索会向第三方检索服务发送关键词。每个查询默认尝试补读前两条公开内容，`--read-limit 0` 关闭补读，上限 10。B 站合集预览、微博索引、Reddit 归档及网页摘要不能代表完整历史。B 站、YouTube 和 TikTok 的 `--include-replies` 与顶层评论共用条数上限。
+- 读取 TikTok 评论时请提供数字作品编号或完整的视频、图文链接。公开接口明确指向另一作品或另一条评论时，标记 `public_identity_mismatch`，剔除冲突记录后再去重和计数。缺少归属字段的记录只能按请求范围判断。
 - `--tier official` 只走已授权的平台通道。密钥名见 [.env.example](.env.example)，也可使用已授权的抖音或知乎工具。权限、审核和额度由平台决定。Meta 广告搜索要指定 `--search-type ads` 和适用的 `--region`，普通内容不会被算作广告。
 - Threads [热榜](https://developers.facebook.com/documentation/threads/trending-topics)的命令行接受 BR、JP、TW、US（默认）和 VN，实际地区以当前授权为准。例如 `yichen-research --tier official hot threads --region US --limit 2`。联网体检在 `threads_api.operations` 分列热榜、关键词搜索与 @threads 主页。若 technology 查询为空，仅在体检中补测 AI，并保留首个结果。未经相应审核，[关键词搜索](https://developers.facebook.com/documentation/threads/keyword-search)仅限授权者本人帖子，[主页查询](https://developers.facebook.com/documentation/threads/threads-profiles)只支持部分官方账号。
 - 通过密钥管理器注入 `ZHIHU_OPEN_TOKEN` 后，可用 `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2` 验证。直连知乎搜索前会查询[每日限免额度](https://developer.zhihu.com/docs?key=quota)。额度不足或无法确认时跳过该次搜索，并阻止该查询自动转付费。同一批次会在本地扣减可用次数。额度在账户内共享，其他进程可能同时消费，平台计数可能延迟。使用独立的知乎 CLI 时，按该工具的规则检查额度。
 - `--tier local` 可读取已配置的本地工具或公众号导出。用 `collection wechat:archive` 读文章归档，可用 `YICHEN_WECHAT_ARCHIVE` 指定目录、索引或 JSONL。默认不把本地扩展加入自动模式。私有检索请明确选择本地层，防止失败后把查询发送到外部。
 
-## 0.6.0 的免费入口
+## 0.6.1 的免费入口
+
+[查看 12 月 13 日的接口稳定性记录](docs/free-sources-2026-12-13.md)，按服务区分限额、访问限制和内容不足。另有[分批传输明细](docs/free-sources-2026-12-13.csv)。
 
 16 个社媒平台共声明 82 项独立操作，另有 16 项复用详情的预览。适用范围、来源名、配置与示例见[接入指南](skills/yichen-research/references/access-guide.md)，也可用 `setup 平台名 --format markdown` 离线查询。接口能否取到资料取决于样本、地区和实时额度。
 
@@ -68,6 +86,38 @@ yichen-research --tier free collection reddit:r/python/rules --explain
 - `--browser-read` 和 `--free-source ego` 需要可用的 ego-flow，会使用浏览器上下文。只在允许的公开链接上启用。默认关闭。遇到登录提示或验证页立即停用该路径。
 - `extra.public_source` 说明补充来源。`title` 只有标题，`embed_link` 只验证嵌卡指向，`archive_only` 是历史样本提示。关键词核实要按条查看 `query_match` 与 `match_fields`。
 
+### 哪些内容会自动补读
+
+普通关键词搜索可向 Exa 提交公开查询词与无参数的知乎专栏、小红书笔记、抖音图文链接。结果中的 `exa-page` 标记第三方提取的文字。抖音在读取预算至少为 2 时可另找同词图文，直接查一条视频始终保留原目标。用 `--read-limit 0` 跳过补读，用 `--no-primary-index` 关闭这条索引路径。
+
+单个 X 公开关键词可选用 [AIHOT](https://aihot.news/) 发现近 7 天 AI 新闻引用的帖子。默认关闭。仅个人非商业、公益非商业和组织内部使用免费。对外商业产品、客户交付及公开再分发等须先获[书面授权](https://aihot.news/terms)。
+
+```bash
+yichen-research --tier free search --query x:OpenAI --allow-aihot --read-limit 3 --explain
+yichen-research --tier free search --query x:OpenAI --free-source aihot --read-limit 2 --explain
+```
+
+第一条在其他搜索都无匹配、还剩回读额度时自动补查。第二条单测该来源。关键词会发往 AIHOT，每次读取一页，最多 30 条线索。仅输出核过作者、帖号、链接且正文含检索词的 X 帖，通过 FxTwitter 回读。失败的原帖请求也计入上限。请保留原帖链接、`extra.reference_source` 和使用限制。不能与 `--no-index`、浏览器、导入、历史或范围限定合用。不要轮询。重复查询至少遵循 [缓存时间与限流规则](https://aihot.news/openapi-v1.json)。
+
+Instagram 可从与关键词同名的公开账号补读近期帖子。Threads 在通用索引无可靠结果时，可向 Hacker News 的 Algolia 搜索提交符合格式的查询。只有核对过的 Threads 原帖正文才计入样本。两条路径都不保证全站覆盖。YouTube 频道合集核对频道与视频归属，订阅源暂时不可用时可回读频道的视频页，标记 `channel_videos_only`。此时只覆盖该页的可见视频。
+
+X 可限定到同名账号的媒体帖和可核回的原帖，排除只有链接或账号提及的结果。LinkedIn 搜人会核对姓名、主页和 Person 标识，同名者仍需本人网站等独立证据。Facebook 仅报告评论总数、没有可见正文时会标记 `public_comment_count_only`，可用 `--explain` 查看 `reported_total`。返回 `public_comments_empty` 时，目标帖当前公开计数为零且列表为空。不要拿推荐帖补数。
+
+```sh
+yichen-research --tier free search --query 'douyin:科普' --read-limit 2 --explain
+yichen-research --tier free profiles zhihu:zhihu --no-posts --browser-read --explain
+```
+
+后一条命令允许 ego-flow 自动补读可见主页。抖音作者链接也可加同一选项，在接口不可用时核对同一主页的名称和公开计数。抖音单条公开视频也可在 `posts` 中加 `--browser-read`。验证播放器、作品和标题后，返回可核实的时长、尺寸和发布时间。已装 Swift 工具的 macOS 还会在内存中取样可见画面，交本机 Vision 识别。`extra.frame_text` 单列跨帧重复文字和时间，可能错读或漏读，不能当作完整转写。不会存储图像、录音或调用付费识别。
+
+### 本地口播转写
+
+已获准用浏览器处理这条公开抖音视频时，可以运行 `yichen-research --tier free posts "https://www.douyin.com/video/作品编号" --browser-read --include-transcript --explain`。请先替换作品编号。`--browser-read` 和 `--include-transcript` 同时启用才会读取短视频音轨。`posts` 和 `preview` 按链接逐条处理，作品说明另存于 `text`。只支持 3 至 60 秒、能连续播放的中文视频。程序仅从当前播放器获取一条音轨，在内存中解码。登录、验证、换片、播放跳跃或识别质量不足时不生成机器稿。
+
+在 Apple 芯片 Mac 上准备好 ego-flow、ego-browser、ffmpeg，以及仅自己可写的 `~/.local/share/yichen-research/local-whisper/`。此目录可以指向外接盘。其下 `env/bin/python` 为装有 [mlx-whisper](https://pypi.org/project/mlx-whisper/) 的虚拟环境（实测 0.4.3）。把 [本机模型](https://huggingface.co/mlx-community/whisper-large-v3-turbo/tree/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb) 中的 `config.json` 与 `weights.safetensors` 放在同级的 `whisper-large-v3-turbo/` 下。只使用可信来源的本地环境。程序不会自动装包、下载模型或回退到云端识别。
+
+核对 `extra.content_scope=video_local_asr`、`extra.transcript_source=local_whisper` 和 `extra.speech` 的时长与段数。仅将 `transcript` 作为机器转写的口播线索，可能错听或漏掉片段，引用前请复听。此功能不提供作者身份、平台字幕或原帖正文。
+
 ## 搜索中断时怎样补查
 
 显式指定 `--tier free`。加 `--explain` 可见本次尝试、结果条数和剩余等待时间。公开搜索先尝试适用的原生来源和索引。Reddit 可用社区或关键词 RSS，微博可核对照片墙原帖，快手可筛选精选和发现页，TikTok 可匹配完整标签。查看每条 `extra.content_scope`，区分局部样本、标题、正文和作者资料。趋势、建议和视频号内嵌卡片只列在 `leads`，不计入结果条数。
@@ -80,10 +130,11 @@ yichen-research --tier free search --query 'weibo:央视新闻' --search-type us
 printf '%s\n' '{"platform":"weibo","mode":"user","query":"央视新闻","results":[{"url":"https://weibo.com/cctvxinwen","title":"央视新闻"}]}' | yichen-research --tier free search --query 'weibo:央视新闻' --search-type user --candidates - --read-limit 0
 ```
 
-- `--no-primary-index` 停用 Exa 和 You.com，保留 [AnySearch 免密钥入口](https://www.anysearch.com/docs/usage-and-rate-limits)。仅用匿名额度，不发送账户密钥。遇到 402 等待每日重置。要关闭三家索引，用 `--no-index`。平台和公开 RSS 仍可能接收关键词。需要限定检索词只在本地匹配时，提供一至三个 `--within` 目标。支持 `post:`、`profile:`、`collection:`。视频号用 `article:` 加公开文章链接。
+- `--no-primary-index` 停用 Exa 和 You.com，保留 [AnySearch 免密钥入口](https://www.anysearch.com/docs/usage-and-rate-limits)。仅用匿名额度，不发送账户密钥。遇到 402 等待每日重置。要关闭三家索引、Wikidata 和 Hacker News 的 Algolia 搜索，用 `--no-index`。该开关也与 AIHOT 互斥。平台和公开 RSS 仍可能接收关键词。需要限定检索词只在本地匹配时，提供一至三个 `--within` 目标。支持 `post:`、`profile:`、`collection:`。视频号用 `article:` 加公开文章链接。
 - LinkedIn 默认检索职位。查公开动态和文章用 `yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --read-limit 1 --explain`。生成检索计划和导入候选时都要保留 `--search-type posts`。只有职位能限定工作地点。
 - B 站和 YouTube 从候选链接补读视频简介时校验视频编号。结果中的 `video_description` 是简介。需要字幕时直接查作品并加 `--include-transcript`。X 的转发若只读到原帖，互动指标归原帖，另保留 `source_post_url`。
 - `--plan` 离线生成检索式。可把独立工具查到的公开网址、标题和摘要填进 `input.results`。仅传 `input` 对象，用 `--candidates 文件名` 或 `--candidates -` 导入，保持平台、模式和关键词一致。上例只在本地筛选。把补读上限改为 1 即可尝试核对主页。工具不会自动调用需要密钥的导出服务。
+- X、Instagram、Facebook、Threads 的内容检索和微博、LinkedIn 的用户检索支持只填 `url` 的候选。必须允许补读，且核实原帖正文或本人主页后才保留。以上六类检索还可用 `--cache-hours 6 --recheck-cache --read-limit 2`。检索故障时按剩余预算重新打开此前保存的公开链接。`rechecked_public_links` 仅代表本次读到的样本。`cached_at` 不会因此更新。
 - 限流按来源跨进程生效。有 `Retry-After` 时遵守该时间，缺省 15 分钟。免费读取跳过工作目录的 `.env`。默认状态文件在 `~/.cache/yichen-research/free-v1/recovery.sqlite3`，可在进程环境设置 `YICHEN_RESEARCH_STATE_DIR` 指定上级目录。
 - 历史链接默认关闭。成功和故障两次查询都要加 `--cache-hours 6` 才能使用过去六小时的合格链接。可设 1 至 168 小时。仅存查询摘要值、时间和公开链接。链接本身可能透露兴趣。标有 `historical_link` 的结果只供复核，不能当作实时数据。详见[输入和返回字段](skills/yichen-research/references/agent-data-spec.md#public-recovery)。
 
@@ -95,7 +146,7 @@ API 要求核实身份和所在地。2026 年 12 月 12 日实测的一个注册
 
 ## 费用和断点恢复
 
-默认 `--tier auto` 会按能力尝试公开与官方渠道。设置 `SOCIALBATCH_API_KEY` 后，部分失败或不支持的目标可能自动提交到付费服务。需要禁止付费时指定上面的单一层级。请在可信目录运行，优先通过密钥管理器注入变量，当前目录的 `.env` 可补充缺失项。
+默认 `--tier auto` 先查公开与官方来源。只有用户同意并给出正数 `--max-credits`，配置了 `SOCIALBATCH_API_KEY` 的 CLI 才能提交付费任务，`--tier sba` 同样适用。TikTok 模板的付费 `fetch` 还要求本组报价的 `--confirm`。请在可信目录运行，密钥只通过凭据管理器注入。常规命令可从当前目录的 `.env` 补充配置，TikTok 模板不加载该文件。
 
 以下命令会向 [SocialBatchAPI](https://socialbatchapi.com/pricing) 查询状态或发送目标询价，不会提交作业。
 
@@ -108,7 +159,8 @@ yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --in
 - 先检查无效项、估算下限、预留和字幕附加费用。无原生字幕时，识别语音可能按分钟计费。免费账户的上限仅适用于该服务对应账户档位。分页以实际报价为准。
 - 明确同意消费后，才执行类似 `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait` 的命令。提交前会再检查服务状态与报价。`--max-credits` 是每次调用的本地预算检查，无法估算上限时拒绝提交。最终费用以服务端结算为准。
 - 收到批次号后，用 `batch <id> --wait` 查询。翻页中断时保留已有数据，按 `batch <id> --offset <next_offset>` 续读。重查同一批的总费用只计算一次。混合请求需同时保存首次返回的免费结果。
-- 命令行在 `.research-state/` 记录未完成请求的指纹、操作编号和批次号。可设 `YICHEN_RESEARCH_STATE_DIR` 跨目录共用。保持相同账户、请求内容和幂等键，未结批次会复用原编号。提交状态不明且缺批次号时请先对账。已结算的同参数调用可以开启新任务。
+- 命令行在 `.research-state/` 或 `YICHEN_RESEARCH_STATE_DIR` 记录未完成请求的指纹、操作编号和批次号。保持相同凭据、目录、请求内容和幂等键。带预算的 `auto` 重跑先查原始请求的回执，只续读已受理的付费批次，不因免费来源变化另下单。没有批次号时先对账。
+- `charged_credits` 是原批次费用，`new_charged_credits` 是本次新增。48 小时内同键可能重放，服务端以 `Idempotent-Replayed` 标明。重放时 `idempotent_replayed` 为真，查原单时 `batch_lookup` 为真，两种情况均无新增扣费。已结算后重新提交仍可能产生新费用。
 - 结果请检查 `status`、`warnings`、`errors` 和 `extra.content_scope`。`pending` 与 `unknown` 均不能按零费用处理。长结果保存为 JSON 后可用 `aggregate` 汇总。
 
 [MIT License](LICENSE)

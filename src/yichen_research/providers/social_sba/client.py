@@ -147,7 +147,7 @@ class SocialBatchClient:
             body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
 
         try:
-            status, _, raw_bytes = self._transport(method, url, headers, body_bytes, self.timeout)
+            status, response_headers, raw_bytes = self._transport(method, url, headers, body_bytes, self.timeout)
         except (OSError, http.client.HTTPException) as exc:
             raise SocialBatchError("Network read interrupted", code="read_interrupted") from exc
         text = raw_bytes.decode("utf-8", errors="replace").strip()
@@ -174,6 +174,12 @@ class SocialBatchClient:
             )
             raise SocialBatchError(str(msg), status_code=status, code=code, payload=parsed)
 
+        if idempotency_key:
+            # Bind the signal to this POST only. A JSON field or a later poll cannot set it.
+            parsed["_idempotent_replayed"] = any(
+                name.lower() == "idempotent-replayed" and str(value).strip().lower() in {"1", "true", "yes"}
+                for name, value in response_headers.items()
+            )
         return status, parsed
 
     # ---- Public zero-cost endpoints (no API key required) ----
@@ -375,6 +381,8 @@ class SocialBatchClient:
         _, data = self._request("GET", f"/v1/batches/{batch_id}", params=params, require_auth=True)
         batch = data.get("batch", {})
         rows = data.get("items", [])
+        if rows is None and isinstance(batch, dict) and str(batch.get("status")).lower() in {"queued", "processing"}:
+            data["items"] = rows = []
         if (not isinstance(batch, dict) or not isinstance(rows, list) or
                 not (batch.get("status") or rows or data.get("result")) or
                 (batch.get("total") is not None and not str(batch["total"]).isdecimal())):

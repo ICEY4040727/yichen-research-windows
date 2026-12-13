@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__
+from . import __version__, tiktok_comments
 from .core.access import render_setup, setup_guide
 from .core.doctor import render_doctor_markdown, run_doctor
-from .core.interface import NormalizedItem, ResearchEnvelope
+from .core.interface import CHARGE_FIELDS, NormalizedItem, ResearchEnvelope
 from .core.normalize import render_envelope_markdown
 from .core.registry import default_registry
 from .core.state import IncrementalCursorStore, aggregate_for_agent
@@ -22,13 +23,15 @@ from .providers.social_free.http_utils import redact_secrets as _redact_secrets
 from .providers.social_free.handoff import load_candidates, plan
 from .providers.social_free.routes import SOURCES
 from .providers.social_sba.client import SocialBatchError
+from .providers.social_sba.receipts import cli_delivery, confirm_delivery
 
 
-def _autoload_dotenv(dotenv_path: Optional[Path] = None) -> None:
-    """Load simple KEY=VALUE lines from `./.env` if present without overriding existing env vars."""
+def _autoload_dotenv(dotenv_path: Optional[Path] = None) -> Dict[str, str]:
+    """Load missing settings. Keep a disk-sourced paid key local to this registry."""
     target = dotenv_path or (Path.cwd() / ".env")
     if not target.is_file():
-        return
+        return {}
+    provider_options: Dict[str, str] = {}
     try:
         for raw_line in target.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
@@ -44,9 +47,13 @@ def _autoload_dotenv(dotenv_path: Optional[Path] = None) -> None:
             if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
                 val = val[1:-1]
             if key and val and key not in os.environ:
-                os.environ[key] = val
+                if key == "SOCIALBATCH_API_KEY":
+                    provider_options.setdefault("api_key", val)
+                else:
+                    os.environ[key] = val
     except OSError:
         pass
+    return provider_options
 
 
 def _emit(payload: Any, as_markdown: bool = False, *, full_markdown: bool = False) -> None:
@@ -79,22 +86,65 @@ def _render_matrix_markdown(matrix: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _apply_cursor(envelope: ResearchEnvelope, state_file: Optional[str], stream: Optional[str]) -> ResearchEnvelope:
-    if not state_file or not stream:
-        return envelope
-    store = IncrementalCursorStore(Path(state_file))
-    new_items, skipped = store.filter_new(stream, envelope.items, commit=True)
-    envelope.items = new_items
-    envelope.coverage["incremental_stream"] = stream
-    envelope.coverage["incremental_skipped_seen"] = skipped
-    envelope.coverage["incremental_new_items"] = len(new_items)
-    return envelope
+def _acknowledge_output() -> None:
+    if not confirm_delivery():
+        print("The receipt could not be cleared. Check the original batch before retrying.", file=sys.stderr)
+
+
+def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
+    """Do not mark unseen rows as read or release a batch on interrupted output."""
+    delivered = False
+
+    def write(items, skipped):
+        nonlocal delivered
+        if args.state_file:
+            envelope.items = items
+            envelope.coverage.update(incremental_stream=args.stream, incremental_skipped_seen=skipped,
+                                     incremental_new_items=len(items))
+        _emit(envelope, as_markdown=args.format == "markdown", full_markdown=bool(args.state_file))
+        sys.stdout.flush()
+        delivered = True
+
+    if args.state_file:
+        store = IncrementalCursorStore(Path(args.state_file))
+        try:
+            store.filter_new(args.stream, envelope.items, before_commit=write)
+        except OSError:
+            if not delivered:
+                raise
+            # stdout already contains a complete JSON/Markdown result. Keep it
+            # parseable, keep the receipt and report cursor failure separately.
+            print("Cursor save failed. Preserve the output. Retry only with the same account and state directory.",
+                  file=sys.stderr)
+            return 2
+    else:
+        write(envelope.items, 0)
+    _acknowledge_output()
+    return 0 if envelope.status != "failed" else 2
+
+
+def _saved_profile(item: NormalizedItem) -> bool:
+    key = item.item_id
+    if not (item.provider_id == "saved_public" and item.extra.get("public_source") == "ego"
+            and item.item_type == "profile" and isinstance(key, str)
+            and isinstance(item.title, str) and item.title and item.author_name == item.title
+            and all(k in {"followers", "following", "likes"} and type(v) is int and v >= 0
+                    for k, v in item.metrics.items())):
+        return False
+    if item.platform == "zhihu":
+        return bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", key) and item.author_handle == key
+                    and item.canonical_url == "https://www.zhihu.com/people/"+key)
+    return bool(item.platform == "douyin" and re.fullmatch(r"MS4[\w-]{16,196}", key, re.ASCII)
+                and item.author_id in (None, key) and item.canonical_url == "https://www.douyin.com/user/"+key
+                and "followers" in item.metrics and "following" in item.metrics)
 
 
 def _item_from_dict(raw: Dict[str, Any]) -> NormalizedItem:
-    return NormalizedItem(
+    # Saved output is never a live provider. Check only the exported fields on import.
+    public = raw.get("provider_id") in (None, "social_free") and raw.get("source_domain") in (None, "social")
+    item = NormalizedItem(
         source_domain=str(raw.get("source_domain") or "social"),
-        provider_id=str(raw.get("provider_id") or "social"),
+        provider_id="saved_public" if public else "saved_other",
         platform=str(raw.get("platform") or "unknown"),
         item_type=str(raw.get("item_type") or "post"),
         canonical_url=raw.get("canonical_url") or raw.get("url"),
@@ -109,8 +159,33 @@ def _item_from_dict(raw: Dict[str, Any]) -> NormalizedItem:
         metrics=dict(raw.get("metrics") or {}),
         approx_metrics=dict(raw.get("approx_metrics") or {}),
         missing_fields=list(raw.get("missing_fields") or []),
-        extra=dict(raw.get("extra") or {}),
+        extra=dict(raw["extra"]) if isinstance(raw.get("extra"), dict) else {},
     )
+    proof = item.public_evidence()
+    scope = item.extra.get("content_scope")
+    if ((scope == "visible_profile" and not _saved_profile(item))
+            or (scope == "post_author" and "corroborating_posts" not in proof)):
+        item.metrics, item.approx_metrics = {}, {}
+        item.extra["content_scope"] = "unverified"
+    if (scope == "video_local_asr" or item.extra.get("transcript_source") == "local_whisper"):
+        if "speech" not in proof:
+            item.text, item.transcript = None, None
+            item.extra.pop("transcript_source", None)
+            item.extra["content_scope"] = "video_metadata" if proof.get("frame_loaded") else "unverified"
+    if item.platform == "douyin" and scope in ("video_metadata", "video_frame_text"):
+        item.text, item.transcript = None, None
+    if scope == "video_frame_text" and "frame_text" not in proof:
+        item.extra["content_scope"] = "video_metadata" if proof.get("frame_loaded") else "unverified"
+    if ((scope == "video_metadata" and not proof.get("frame_loaded"))
+            or (item.platform == "linkedin" and scope == "verified_profile" and not proof.get("profile_identity"))
+            or (item.platform == "douyin" and scope == "extracted_text" and not proof.get("work_type"))):
+        item.extra["content_scope"] = "unverified"
+        if scope == "extracted_text":
+            item.text = None
+    if item.extra.get("content_scope") == "unverified":
+        item.extra.pop("match_fields", None)
+        item.extra.pop("query_match", None)
+    return item
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -140,13 +215,17 @@ def build_parser() -> argparse.ArgumentParser:
         group.add_argument("--no-primary-index", action="store_true", default=argparse.SUPPRESS,
                            help="Free tier only. Disable the two primary indexes, keeping the anonymous fallback")
         group.add_argument("--browser-read", action="store_true", default=argparse.SUPPRESS,
-                           help="Opt into ego-flow for visible text on supported public posts and Zhihu profiles in the free tier")
+                           help="Opt into ego-flow for visible text on supported public posts and Zhihu or Douyin profiles in the free tier")
+        group.add_argument("--allow-aihot", action="store_true", default=argparse.SUPPRESS,
+                           help="Opt in to AIHOT links as a last resort for one free X content query. "
+                                "Personal/public-interest noncommercial or internal use. See setup x for terms.")
         group.add_argument("--free-source", choices=SOURCES, default=argparse.SUPPRESS,
                            help="Free tier only. Run one supplemental source without automatic failover")
         group.add_argument("--explain", action="store_true", default=argparse.SUPPRESS,
                            help="Free tier only. Show attempted routes, results and rate limits")
 
     sub = parser.add_subparsers(dest="command", required=True)
+    tiktok_comments.add_command(sub)
 
     p_setup = sub.add_parser("setup", parents=[shared_opts], help="Show offline public sources, limits and official prerequisites")
     p_setup.add_argument("platform", nargs="?", default="all", help="Platform name, meta, or all (default)")
@@ -221,6 +300,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch.add_argument("--search-type", default="content", choices=["content", "user", "topic", "company", "ads", "posts"],
                         help="LinkedIn defaults to jobs. Use posts for free public posts and articles.")
     p_srch.add_argument("--read-limit", type=int, default=2, help="Optional public body reads per query, 0 to 10")
+    p_srch.add_argument("--recheck-cache", action="store_true",
+                        help="On search outages, re-read supported public links stored with --cache-hours")
     p_srch.add_argument("--within", action="append", metavar="TYPE:TARGET",
                         help="Filter 1–3 post:, profile: or collection: sources. Use article: for embedded Channels leads")
     p_srch.add_argument("--location", default="", help="Optional location filter (e.g. LinkedIn jobs)")
@@ -236,7 +317,7 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--cache-hours", type=int, default=0, help="Opt in to historical public links on failure, 1–168 hours")
 
     for command in (p_posts, p_prof, p_comm, p_srch):
-        command.add_argument("--max-credits", type=int, help="Reject paid work above this credit ceiling")
+        command.add_argument("--max-credits", type=int, help="Approve a paid fallback up to this many credits (default off)")
 
     p_bat = sub.add_parser("batch", parents=[shared_opts], help="Retrieve a queued/completed batch by batch_id")
     p_bat.add_argument("batch_id")
@@ -259,10 +340,16 @@ def _require_client(provider: Any, command_name: str) -> Any:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    with cli_delivery():
+        return _run(argv)
+
+
+def _run(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     as_md = args.format == "markdown"
     has_cursor = bool(args.state_file and args.stream)
+    provider_options: Dict[str, str] = {}
 
     try:
         args.provider = args.provider.strip().lower()
@@ -283,6 +370,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         explain = getattr(args, "explain", False)
         source = getattr(args, "free_source", "")
         browser_read = getattr(args, "browser_read", False)
+        allow_aihot = getattr(args, "allow_aihot", False)
+        if source == "aihot" or allow_aihot:
+            from .providers.social_free.catalog import parse_target_with_platform
+            from .providers.social_free.references import aihot_query
+            if (args.tier != "free" or args.command != "search" or (source and allow_aihot)
+                    or no_index or offline_plan or supplied is not None or within or cache_hours
+                    or browser_read or args.state_file or args.stream or args.search_type != "content"
+                    or args.region or args.location or args.sort != "relevance" or len(args.query) != 1
+                    or not 1 <= args.read_limit <= 10):
+                raise ValueError("AIHOT requires one free X content query and a positive read budget. "
+                                 "Do not combine both switches, imports, history, filters or --no-index.")
+            platform, term = parse_target_with_platform(args.query[0], args.platform)
+            if platform != "x" or not aihot_query(term):
+                raise ValueError("Supply a public X search term without a link, handle or credential.")
         if browser_read and (source or args.tier != "free" or args.command not in {"posts", "profiles", "preview", "search"}
                              or offline_plan or within or has_cursor or cache_hours):
             raise ValueError("Use --browser-read with --tier free posts, profiles, preview or search without history or cursors.")
@@ -301,6 +402,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise ValueError("Use --within with one public content query and no location, plan, import, history or cursor.")
         if not 0 <= cache_hours <= 168:
             raise ValueError("cache-hours must be between 0 and 168.")
+        recheck = getattr(args, "recheck_cache", False)
+        if recheck:
+            from .providers.social_free.catalog import parse_target_with_platform
+            from .providers.social_free.handoff import bare_link_supported
+            if (args.tier != "free" or not cache_hours or args.read_limit <= 0
+                    or not all(bare_link_supported(parse_target_with_platform(q, args.platform)[0], args.search_type)
+                               for q in args.query)):
+                raise ValueError("--recheck-cache needs free content (X, Instagram, Facebook or Threads) or user "
+                                 "(Weibo or LinkedIn) searches, positive --cache-hours and positive --read-limit.")
         if cache_hours and (getattr(args, "location", "") or getattr(args, "region", None)
                             or getattr(args, "sort", "relevance") != "relevance"
                             or getattr(args, "feed_kind", "all") != "all" or args.state_file):
@@ -320,8 +430,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise ValueError("Limit must be positive and offset non-negative.")
         if getattr(args, "max_credits", None) is not None and args.max_credits < 0:
             raise ValueError("Credit ceiling must be non-negative.")
+        if args.command == "tiktok-comments":
+            code, result = tiktok_comments.run(args)
+            _emit(result)
+            sys.stdout.flush()
+            if result.get("settlement") == "reported":
+                _acknowledge_output()
+            return code
+        if args.tier == "sba" and hasattr(args, "max_credits") and not args.max_credits:
+            raise SocialBatchError("Paid requests require an approved positive --max-credits budget.",
+                                   code="budget_required")
         if bool(args.state_file) != bool(args.stream):
             raise ValueError("Use --state-file and --stream together.")
+        if has_cursor and args.command in {"search", "collection", "posts", "profiles", "comments", "preview", "hot", "batch"}:
+            IncrementalCursorStore(Path(args.state_file)).validate()
         if args.command == "setup":
             guide = setup_guide(args.platform)
             if as_md:
@@ -329,9 +451,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 _emit(guide)
             return 0
-        if args.tier != "free" or args.command not in {
-                "search", "collection", "posts", "profiles", "comments", "preview", "hot", "doctor"}:
-            _autoload_dotenv()
+        if args.tier != "free" and args.command != "aggregate" and (args.command != "matrix" or args.live):
+            provider_options = _autoload_dotenv()
         if args.command == "matrix":
             matrix = PLATFORM_FUNCTION_MATRIX
             if args.live:
@@ -355,8 +476,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             source = {key: raw[key] for key in ("status", "batch_id", "next_offset", "warnings")
                       if key in raw}
             if isinstance(raw.get("billing"), dict):
-                source["billing"] = {k: raw["billing"][k] for k in ("charged_credits", "charged_usd", "settlement")
-                                     if k in raw["billing"]}
+                billing = raw["billing"]
+                source["billing"] = {k: billing[k] for k in ("charged_credits", "charged_usd", "settlement")
+                                     if k in billing}
+                source["billing"].update({k: billing[k] for k in CHARGE_FIELDS
+                                          if type(billing.get(k)) in (bool, int, float)})
             if isinstance(raw.get("errors"), list) and raw["errors"]:
                 source["error_count"] = len(raw["errors"])
             if source:
@@ -365,19 +489,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         # Public discovery never exposes optional private local bridge IDs.
-        reg = default_registry(base_url=args.base_url, include_local=False)
+        reg = default_registry(base_url=args.base_url, include_local=False, **provider_options)
 
         reg.get("social_sba").receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state")
 
-        if args.tier == "free" and (browser_read or source or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
+        if args.tier == "free" and (browser_read or source or allow_aihot or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
             free = reg.get("social_free")
             free.within = within or []
             free.no_index = bool(no_index or within)
             free.no_primary_index = no_primary_index
             free.explain = explain
             free.free_source = source
+            free.allow_aihot = allow_aihot
             free.browser_read = browser_read
             free.cache_hours = cache_hours
+            free.recheck_cache = recheck
             if supplied is not None:
                 free.candidates = candidates
 
@@ -466,8 +592,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 limit=args.limit,
                 tier=eff_tier,
             )
-            _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
-            return 0 if env.status != "failed" else 2
+            return _deliver(env, args)
         if args.command == "collection":
             env = provider.fetch(
                 "collection",
@@ -477,8 +602,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 limit=args.limit,
                 tier=eff_tier,
             )
-            _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
-            return 0 if env.status != "failed" else 2
+            return _deliver(env, args)
         if args.command == "preview":
             env = provider.fetch(
                 "preview",
@@ -488,8 +612,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 expand_thread=args.expand_thread,
                 tier=eff_tier,
             )
-            _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
-            return 0 if env.status != "failed" else 2
+            return _deliver(env, args)
         execution = {"preflight": True, "max_credits": getattr(args, "max_credits", None)}
         if args.command == "posts":
             env = provider.fetch(
@@ -504,8 +627,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 idempotency_key=args.idempotency_key,
                 tier=eff_tier,
             )
-            _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
-            return 0 if env.status != "failed" else 2
+            return _deliver(env, args)
         if args.command == "profiles":
             env = provider.fetch(
                 "profile",
@@ -519,8 +641,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 idempotency_key=args.idempotency_key,
                 tier=eff_tier,
             )
-            _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
-            return 0 if env.status != "failed" else 2
+            return _deliver(env, args)
         if args.command == "comments":
             env = provider.fetch(
                 "comments",
@@ -534,8 +655,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 idempotency_key=args.idempotency_key,
                 tier=eff_tier,
             )
-            _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
-            return 0 if env.status != "failed" else 2
+            return _deliver(env, args)
         if args.command == "search":
             env = provider.search(
                 args.query,
@@ -551,16 +671,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 tier=eff_tier,
                 **execution,
             )
-            _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
-            return 0 if env.status != "failed" else 2
+            return _deliver(env, args)
         if args.command == "batch":
             if not hasattr(provider, "fetch_batch"):
                 raise ValueError(f"Provider '{getattr(provider, 'provider_id', 'unknown')}' does not support 'batch'.")
             if args.offset and args.wait:
                 raise ValueError("Use --offset only on a finished batch.")
             env = provider.fetch_batch(args.batch_id, offset=args.offset, wait=args.wait)
-            _emit(_apply_cursor(env, args.state_file, args.stream), as_markdown=as_md, full_markdown=has_cursor)
-            return 0 if env.status != "failed" else 2
+            return _deliver(env, args)
 
     except (SocialBatchError, KeyError, ValueError, OSError, sqlite3.Error, NotImplementedError) as exc:
         err: Dict[str, Any] = {"ok": False, "error": _redact_secrets(exc)}

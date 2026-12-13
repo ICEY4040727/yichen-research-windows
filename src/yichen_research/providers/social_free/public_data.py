@@ -18,6 +18,7 @@ def require(condition: Any, code: str = "public_identity_mismatch") -> None:
             "public_parse_failed": "The public response did not contain the expected fields.",
             "public_access_required": "This resource is not publicly available.",
             "public_stale": "The published update time is missing, stale or in the future.",
+            "public_read_limited": "The source has limited anonymous requests.",
             "unsupported_filter": "This source does not support the selected action or filter.",
             "invalid_target": "Supply only the supported public identifier or a clean public link.",
             "empty_result": "The source returned no verified public records.",
@@ -25,7 +26,8 @@ def require(condition: Any, code: str = "public_identity_mismatch") -> None:
 
 
 def response(transport: HttpTransport, endpoint: str, params: Optional[dict] = None, *,
-             payload: Optional[dict] = None, headers: Optional[Dict[str, str]] = None) -> Any:
+             payload: Optional[dict] = None, headers: Optional[Dict[str, str]] = None,
+             distinguish_missing: bool = False) -> Any:
     url = endpoint + (("?" + urlencode(params)) if params else "")
     validate_public_url(url, enforce_allowlist=True)
     require(url.startswith("https://") and not PRIVATE_TEXT.search(url), "invalid_target")
@@ -35,8 +37,15 @@ def response(transport: HttpTransport, endpoint: str, params: Optional[dict] = N
         outgoing["Content-Type"] = "application/json"
         body = json.dumps(payload, separators=(",", ":")).encode()
     r = transport("GET" if body is None else "POST", url, outgoing, body, 18.0, False)
+    if distinguish_missing and r.status == 404:
+        raise PublicSourceError("public_profile_not_found", "No public profile was returned.")
     if r.status in (429, 999):
         raise PublicSourceError("public_read_limited", "Public source rate limited.", delay=retry_after(r.headers))
+    if r.status in (301, 302, 303, 307, 308):
+        dest = next((str(v) for k, v in r.headers.items() if k.lower() == "location"), "")
+        if any(token in dest.casefold() for token in
+               ("/login", "/signin", "/challenge", "/checkpoint", "/captcha", "/consent", "/auth/")):
+            raise PublicSourceError("public_access_required", "The public source redirected to an access check.")
     if r.status in (401, 403, 451):
         raise PublicSourceError("public_access_required", "Anonymous access is unavailable.")
     if r.status == 422 and "timeout" in r.text()[:500].lower():

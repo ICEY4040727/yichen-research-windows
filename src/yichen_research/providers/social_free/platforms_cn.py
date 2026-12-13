@@ -23,6 +23,7 @@ from html.parser import HTMLParser
 import json
 import re
 import time
+import unicodedata
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1087,9 +1088,14 @@ def weibo_photo_posts(uid: str, *, limit: int, transport: HttpTransport,
     return posts, {"distinct_media_posts": len(mids)}, {"backend": "photo_posts", "warnings": warnings}
 
 
+def weibo_nickname(value: str) -> bool:
+    return not value.isdigit() and bool(re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9_·-]{2,30}", value))
+
+
 def weibo_profile(
     target: str,
     *,
+    by_name: bool = False,
     include_posts: bool = False,
     limit: int = 5,
     transport: HttpTransport = default_http_transport,
@@ -1097,26 +1103,45 @@ def weibo_profile(
     m = re.fullmatch(r"(?:https?://(?:www\.|m\.)?weibo\.(?:cn|com)/)?(?:u/)?([0-9]{3,24})/?", target)
     uid = m[1] if m else ""
     handle = ""
-    if not uid:
+    if by_name:
+        if not weibo_nickname(target):
+            raise PublicSourceError("invalid_target", "Expected a single public Weibo nickname.")
+        param = "screen_name=" + urllib.parse.quote(target, safe="")
+    elif uid:
+        param = "uid=" + uid
+    else:
         url = target if target.startswith(("https://", "http://")) else "https://weibo.com/" + target.lstrip("@")
         if not is_deep_platform_content_url(url, "weibo", "user"):
             raise PublicSourceError("invalid_target", "Expected a public Weibo UID or custom profile link.")
         handle = urllib.parse.urlsplit(url).path.strip("/")
-    param = "uid=" + uid if uid else "custom=" + urllib.parse.quote(handle)
+        param = "custom=" + urllib.parse.quote(handle)
     cookie = _weibo_visitor_cookie(transport)
     headers = {"Referer": "https://weibo.com/", "Accept": "application/json"}
     if cookie:
         headers["Cookie"] = cookie
     resp = transport("GET", f"https://weibo.com/ajax/profile/info?{param}", headers, None, 15.0, True)
     payload = _weibo_json(resp)
-    user = (payload.get("data") or {}).get("user") or {}
+    data = payload.get("data")
+    user = data.get("user") if isinstance(data, dict) else None
+    if not isinstance(user, dict) or not user:
+        raise PublicSourceError("public_parse_failed", "No public Weibo account data.")
     returned = str(user.get("idstr") or user.get("id") or "")
-    if (uid and returned and uid != returned) or (handle and (
-            not returned.isdigit() or str(user.get("domain") or "").casefold() != handle.casefold())):
-        raise PublicSourceError("public_identity_mismatch", "Weibo returned a different profile.")
-    uid = uid or returned
-    if not user.get("screen_name"):
+    ids = [user[key] for key in ("id", "idstr", "uid") if user.get(key) is not None]
+    profile_url = user.get("profile_url")
+    if isinstance(profile_url, str):
+        url_uid = re.fullmatch(r"(?:(?:https?:)?//(?:www\.|m\.)?weibo\.(?:cn|com))?/?u/([0-9]+)/?(?:[?#].*)?",
+                               profile_url.strip())
+        if url_uid:
+            ids.append(url_uid[1])
+    name = user.get("screen_name")
+    if not isinstance(name, str) or not name.strip():
         raise PublicSourceError("public_parse_failed", "No public Weibo profile name.")
+    if (not re.fullmatch(r"[1-9][0-9]{2,23}", returned)
+            or any(type(value) not in (str, int) or str(value) != returned for value in ids)
+            or (uid and uid != returned) or (by_name and name != target)
+            or (handle and str(user.get("domain") or "").casefold() != handle.casefold())):
+        raise PublicSourceError("public_identity_mismatch", "Weibo name or UID does not match.")
+    uid = returned
     metrics, approx, missing = extract_metrics(
         {
             "followers": user.get("followers_count"),
@@ -1533,6 +1558,8 @@ def zhihu_collection_or_post(
     match = re.search(r"zhihu\.com/(p|question/\d+/answer|question)/(\d+)(?:[/?#]|$)", raw)
     if match:
         resp = transport("GET", raw, {"User-Agent": DEFAULT_UA}, None, 12.0, True)
+        if resp.status == 429:
+            raise PublicSourceError("public_read_limited", "Zhihu rate limited.", delay=retry_after(resp.headers))
         if resp.status != 200:
             raise RuntimeError(f"Zhihu content returned HTTP {resp.status}")
         root = extract_script_by_id(resp.text(), "js-initialData") or {}
@@ -1735,6 +1762,18 @@ def douyin_video_id(url: str, *, transport: HttpTransport = default_http_transpo
     raise ValueError("Douyin requires a numeric video ID or a video/note link.")
 
 
+def _description(title: Optional[str], desc: Optional[str]) -> Optional[str]:
+    from .quality import without_links
+    def compact(v: str) -> str:
+        return "".join(c for c in unicodedata.normalize("NFKC", v).casefold() if c.isalnum())
+
+    value = unicodedata.normalize("NFKC", desc or "")
+    value = re.sub(r"\s*[-_|–—]\s*抖音\s*$", "", value)
+    content = re.sub(r"[#@]\S+", " ", without_links(value))
+    headline, body = compact(title or ""), compact(content)
+    return desc if (body.replace(headline, "") if headline else body) else None
+
+
 def douyin_post(
     url: str,
     *,
@@ -1748,6 +1787,8 @@ def douyin_post(
         data = run_ytdlp_json(resolved, cmd_runner=cmd_runner)
     if (data and str(data.get("id")) == video_id
             and clean_text(data.get("title") or data.get("description"))):
+        title = clean_text(data.get("title"))
+        desc = _description(title, clean_text(data.get("description")))
         metrics, approx, missing = extract_metrics(
             {
                 "views": data.get("view_count"),
@@ -1765,8 +1806,9 @@ def douyin_post(
                     item_type="post",
                     canonical_url=resolved,
                     item_id=video_id,
-                    title=clean_text(data.get("title")),
-                    text=clean_text(data.get("description")),
+                    title=title,
+                    text=desc,
+                    extra={} if desc else {"content_scope": "title"},
                     author_name=clean_text(data.get("uploader")),
                     author_id=str(data.get("uploader_id")) if data.get("uploader_id") else None,
                     published_at=normalize_timestamp(data.get("timestamp")),
@@ -1776,7 +1818,8 @@ def douyin_post(
                 )
             ],
             data,
-            {"backend": "douyin_ytdlp"},
+            {"backend": "douyin_ytdlp", "warnings": [] if desc else [
+                "metadata_only" if data.get("uploader") or any(v is not None for v in metrics.values()) else "title_only"]},
         )
     # Some share pages contain only route configuration. Match the actual
     # work, never the generic description or a recommendation on the page.

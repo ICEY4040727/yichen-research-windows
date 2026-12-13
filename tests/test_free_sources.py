@@ -419,7 +419,7 @@ class ReadGuards(unittest.TestCase):
                         ("https://other.example/in/example-person/", False)):
             node = {"@type": "Person", "name": "Example Person", "@id": key}
             page = '<script type="application/ld+json">' + json.dumps(node) + '</script>'
-            p = SocialFreeProvider(wire(page))
+            p = SocialFreeProvider(wire(response(page, url=url)))
             p.candidates = [{"url": url, "title": "Example Person"}]
             env = p.search(["linkedin:Example Person"], search_type="user", read_limit=1)
             self.assertEqual(env.items[0].extra.get("content_scope") == "verified_profile", ok, key)

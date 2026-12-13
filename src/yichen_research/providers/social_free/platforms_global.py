@@ -32,7 +32,10 @@ from datetime import timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
-from .quality import facebook_id, facebook_nodes, instagram_comments, threads_replies, visible_body
+from . import youtube_feeds
+from .public_data import load as load_public, require
+from .quality import (facebook_comment_total_if_empty, facebook_id, facebook_nodes, instagram_comments,
+                      linkedin_people, threads_replies, visible_body)
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
 from .free_state import retry_after
 from .discovery import (
@@ -325,18 +328,8 @@ def youtube_profile(
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     """Read the channel itself, optionally supplement it with the requested feed."""
-    raw = target.strip().rstrip("/")
-    if raw.startswith(("https://", "http://")):
-        url = raw
-    elif re.fullmatch(r"UC[A-Za-z0-9_-]{22}", raw):
-        url = "https://www.youtube.com/channel/" + raw
-    else:
-        url = "https://www.youtube.com/@" + urllib.parse.quote(raw.lstrip("@"), safe=".-_")
-    page = transport("GET", url, {"User-Agent": DEFAULT_UA}, None, 15.0, True)
-    if page.status != 200:
-        raise RuntimeError(f"YouTube channel returned HTTP {page.status}")
-    state = extract_assigned_json(page.text(), "var ytInitialData =") or {}
-    meta = (state.get("metadata") or {}).get("channelMetadataRenderer") or {}
+    url = youtube_feeds.url_for(target)
+    _, meta = youtube_feeds.channel(url, transport)
     cid, title = str(meta.get("externalId") or ""), clean_text(meta.get("title"))
     if not title or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", cid):
         raise RuntimeError("YouTube returned no channel metadata.")
@@ -350,11 +343,14 @@ def youtube_profile(
         missing_fields=missing,
     )
     items = [profile]
+    info = {"backend": "youtube_channel_metadata"}
     if include_posts:
         with suppress(*OPTIONAL_ERRORS):
-            posts, _, _ = youtube_profile_or_collection(cid, limit=limit, feed_kind=feed_kind, transport=transport)
+            posts, _, result = youtube_profile_or_collection(cid, limit=limit, feed_kind=feed_kind, transport=transport)
             items.extend(posts[:limit])
-    return items, meta, {"backend": "youtube_channel_metadata"}
+            if result.get("warnings"):
+                info["warnings"] = result["warnings"]
+    return items, meta, info
 
 
 def youtube_profile_or_collection(
@@ -364,7 +360,8 @@ def youtube_profile_or_collection(
     feed_kind: str = "all",
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    """Fetch channel or playlist via official zero-block Atom RSS (supports UULF/UUSH/UULV/UULP)."""
+    """Read the requested feed. Only the unfiltered channel can use a public videos-tab sample."""
+    handle_url = ""
     raw = target.strip()
     channel_id = ""
     playlist_id = ""
@@ -374,16 +371,13 @@ def youtube_profile_or_collection(
     elif raw.startswith(("PL", "UU", "OLAK")):
         playlist_id = raw
     else:
-        m_uc = re.search(r"(UC[A-Za-z0-9_-]{22})", raw)
+        m_uc = re.fullmatch(r"(?:https?://(?:www\.)?youtube\.com/channel/)?(UC[A-Za-z0-9_-]{22})/?", raw)
         if m_uc:
             channel_id = m_uc.group(1)
         else:
-            # Resolve @handle page to UC channel ID
-            handle_url = raw if raw.startswith("http") else f"https://www.youtube.com/{raw if raw.startswith('@') else '@' + raw}"
-            page = transport("GET", handle_url, {"User-Agent": DEFAULT_UA}, None, 15.0, True)
-            m_uc2 = re.search(r'"(?:channelId|externalId)"\s*:\s*"(UC[A-Za-z0-9_-]{22})"', page.text())
-            if m_uc2:
-                channel_id = m_uc2.group(1)
+            handle_url = youtube_feeds.url_for(raw)
+            _, meta = youtube_feeds.channel(handle_url, transport)
+            channel_id = meta["externalId"]
 
     if channel_id and feed_kind in {"posts", "community"}:
         # Step-2 Upgrade: Zero-login InnerTube /browse for Channel Community Posts tab
@@ -458,19 +452,26 @@ def youtube_profile_or_collection(
     else:
         raise ValueError(f"Could not resolve YouTube channel/playlist ID from {target!r}")
 
-    resp = transport("GET", rss_url, {"Accept": "application/atom+xml, application/xml"}, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"YouTube Atom RSS returned HTTP {resp.status}")
-    root = ET.fromstring(resp.text())
+    unfiltered = channel_id if not playlist_id and feed_kind == "all" else ""
+    root, alternate = youtube_feeds.atom(transport, rss_url, unfiltered, handle_url, limit)
+    if alternate:
+        return alternate
     ns = {
         "atom": "http://www.w3.org/2005/Atom",
         "yt": "http://www.youtube.com/xml/schemas/2015",
         "media": "http://search.yahoo.com/mrss/",
     }
+    youtube_feeds.verify_feed(root, channel_id, ns, playlist_id)
     items: List[NormalizedItem] = []
-    for entry in root.findall("atom:entry", ns)[:limit]:
+    seen = set()
+    for entry in root.findall("atom:entry", ns):
+        if len(items) >= limit:
+            break
         vid = (entry.findtext("yt:videoId", default="", namespaces=ns) or "").strip()
         title = clean_text(entry.findtext("atom:title", default="", namespaces=ns))
+        if not title or vid in seen or not youtube_feeds.valid_entry(entry, vid, ns):
+            continue
+        seen.add(vid)
         author = clean_text(entry.findtext("atom:author/atom:name", default="", namespaces=ns))
         published = normalize_timestamp(entry.findtext("atom:published", default="", namespaces=ns))
         desc = clean_text(entry.findtext("media:group/media:description", default="", namespaces=ns), max_chars=400)
@@ -489,6 +490,7 @@ def youtube_profile_or_collection(
                 text=desc,
                 author_name=author,
                 author_id=channel_id or None,
+                extra={"verified_channel_id": channel_id} if channel_id else {},
                 published_at=published,
                 metrics=metrics,
                 approx_metrics=approx,
@@ -814,6 +816,40 @@ _NITTER_SEARCH_INSTANCES: Tuple[str, ...] = (
 )
 
 
+_FX_HIDDEN = ("protected", "suspended", "deleted", "private", "is_private",
+              "is_protected", "is_suspended", "is_deleted")
+
+
+def _fx_hidden(row: dict) -> bool:
+    return any(row.get(k) for k in _FX_HIDDEN)
+
+
+def _fx_asset(value: Any) -> bool:
+    # A scheme alone, credentials, lookalike domains and empty paths are not media.
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"https://(?:pbs|video)\.twimg\.com/[^/?#\s\\][^\s\\]*", value, re.ASCII | re.I))
+
+
+def _fx_matches(row: Any, handle: str, key: str, *, owner_id: str = "") -> bool:
+    """Bind the public post URL, account and any available IDs before counting the post."""
+    if not isinstance(row, dict) or _fx_hidden(row) or not re.fullmatch(r"[1-9][0-9]{0,23}", key):
+        return False
+    author = row.get("author")
+    if not isinstance(author, dict) or _fx_hidden(author):
+        return False
+    if str(row.get("id")) != key or not isinstance(author.get("screen_name"), str):
+        return False
+    if owner_id and str(author.get("id")) != owner_id:
+        return False
+    if author.get("id") is not None and not re.fullmatch(r"[1-9][0-9]{0,23}", str(author["id"])):
+        return False
+    prefix = r"https://(?:www\.)?(?:twitter|x)\.com/" + re.escape(handle)
+    flags = re.I | re.ASCII
+    return bool(re.fullmatch(re.escape(handle), author["screen_name"], flags)
+                and re.fullmatch(prefix + r"/status/" + key + r"/?", str(row.get("url") or ""), flags)
+                and (not author.get("url") or re.fullmatch(prefix + r"/?", str(author["url"]), flags)))
+
+
 def _fx_tweet_to_item(tweet: Dict[str, Any], fallback_url: Optional[str] = None) -> NormalizedItem:
     author = tweet.get("author") or {}
     handle = clean_text(author.get("screen_name"))
@@ -843,8 +879,10 @@ def _fx_tweet_to_item(tweet: Dict[str, Any], fallback_url: Optional[str] = None)
     }
     media = tweet.get("media") or {}
     if isinstance(media, dict):
-        photos = [p.get("url") for p in (media.get("photos") or []) if isinstance(p, dict) and p.get("url")]
-        videos = [v.get("url") for v in (media.get("videos") or []) if isinstance(v, dict) and v.get("url")]
+        def assets(field: str) -> list:
+            values = media.get(field)
+            return [p["url"] for p in values if isinstance(p, dict) and _fx_asset(p.get("url"))] if isinstance(values, list) else []
+        photos, videos = assets("photos"), assets("videos")
         if photos:
             fx_extra["image_urls"] = photos
         if videos:
@@ -877,30 +915,96 @@ def _x_status_id(target: str) -> str:
     return tid
 
 
-def _x_post_fallback(tid: str, transport: HttpTransport) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+def _x_requested_author(target: str) -> str:
+    m = re.search(r"/([A-Za-z0-9_]{1,15})/status/", target)
+    return m[1] if m and m[1].casefold() not in {"i", "web"} else ""
+
+
+def _x_post_url(link: str, owner: str, key: str) -> bool:
+    if not re.fullmatch(r"[1-9][0-9]{0,23}", key):
+        return False
+    who = re.escape(owner) if owner else r"[A-Za-z0-9_]{1,15}"
+    return bool(re.fullmatch(r"https://(?:www\.)?(?:x|twitter)\.com/" + who + "/status/" + key + "/?",
+                             link, re.I | re.ASCII))
+
+
+def _x_checked(row: Any, owner: str, key: str, *, require_url: bool = False) -> bool:
+    """Bind the v2 representation. Some direct responses omit the URL but include both author and ID."""
+    if not isinstance(row, dict) or not isinstance(row.get("author"), dict):
+        return False
+    name = row["author"].get("screen_name")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", name):
+        return False
+    if "url" not in row and not require_url:
+        row = dict(row, url="https://x.com/" + name + "/status/" + key)
+    return _fx_matches(row, owner or name, key)
+
+
+def _x_consistent(*records: Any) -> None:
+    """An alternative wrapper or copy of the root cannot silently override conflicting fields."""
+    ids, names, accounts = set(), set(), set()
+    for row in records:
+        if row is None:
+            continue
+        require(isinstance(row, dict) and bool(row.get("id")) and not _fx_hidden(row))
+        ids.add(str(row["id"]))
+        who = row.get("author")
+        if who is not None:
+            require(isinstance(who, dict) and not _fx_hidden(who))
+            if who.get("screen_name") is not None:
+                names.add(str(who["screen_name"]).casefold())
+            if who.get("id") is not None:
+                accounts.add(str(who["id"]))
+        if "url" in row:
+            require(_x_post_url(str(row["url"]), "", str(row["id"])))
+            names.add(_x_requested_author(str(row["url"])).casefold())
+    require(len(ids) <= 1 and len(names) <= 1 and len(accounts) <= 1)
+
+
+def _x_v2_check(payload: dict) -> None:
+    code = str(payload.get("code", 200))
+    require(code not in {"429", "999"}, "public_read_limited")
+    require(code not in {"401", "403", "451"} and not _fx_hidden(payload), "public_access_required")
+    require(code == "200", "public_parse_failed")
+    _x_consistent(payload.get("status"), payload.get("tweet"))
+
+
+def _x_post_fallback(tid: str, transport: HttpTransport, owner: str, *,
+                     embed_only: bool = False) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     # The first-party embed is an excerpt. Never treat its HTML as a full post or a video.
     params = {"url": f"https://x.com/i/status/{tid}", "omit_script": "true", "dnt": "true"}
-    with suppress(*OPTIONAL_ERRORS):
-        response = transport("GET", "https://publish.x.com/oembed?" + urllib.parse.urlencode(params),
-                             {"Accept": "application/json"}, None, 10.0, True)
-        payload = response.json() if response.status == 200 else {}
+    try:
+        payload = load_public(transport, "https://publish.x.com/oembed", params)
+    except OPTIONAL_ERRORS:
+        payload = {}
+    if payload:
+        require(str(payload.get("code", 200)) == "200", "public_access_required")
         link = str(payload.get("url") or "")
-        para = re.search(r"<p\b[^>]*>(.*?)</p>", payload.get("html") or "", re.I | re.S)
+        require(_x_post_url(link, owner, tid))
+        if payload.get("author_url") is not None:
+            require(re.fullmatch(r"https://(?:www\.)?(?:twitter|x)\.com/" + re.escape(_x_requested_author(link)) + "/?",
+                                 str(payload["author_url"]), re.I | re.ASCII))
+        para = re.search(r"<p\b[^>]*>(.*?)</p>", str(payload.get("html") or ""), re.I | re.S)
         text = clean_text(strip_html(para.group(1))) if para else None
-        if text and re.fullmatch(r"https://(?:www\.)?(?:x|twitter)\.com/[\w]+/status/" + tid + r"/?", link):
+        if text:
             metrics, approx, missing = extract_metrics({})
             item = NormalizedItem("social", "social_free", "x", "post", link, item_id=tid, text=text,
                                   author_name=clean_text(payload.get("author_name")), metrics=metrics,
                                   approx_metrics=approx, missing_fields=missing, extra={"content_scope": "snippet"})
             return [item], payload, {"backend": "x_oembed", "warnings": ["metadata_only"]}
 
-    vx = transport("GET", f"https://api.vxtwitter.com/i/status/{tid}", {"Accept": "application/json"}, None, 10.0, True)
+    if embed_only:
+        raise PublicSourceError("public_access_required", "No matching public embed was available.")
+    vx = transport("GET", f"https://api.vxtwitter.com/i/status/{tid}", {"Accept": "application/json"}, None, 10.0, False)
     if vx.status >= 500:
         raise RuntimeError("X post services are unavailable.")
     vp = vx.json() if vx.status == 200 else {}
     link = str(vp.get("tweetURL") or "")
-    if (not re.fullmatch(r"https://(?:www\.)?(?:x|twitter)\.com/[\w]+/status/" + tid + r"/?", link)
-            or not clean_text(vp.get("text"))):
+    handle = vp.get("user_screen_name")
+    if (not isinstance(handle, str) or not re.fullmatch(r"[a-zA-Z0-9_]{1,15}", handle)
+            or (owner and owner.casefold() != handle.casefold()) or not _x_post_url(link, handle, tid)
+            or str(vp.get("tweetID", tid)) != tid or str(vp.get("code", 200)) != "200"
+            or _fx_hidden(vp) or not clean_text(vp.get("text"))):
         raise PublicSourceError("public_access_required", "No matching public X post. See yichen-research setup x.")
     metrics, approx, missing = extract_metrics(
         {"likes": vp.get("likes"), "comments": vp.get("replies"), "shares": vp.get("retweets")}
@@ -917,42 +1021,45 @@ def x_post(
     *,
     expand_thread: bool = False,
     transport: HttpTransport = default_http_transport,
+    single_read: bool = False,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    tid = _x_status_id(url_or_id)
-    path = "thread" if expand_thread else "status"
+    tid, owner = _x_status_id(url_or_id), _x_requested_author(url_or_id)
     try:
-        response = transport("GET", f"https://api.fxtwitter.com/2/{path}/{tid}",
-                             {"Accept": "application/json"}, None, 15.0, True)
-        if response.status == 429:
-            raise PublicSourceError("public_read_limited", "X reads are rate limited. Please wait before retrying.")
-        payload = response.json() if response.status == 200 else {}
-    except PublicSourceError:
-        raise
-    except OPTIONAL_ERRORS:
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
+        path = "thread" if expand_thread else "status"
+        payload = load_public(transport, f"https://api.fxtwitter.com/2/{path}/{tid}")
+    except OPTIONAL_ERRORS as exc:
+        if single_read or isinstance(exc, PublicSourceError) and exc.code in {"public_read_limited", "invalid_target"}:
+            raise
+        # A first-party public embed is a separate, excerpt-only source.
+        gate = isinstance(exc, PublicSourceError) and exc.code == "public_access_required"
+        return _x_post_fallback(tid, transport, owner, embed_only=gate)
+    _x_v2_check(payload)
     root = payload.get("tweet") or payload.get("status")
     rows = payload.get("thread") if expand_thread else None
     thread = [row for row in rows if isinstance(row, dict) and row.get("id")] if isinstance(rows, list) else []
     match = next((row for row in thread if str(row["id"]) == tid), None)
     if match:
+        _x_consistent(root, match)
         root = match
     if not isinstance(root, dict) or not root.get("id"):
-        return _x_post_fallback(tid, transport)
+        require(not single_read, "empty_result")
+        return _x_post_fallback(tid, transport, owner)
     resolved = str(root["id"])
     if resolved != tid:
         # A repost link can resolve to its original, with the reposting account named separately.
         via = root.get("reposted_by")
         handle = str(via.get("screen_name") or "") if isinstance(via, dict) else ""
-        user = re.search(r"/(\w+)/status/", url_or_id)
-        if not re.fullmatch(r"[A-Za-z0-9_]+", handle) or (
-                user and user[1].lower() not in {"i", "web", handle.lower()}):
-            raise PublicSourceError("public_parse_failed", "X returned a different post without a matching repost.")
+        require(owner and re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle)
+                and owner.casefold() == handle.casefold() and not _fx_hidden(via)
+                and str(via.get("status_id", tid)) == tid and _x_checked(root, "", resolved))
         item = _fx_tweet_to_item(root)
         item.extra.update(content_scope="repost_original", source_post_url=f"https://x.com/{handle}/status/{tid}")
         return [item], payload, {"backend": "fxtwitter_v2_status", "warnings": ["original_post_only"]}
+    require(_x_checked(root, owner, tid, require_url=single_read))
     if match:
+        require(all(_x_checked(row, owner or root["author"]["screen_name"], str(row["id"])) for row in thread))
+        authors = {str(row["author"]["id"]) for row in thread if row["author"].get("id") is not None}
+        require(len(authors) <= 1 and len({str(row["id"]) for row in thread}) == len(thread))
         return [_fx_tweet_to_item(row) for row in thread], payload, {"backend": "fxtwitter_v2_thread"}
     return [_fx_tweet_to_item(root)], payload, {"backend": "fxtwitter_v2_status"}
 
@@ -963,14 +1070,16 @@ def x_comments(
     limit: int = 30,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    tid = _x_status_id(url_or_id)
-    resp = transport("GET", f"https://api.fxtwitter.com/2/conversation/{tid}", {"Accept": "application/json"}, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"X replies lookup returned HTTP {resp.status}")
-    payload = resp.json()
+    tid, owner = _x_status_id(url_or_id), _x_requested_author(url_or_id)
+    payload = load_public(transport, f"https://api.fxtwitter.com/2/conversation/{tid}")
+    _x_v2_check(payload)
     root = payload.get("status") or payload.get("tweet")
-    if isinstance(root, dict) and root.get("id") and str(root["id"]) != tid:
-        raise PublicSourceError("unsupported_filter", "This X link resolved to another post. Query the original status URL for replies.")
+    if root is not None:
+        require(isinstance(root, dict) and str(root.get("id")) == tid and not _fx_hidden(root))
+        if "author" in root:
+            require(_x_checked(root, owner, tid))
+        if "url" in root:
+            require(_x_post_url(str(root["url"]), owner, tid))
     raw_replies = payload.get("replies") or payload.get("tweets") or (payload.get("data") or {}).get("replies") or []
     items: List[NormalizedItem] = []
     seen = {tid}
@@ -978,7 +1087,13 @@ def x_comments(
         if not isinstance(rep, dict) or not rep.get("id") or str(rep["id"]) in seen:
             continue
         parent = rep.get("replying_to")
-        if isinstance(parent, dict) and parent.get("status") and str(parent["status"]) != tid:
+        if (not isinstance(parent, dict) or str(parent.get("status")) != tid or _fx_hidden(rep)
+                or (owner and not root and not (parent.get("screen_name") or parent.get("url")))
+                or not re.fullmatch(r"[1-9][0-9]{0,23}", str(rep["id"]))
+                or (owner and "screen_name" in parent and str(parent["screen_name"]).casefold() != owner.casefold())
+                or ("url" in parent and not _x_post_url(str(parent["url"]), owner, tid))
+                or ("author" in rep and not _x_checked(rep, "", str(rep["id"])))
+                or ("url" in rep and not _x_post_url(str(rep["url"]), "", str(rep["id"])))):
             continue
         it = _fx_tweet_to_item(rep)
         if not (it.text or it.title or it.extra.get("image_urls")):
@@ -992,6 +1107,41 @@ def x_comments(
     return items, payload, {"backend": "fxtwitter_v2_conversation"}
 
 
+def _fx_profile_page(transport: HttpTransport, handle: str, kind: str) -> dict:
+    require(re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle), "invalid_target")
+    path = {"direct": f"2/profile/{handle}", "member": handle, "media": f"2/profile/{handle}/media"}[kind]
+    data = load_public(transport, "https://api.fxtwitter.com/" + path, distinguish_missing=True)
+    code = str(data.get("code", 200))
+    require(code not in {"401", "403", "451"}, "public_access_required")
+    require(code not in {"429", "999"}, "public_read_limited")
+    user = data.get("user")
+    for obj in (data, user):
+        if isinstance(obj, dict) and _fx_hidden(obj):
+            raise PublicSourceError("public_access_required", "The account is not public.")
+    if code == "404":
+        raise PublicSourceError("public_profile_not_found", "No public profile was returned.")
+    require(code == "200", "public_search_unavailable")
+    return data
+
+
+def _fx_check_author(author: Any, handle: str, *, linked: bool = False) -> None:
+    require(isinstance(author, dict) and isinstance(author.get("screen_name"), str)
+            and re.fullmatch(re.escape(handle), author["screen_name"], re.I | re.ASCII)
+            and re.fullmatch(r"[1-9][0-9]{0,23}", str(author.get("id") or ""))
+            and isinstance(author.get("name"), str) and author["name"].strip())
+    require(not _fx_hidden(author), "public_access_required")
+    if linked or author.get("url"):
+        link = str(author.get("url") or "")
+        require(re.fullmatch(r"https://(?:www\.)?(?:x|twitter)\.com/" + re.escape(handle) + r"/?", link, re.I | re.ASCII))
+
+
+def _fx_counts(user: dict) -> tuple:
+    values = {"followers": user.get("followers"), "following": user.get("following"),
+              "posts": user.get("tweets", user.get("statuses")), "likes": user.get("likes")}
+    return extract_metrics({key: value for key, value in values.items()
+                            if type(value) in (str, int) and re.fullmatch(r"[0-9]{1,20}", str(value))})
+
+
 def x_profile(
     target: str,
     *,
@@ -999,24 +1149,13 @@ def x_profile(
     limit: int = 20,
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    handle = target.strip().rstrip("/")
-    m = re.search(r"(?:x\.com|twitter\.com)/([^/?#]+)", handle)
-    if m:
-        handle = m.group(1)
-    handle = handle.lstrip("@")
-    resp = transport("GET", f"https://api.fxtwitter.com/2/profile/{urllib.parse.quote(handle)}", {"Accept": "application/json"}, None, 15.0, True)
-    if resp.status != 200:
-        raise RuntimeError(f"X profile lookup returned HTTP {resp.status}")
-    payload = resp.json()
-    user = payload.get("user") or payload
-    metrics, approx, missing = extract_metrics(
-        {
-            "followers": user.get("followers"),
-            "following": user.get("following"),
-            "posts": user.get("tweets"),
-            "likes": user.get("likes"),
-        }
-    )
+    match = re.fullmatch(r"(?:https://(?:www\.)?(?:x|twitter)\.com/)?@?([A-Za-z0-9_]{1,15})/?", target.strip())
+    require(match, "invalid_target")
+    handle = match[1]
+    payload = _fx_profile_page(transport, handle, "direct")
+    user = payload.get("user", payload)
+    _fx_check_author(user, handle)
+    metrics, approx, missing = _fx_counts(user)
     items: List[NormalizedItem] = [
         NormalizedItem(
             source_domain="social",
@@ -1037,26 +1176,36 @@ def x_profile(
             extra={"location": user.get("location"), "verified": user.get("verification")},
         )
     ]
+    meta = {"backend": "fxtwitter_v2_profile_and_statuses", "warnings": []}
     if include_posts:
-        with suppress(*OPTIONAL_ERRORS):
-            st_resp = transport(
-                "GET",
-                f"https://api.fxtwitter.com/2/profile/{urllib.parse.quote(handle)}/statuses?count={min(limit, 40)}",
-                {"Accept": "application/json"},
-                None,
-                15.0,
-                True,
-            )
-            if st_resp.status == 200:
-                try:
-                    sp = st_resp.json()
-                    statuses = sp.get("tweets") or sp.get("statuses") or []
-                    for tw in statuses[:limit]:
-                        if isinstance(tw, dict):
-                            items.append(_fx_tweet_to_item(tw))
-                except ValueError:
-                    pass
-    return items, payload, {"backend": "fxtwitter_v2_profile_and_statuses"}
+        try:
+            sp = load_public(transport, f"https://api.fxtwitter.com/2/profile/{handle}/statuses",
+                             {"count": min(limit, 40)})
+            code = str(sp.get("code", 200))
+            require(code not in {"429", "999"}, "public_read_limited")
+            require(code not in {"401", "403", "451"} and not _fx_hidden(sp), "public_access_required")
+            require(code == "200", "public_search_unavailable")
+            statuses = sp.get("tweets") if "tweets" in sp else sp.get("statuses")
+            require(isinstance(statuses, list), "public_parse_failed")
+            seen = set()
+            for tw in statuses[:40]:
+                key = str(tw.get("id") or "") if isinstance(tw, dict) else ""
+                if key in seen or not _fx_matches(tw, handle, key, owner_id=str(user["id"])):
+                    continue
+                item = _fx_tweet_to_item(tw)
+                if not (item.title or item.text or item.extra.get("image_urls") or item.extra.get("video_url")):
+                    continue
+                seen.add(key)
+                items.append(item)
+                if len(seen) >= limit:
+                    break
+            if statuses and not seen:
+                meta["warnings"].append("posts_unverified")
+        except OPTIONAL_ERRORS as exc:
+            meta["warnings"].append(exc.code if isinstance(exc, PublicSourceError) else "posts_unavailable")
+            if isinstance(exc, PublicSourceError) and exc.delay:
+                meta["retry_after"] = exc.delay
+    return items, payload, meta
 
 
 def x_list_collection(
@@ -1322,8 +1471,10 @@ def tiktok_comments(
     transport: HttpTransport = default_http_transport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     """Read a bounded thread, with a single shared limit for roots and replies."""
-    match = re.search(r"/video/(\d+)", url_or_id)
+    match = re.search(r"/(?:video|photo)/([0-9]+)/?$", urllib.parse.urlsplit(url_or_id).path)
     vid = match.group(1) if match else url_or_id.strip()
+    if not re.fullmatch(r"[0-9]+", vid):
+        raise PublicSourceError("invalid_target", "Use a TikTok video ID or the full video or photo link.")
     headers = {"Referer": "https://www.tiktok.com/", "Accept": "application/json"}
     items: List[NormalizedItem] = []
     seen = set()
@@ -1333,18 +1484,46 @@ def tiktok_comments(
     # Bound sparse pagination and reply lookups even on inconsistent upstream cursors.
     call_limit = min(60, max(4, (limit + 9) // 10 + (min(limit, 12) if include_replies else 2)))
 
+    def belongs(row: Dict[str, Any], parent: str, *, envelope: bool = False) -> bool:
+        # A response may omit owner fields. Every explicit assertion must agree,
+        # including on the alternate source and before deduplication or limits.
+        for name in ("aweme_id", "item_id", "video_id", "awemeId", "itemId", "videoId"):
+            value = row.get(name)
+            if value not in (None, "") and str(value).strip() != vid:
+                return False
+        # reply_to_reply_id identifies a nested recipient, not the thread root.
+        fields = ("reply_id", "replyId", "parent_id", "parentId")
+        if envelope and parent:
+            fields += ("comment_id", "commentId")
+        return all(str(row[name]).strip() in ("", "0", parent) for name in fields if row.get(name) is not None)
+
+    def mismatch() -> None:
+        if "public_identity_mismatch" not in warnings:
+            warnings.append("public_identity_mismatch")
+
     def add(row: Dict[str, Any], parent: str = "") -> bool:
-        cid = str(row.get("cid") or row.get("id") or "")
-        if not cid or cid in seen or len(items) >= limit:
+        if not isinstance(row, dict) or len(items) >= limit:
+            return False
+        if not belongs(row, parent):
+            mismatch()
+            return False
+        raw_id = row.get("cid") if row.get("cid") is not None else row.get("id")
+        if type(raw_id) not in (str, int) or not isinstance(row.get("text"), str):
+            return False
+        cid = str(raw_id).strip()
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", cid) or not cid.strip("0"):
+            return False
+        text = clean_text(row["text"])
+        if not cid or cid in seen or not text:
             return False
         seen.add(cid)
-        user = row.get("user") or {}
+        user = row.get("user") if isinstance(row.get("user"), dict) else {}
         metrics, approx, missing = extract_metrics({
             "likes": row.get("digg_count"), "comments": row.get("reply_comment_total", row.get("reply_total")),
         })
         items.append(NormalizedItem(
             "social", "social_free", "tiktok", "comment", url_or_id, item_id=cid,
-            text=clean_text(row.get("text")), author_name=clean_text(user.get("nickname")),
+            text=text, author_name=clean_text(user.get("nickname")),
             author_handle=clean_text(user.get("unique_id")), published_at=normalize_timestamp(row.get("create_time")),
             metrics=metrics, approx_metrics=approx, missing_fields=missing,
             extra={"parent_id": parent} if parent else {},
@@ -1369,6 +1548,9 @@ def tiktok_comments(
             raise RuntimeError(f"TikTok comment page returned HTTP {response.status}")
         payload = response.json()
         data = payload.get("data", payload) or {}
+        if not belongs(payload, parent, envelope=True) or not belongs(data, parent, envelope=True):
+            mismatch()
+            return {}
         if data.get("status_code") not in (0, "0", None) or "comments" not in data:
             raise RuntimeError("TikTok public comment data missing.")
         return data
@@ -1417,6 +1599,8 @@ def tiktok_comments(
             warnings.append("incomplete_comments")
 
     read()
+    if not items and "public_identity_mismatch" in warnings:
+        raise PublicSourceError("public_identity_mismatch", "TikTok comments did not match this post or thread.")
     return items, {"page_requests": calls}, {"backend": "tiktok_" + source, "warnings": warnings}
 
 
@@ -1753,6 +1937,8 @@ def linkedin_post_or_profile(
     metas = extract_meta_tags(html_text)
     nodes: List[Dict[str, Any]] = []
     for blk in ld_blocks:
+        if isinstance(blk, list):
+            nodes.extend(n for n in blk if isinstance(n, dict))
         if isinstance(blk, dict):
             if isinstance(blk.get("@graph"), list):
                 nodes.extend([n for n in blk["@graph"] if isinstance(n, dict)])
@@ -1788,6 +1974,13 @@ def linkedin_post_or_profile(
                 return None
             return "https://www.linkedin.com" + parsed.path
         return None
+
+    if action == "profile" and path.startswith("/in/"):
+        people = linkedin_people(nodes, raw, resp.url, metas.get("og:url"))
+        if not people:
+            raise PublicSourceError("public_identity_mismatch", "No unambiguous Person for this LinkedIn profile.")
+        posts = [n for n in nodes if n.get("@type") in ("SocialMediaPosting", "Article", "DiscussionForumPosting")]
+        nodes = people + posts
 
     nodes = [n for n in nodes if linked_to_target(n) or (
         action == "profile" and n.get("@type") in ("SocialMediaPosting", "Article", "DiscussionForumPosting")
@@ -1840,12 +2033,13 @@ def linkedin_post_or_profile(
                     item_type="profile",
                     canonical_url=identity_url or clean_text(node.get("url") or raw),
                     title=clean_text(node.get("name")),
-                    text=clean_text(node.get("description") or metas.get("description")),
+                    text=clean_text(node.get("description") or (metas.get("description") if ntype != "Person" else None)),
                     author_name=clean_text(node.get("name")),
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
-                    extra={"employees": emp, "type": ntype, "profile_url_present": bool(identity_url)},
+                    extra={"employees": emp, "type": ntype, "profile_url_present": bool(identity_url),
+                           **({"profile_identity": identity_url} if ntype == "Person" and identity_url else {})},
                 )
             )
         elif ntype in {"SocialMediaPosting", "Article", "DiscussionForumPosting"}:
@@ -2227,9 +2421,13 @@ def facebook_ssr(
     blocks = extract_data_sjs_blocks(html_text)
 
     target = facebook_id(raw)
-    scoped = facebook_nodes(blocks, target)
     if action == "comments":
-        cm_dicts = (d for d in scoped if isinstance(d.get("body"), dict)
+        for page_id in {facebook_id(metas.get("og:url")), facebook_id(resp.url)} - {None, target}:
+            if not any(n.get("__typename") == "Story" and
+                       {str(n.get("post_id")), facebook_id(n.get("permalink_url"))} == {target, page_id}
+                       for n in facebook_nodes(blocks, target)):
+                raise PublicSourceError("public_identity_mismatch", "Facebook returned a different post.")
+        cm_dicts = (d for d in facebook_nodes(blocks, target, comments=True) if isinstance(d.get("body"), dict)
                     and visible_body(d["body"].get("text")) and "author" in d)
         items: List[NormalizedItem] = []
         seen = set()
@@ -2259,7 +2457,14 @@ def facebook_ssr(
                     missing_fields=missing,
                 )
             )
-        return items, {"count": len(items)}, {"backend": "facebook_ssr_top_comments"}
+        meta = {"backend": "facebook_ssr_top_comments"}
+        if not items and target:
+            total = facebook_comment_total_if_empty(blocks, target)
+            if total == 0:
+                meta["public_comments_empty"] = True
+            elif total:
+                meta["public_comment_total"] = total
+        return items, {"count": len(items)}, meta
 
     if action == "profile":
         description = (metas.get("og:description") or "") + " " + (metas.get("description") or "")
@@ -2338,8 +2543,9 @@ def facebook_ssr(
     # Single post via SSR + optional plugins/post.php clean text fallback & yt-dlp HD video
     if target and facebook_id(metas.get("og:url")) not in {None, target}:
         raise PublicSourceError("public_identity_mismatch", "Facebook returned a different post.")
-    msg_dicts = [d for d in scoped if isinstance(d.get("message"), dict)
-                 and visible_body(d["message"].get("text")) and d.get("__typename") in {None, "Story"}]
+    msg_dicts = list(facebook_nodes(blocks, target, own_messages=True))
+    if len({clean_text(d["message"]["text"]) for d in msg_dicts}) > 1:
+        raise PublicSourceError("public_identity_mismatch", "Conflicting messages for the same Facebook post.")
     text = clean_text(msg_dicts[0]["message"]["text"]) if msg_dicts else clean_text(metas.get("og:description"))
     story = msg_dicts[0] if msg_dicts else {}
     reactions = (story.get("reaction_count") or {}).get("count")

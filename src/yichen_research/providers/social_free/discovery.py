@@ -21,6 +21,7 @@ from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
 from .catalog import SITE_QUERY_TEMPLATES, detect_platform_from_url, normalize_platform
 from .free_state import FreeState, free_state_path, retry_after
+from .quality import literal_post_text, without_links
 from .http_utils import HttpResponse, HttpTransport, default_http_transport
 
 T = TypeVar("T")
@@ -322,6 +323,13 @@ def _content_identity(url: str, platform: str) -> tuple:
         return (platform, channels_share_id(url))
     if platform == "xiaohongshu" and ("/discovery/item/" in path or "/explore/" in path):
         return (platform, path.split("/")[-1])
+    if platform == "instagram" and re.fullmatch(r"/(?:[\w.]+/)?(?:p|reel|tv)/[\w-]+", path):
+        return (platform, path.split("/")[-1])
+    if platform == "facebook":
+        from .quality import facebook_id
+        post_id = facebook_id(url)
+        if post_id:
+            return (platform, post_id)
     if platform == "threads" and "/post/" in path:
         return (platform, path.split("/post/")[1].split("/")[0])
     if platform == "x" and "/status/" in path:
@@ -632,7 +640,10 @@ def _term_position(text: str, term: str) -> int:
 def label_query_match(item: NormalizedItem, term: str) -> None:
     if term:
         matches = [name for name in ("title", "text", "author_name", "author_handle")
-                   if _term_position(getattr(item, name) or "", term) >= 0]
+                   if _term_position(without_links(getattr(item, name) or "") if name in {"title", "text"}
+                                     else (getattr(item, name) or ""), term) >= 0]
+        if item.platform == "x" and item.extra.get("content_scope") in {"body", "repost_original"}:
+            matches = ["text"] if literal_post_text(item.text or "", term) else []
         item.extra["query_match"] = "literal" if matches else "unverified"
         item.extra["match_fields"] = matches
 
@@ -644,6 +655,20 @@ def _snippet(value: Any, term: str) -> Optional[str]:
     pos = _term_position(text, term)
     start = min(max(0, pos - 110), len(text) - 498) if pos + len(term) > 499 else 0
     return ("…" if start else "") + text[start:start + 498] + ("…" if start + 498 < len(text) else "")
+
+
+def linkedin_name_hint(item: NormalizedItem, term: str) -> bool:
+    """Prefer an exact vanity slug, with optional middle initials, for a *subsequent* page read."""
+    tokens = term.strip().casefold().split()
+    if len(tokens) != 2 or not all(t.isalpha() for t in tokens):
+        return False
+    title = re.split(r" - | [|] | – ", item.title or "", 1)[0].casefold().split()
+    if not (2 <= len(title) <= 4 and [title[0], title[-1]] == tokens
+            and all(re.fullmatch(r"[a-z]\.?", t) for t in title[1:-1])):
+        return False
+    path = urllib.parse.urlsplit(item.canonical_url or "").path.rstrip("/")
+    slug = path.rsplit("/", 1)[-1].casefold().replace("-", "")
+    return slug == "".join(title).replace(".", "")
 
 
 def discover_platform_links(
@@ -741,7 +766,13 @@ def discover_platform_links(
                 metrics=metrics, approx_metrics=approx, missing_fields=missing,
             )
             if not (item.title or item.text or item.author_name):
-                continue
+                # A URL-only import is a pending read. No titles or text are inferred from its path.
+                if eng_name != "external" or set(row) != {"url"}:
+                    continue
+                from .handoff import _clean_url, bare_link_supported
+                if not bare_link_supported(plat, search_type) or _clean_url(url, plat, search_type) != url:
+                    continue
+                item.extra["_pending_read"] = True
             label_query_match(item, term)
             if identity not in by_identity or item.extra.get("query_match") == "literal":
                 by_identity[identity] = item
@@ -756,8 +787,10 @@ def discover_platform_links(
         if search_type in {"user", "account", "profile"} and plat in {"weibo", "linkedin"}:
             name = re.split(r"的微博| - | [|] | – ", item.title or "", 1)[0].strip().casefold()
             generic = urllib.parse.urlsplit(item.canonical_url or "").path.startswith("/u/")
+            if plat == "linkedin":
+                return not linkedin_name_hint(item, term), unmatched, name != term.casefold()
             return unmatched, name != term.casefold(), generic
-        return (unmatched,)
+        return (unmatched, bool(item.extra.get("_pending_read")))
 
     matched_items = sorted(by_identity.values(), key=rank)
     if not matched_items and errors:

@@ -6,8 +6,7 @@ Routing ladder (``tier="auto"``, default):
 2. Tier-2 Official Free BYOK (``social_official``): Tried next when Tier-1 cannot cover
    the request natively (or fails) AND an official free key/CLI is configured (subject to platform quotas and permissions).
 3. Tier-3 Paid Batch Acceleration (``social_sba`` via ``SOCIALBATCH_API_KEY``): Used ONLY
-   for remaining unresolved targets when ``SOCIALBATCH_API_KEY`` is configured (or when
-   ``--tier sba`` is explicitly requested for direct bulk acceleration).
+   with a key and an approved positive budget on the built-in network path.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ...core.interface import (
+    CHARGE_FIELDS,
     NormalizedItem,
     ProviderCapabilities,
     QuoteResult,
@@ -38,8 +38,9 @@ from ..social_sba.adapter import SocialBatchProvider
 # A narrower public query or an indeterminate response must never introduce a
 # new paid retry. Configured official readers can still recover the same object.
 _NO_AUTO_CHARGE = frozenset({
-    "empty_result", "unsupported_filter", "public_search_limited", "public_search_unavailable",
+    "empty_result", "public_comments_empty", "unsupported_filter", "public_search_limited", "public_search_unavailable",
     "public_quota_exhausted", "public_login_required", "public_identity_mismatch", "public_index_disabled", "public_timeout",
+    "public_profile_not_found",
     "public_parse_failed", "share_unavailable", "invalid_target", "public_access_required", "public_read_limited",
 })
 
@@ -109,7 +110,12 @@ class TieredSocialProvider(ResearchProvider):
 
         default_platform = normalize_platform(options.get("platform"))
         search_type = str(options.get("search_type", "content")).lower()
-        sba_ready = self.sba.client.has_api_key
+        identity = None
+        sba_ready = self.sba.client.has_api_key and self.sba.budget_allowed(options)
+        if sba_ready:
+            identity, pending = self.sba.auto_receipt("search", queries, options)
+            if pending is not None:
+                return self._merge_envelopes("search", [("paid", pending)])
 
         local_qs: List[Any] = []
         free_qs: List[Any] = []
@@ -229,7 +235,7 @@ class TieredSocialProvider(ResearchProvider):
             envelopes.append(("official", o_env))
 
         if sba_qs:
-            envelopes.append(("paid", self._safe_sba_call("search", sba_qs, options)))
+            envelopes.append(("paid", self._safe_sba_call("search", sba_qs, dict(options, _auto_receipt=identity))))
 
         if fallback_free_qs:
             envelopes.append(("free", self.free.search(fallback_free_qs, **options)))
@@ -262,7 +268,12 @@ class TieredSocialProvider(ResearchProvider):
             return self.free.fetch("hot", targets, **options)
 
         default_platform = normalize_platform(options.get("platform"))
-        sba_ready = self.sba.client.has_api_key
+        identity = None
+        sba_ready = self.sba.client.has_api_key and self.sba.budget_allowed(options)
+        if sba_ready:
+            identity, pending = self.sba.auto_receipt(act, targets, options)
+            if pending is not None:
+                return self._merge_envelopes(act, [("paid", pending)])
 
         local_t: List[str] = []
         free_t: List[str] = []
@@ -346,9 +357,14 @@ class TieredSocialProvider(ResearchProvider):
                     if supplement.items and supplement.items[0].transcript:
                         item.transcript = supplement.items[0].transcript
                         item.extra["transcript_source"] = "official"
-                if all(it.transcript for it in f_env.items):
-                    f_env.coverage["warnings"] = [w for w in f_env.coverage.get("warnings", [])
-                                                   if w != "transcript_unavailable"]
+                        if item.extra.get("content_scope") == "title":
+                            item.extra.pop("content_scope")
+                if f_env.items and all(it.transcript for it in f_env.items):
+                    resolved = {"transcript_unavailable"}
+                    if not f_env.errors and all(it.platform == "douyin" and
+                            it.extra.get("transcript_source") == "official" for it in f_env.items):
+                        resolved.update({"title_only", "metadata_only"})
+                    f_env.coverage["warnings"] = [w for w in f_env.coverage.get("warnings", []) if w not in resolved]
             if f_env.errors:
                 rem_f_errs: List[Dict[str, Any]] = []
                 for err in f_env.errors:
@@ -387,7 +403,7 @@ class TieredSocialProvider(ResearchProvider):
             envelopes.append(("official", o_env))
 
         if sba_t:
-            envelopes.append(("paid", self._safe_sba_call(action, sba_t, options)))
+            envelopes.append(("paid", self._safe_sba_call(action, sba_t, dict(options, _auto_receipt=identity))))
 
         if fallback_free_t:
             envelopes.append(("free", self.free.fetch(action, fallback_free_t, **options)))
@@ -410,7 +426,7 @@ class TieredSocialProvider(ResearchProvider):
                     errs.append({"target": str(t), "code": code, "message": msg})
             rejected = code in {
                 "unsupported_filter", "action_unavailable", "invalid_quote", "budget_exceeded",
-                "budget_unknown", "tier_conflict", "missing_api_key", "preflight_failed",
+                "budget_unknown", "budget_required", "tier_conflict", "missing_api_key", "preflight_failed",
             }
             return ResearchEnvelope(
                 provider_id=self.sba.provider_id,
@@ -435,6 +451,8 @@ class TieredSocialProvider(ResearchProvider):
         has_pending_settlement = False
         settlement_unknown = False
         charged_usd_sum = Decimal("0")
+        paid_usd_missing = False
+        charge_details: Dict[str, Any] = {}
         batch_id: Optional[str] = None
         has_pending_batch = False
         next_offset: Optional[int] = None
@@ -460,6 +478,10 @@ class TieredSocialProvider(ResearchProvider):
                     settlement_unknown = True
                 c = env.billing.get("charged_credits")
                 u = env.billing.get("charged_usd")
+                if label == "paid":
+                    # Each routed request has at most one paid submission.
+                    charge_details = {k: env.billing[k] for k in CHARGE_FIELDS if k in env.billing}
+                    paid_usd_missing = type(u) not in (int, float)
                 if isinstance(c, (int, float)) and not isinstance(c, bool):
                     charged_credits_sum += Decimal(str(c))
                     has_numeric_credits = True
@@ -479,7 +501,7 @@ class TieredSocialProvider(ResearchProvider):
             final_credits = float(charged_credits_sum.normalize())
 
         final_usd: Optional[float]
-        if final_credits is None:
+        if final_credits is None or paid_usd_missing:
             final_usd = None
         elif charged_usd_sum == 0:
             final_usd = 0.0
@@ -512,6 +534,7 @@ class TieredSocialProvider(ResearchProvider):
             "charged_credits": final_credits,
             "charged_usd": final_usd,
             "failed_items_cost_credits": 0,
+            **charge_details,
         }
         if settlement_unknown:
             merged_billing["settlement_unknown"] = True

@@ -42,6 +42,11 @@ class PublicHandoffTests(unittest.TestCase):
                           ["--tier","free","search","--query","linkedin:job","--location","NY","--plan"],
                           ["--tier","free","search","--query","reddit:word","--query","x:word","--plan"],
                           ["--tier","free","search","--query","x:word","--cache-hours","169"],
+                          ["--tier","free","search","--query","x:word","--recheck-cache"],
+                          ["--tier","auto","search","--query","x:word","--recheck-cache","--cache-hours","2"],
+                          ["--tier","free","search","--query","x:word","--recheck-cache","--cache-hours","2","--read-limit","0"],
+                          ["--tier","free","search","--query","weibo:word","--recheck-cache","--cache-hours","1"],
+                          ["--tier","free","search","--query","x:abc","--query","reddit:abc","--recheck-cache","--cache-hours","1"],
                           ["--tier","free","search","--query","x:word","--candidates","-","--cache-hours","1"],
                           ["--tier","free","search","--query","x:word","--within","post:x:2","--plan"],
                           ["--tier","free","collection","youtube:@user","--plan"]):

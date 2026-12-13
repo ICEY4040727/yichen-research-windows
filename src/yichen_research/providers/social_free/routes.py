@@ -15,7 +15,7 @@ from .recovery import Result
 
 
 SOURCES = (
-    "apizero", "apizero-archive", "arctic-id", "bili-basic", "bili-suggest", "carryfeed",
+    "aihot", "apizero", "apizero-archive", "arctic-id", "bili-basic", "bili-suggest", "carryfeed",
     "douyin-player", "ego", "fediverse", "fx", "fx-zh", "linkedin-embed", "oembed", "pullpush", "pullpush-id",
     "tikwm-topic", "uapi", "uapi-live", "wikidata", "xxapi", "ytdlp",
 )
@@ -100,6 +100,8 @@ def routes(platform: str, action: str, target: str, options: dict, transport: Ht
             paths.append(Route("carryfeed", lambda: discussion.carryfeed(target, action, limit, include, transport)))
         elif platform == "x" and action == "profile":
             paths.append(Route("fx", lambda: x_sources.read(target, action, transport)))
+            if not source:
+                paths.append(Route("fx-media", lambda: x_sources.media_author(target, transport), "fx"))
         elif platform == "x" and action == "collection" and target.startswith("media/"):
             paths.append(Route("fx-media", lambda: x_sources.media(target, limit, transport), "fx"))
         elif platform == "reddit" and action == "collection":
@@ -125,11 +127,14 @@ def routes(platform: str, action: str, target: str, options: dict, transport: Ht
             paths.append(Route("fediverse", lambda: discussion.federated(target, action, limit, transport)))
     if source == "ego" or options.get("browser_read"):
         if action == "post" and visible.supported(platform, target):
-            paths.append(Route("ego", lambda: visible.read(platform, target, runner), platform + "_visible"))
-        if action == "profile" and platform == "zhihu":
-            url = visible.profile_url(target)
+            speech = bool(platform == "douyin" and options.get("browser_read") and options.get("include_transcript")
+                          and not source)
+            paths.append(Route("ego", lambda: visible.read(platform, target, runner, transcribe=speech),
+                               platform + "_visible"))
+        if action == "profile" and platform in {"zhihu", "douyin"}:
+            url = visible.profile_url(target, platform)
             if url:
-                paths.append(Route("ego", lambda: visible.read(platform, url, runner, profile=True), "zhihu_visible"))
+                paths.append(Route("ego", lambda: visible.read(platform, url, runner, profile=True), platform + "_visible"))
     if source:
         paths = [r for r in paths if r.name == source]
         if not paths:

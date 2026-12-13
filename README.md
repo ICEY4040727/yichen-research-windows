@@ -17,6 +17,21 @@ python3 -IB scripts/package_skill.py work/build-1/yichen-research
 python3 -IB work/build-1/yichen-research/scripts/run.py --version
 ```
 
+## Batch research recipes
+
+SocialBatchAPI is the MCP data service for yichen-research. Start with the [TikTok comments recipe](skills/yichen-research/recipes/tiktok-comments.md). Put one full public video URL per line. The offline plan separates the first three distinct videos from the remaining links. Already have a detailed CSV? Analyze it directly. Neither command needs a key or network access.
+
+```sh
+yichen-research tiktok-comments plan --links videos.txt
+yichen-research tiktok-comments analyze comments.items.csv --evidence-csv evidence.csv
+```
+
+With permission for public reads, use `trial --confirm-public` to sample the first three. Once the user approves sharing links, prefer the host's authorized SocialBatchAPI MCP tool `batch_quote`. Check the remaining group's result offline with `quote --part remaining --mcp-result quote.json`. Without a host quote, `quote --part remaining` goes directly to keyless `POST /v1/quote`. Add `--mcp` only with permission to use the runtime `SOCIALBATCH_API_KEY`.
+
+Prefer having the user review costs, run the batch and export detailed CSV in the console. Never merge rows on blank `comment_id` values. A unique `reference` suffices for anonymous evidence. Otherwise use the source file and row or the video URL, date and full text to deduplicate. Local analysis returns sample counts, gaps, citations and an AI prompt. It calls no model.
+
+Other bilingual recipes cover [agency reports](skills/yichen-research/recipes/agency-weekly.md), [Xiaohongshu notes](skills/yichen-research/recipes/xiaohongshu.md), [creator shortlists](skills/yichen-research/recipes/creator-review.md) and [brand feedback](skills/yichen-research/recipes/brand-feedback.md).
+
 ## Check access
 
 The [16-platform guide](skills/yichen-research/references/access-guide.md) lists public sources, limited operations, required tools, official credentials and sample queries for each platform. The guide is in Chinese. The same data is available in JSON.
@@ -49,12 +64,15 @@ WeChat Channels exposes share metadata. To retrieve a Kuaishou author card, use 
 `matrix` separates native, limited, official and paid coverage. `doctor` inspects configuration offline. A live check tests one public operation per platform, configured official channels and paid account access, restricted to the selected tier. Douyin's check reads login status only.
 
 - Choose `--tier free` to use public sources. Keyword discovery can send queries to external search providers. Public body reads default to two candidates per query, configurable via `--read-limit 0` through `10`. Label snippets, previews and archived summaries. `comments --include-replies` shares the Bilibili, YouTube or TikTok item limit between replies and top-level comments.
+- For TikTok comments, supply a numeric post ID or a full video or photo link. An explicit post or thread mismatch returns `public_identity_mismatch`. Only accepted comments take up the result limit. Missing identifiers prevent independent verification.
 - Choose `--tier official` for permitted API or CLI access. See [.env.example](.env.example). Platform approvals and quotas apply. Meta ad search uses `--search-type ads` and an appropriate `--region`.
 - Try `yichen-research --tier official hot threads --region US --limit 2` for Threads trends. The CLI accepts BR, JP, TW, US (default) and VN. Verify regional availability with the current token. Live diagnostics report trends, keyword search and @threads profile lookup separately under `threads_api.operations`. Only the diagnostic tries AI if technology returns no matches. Until approved, search can be limited to the user's posts and profile lookup to selected Meta accounts.
 - With `ZHIHU_OPEN_TOKEN` injected, test the direct API with `yichen-research --tier official search --query 'zhihu:人工智能' --limit 2`. It checks the [daily free allowance](https://developer.zhihu.com/docs?key=quota) before each search and counts requests within the batch. Missing or exhausted allowance blocks that search and its automatic paid fallback. Other clients share this allowance and counters may lag. A separate Zhihu CLI manages its own usage.
 - Choose `--tier local` to keep a query with the configured local adapters. Use `collection wechat:archive` for exported articles. `YICHEN_WECHAT_ARCHIVE` accepts an export directory, batch index or JSONL file. Local bridges are excluded from automatic routing by default. Use explicit local mode for private queries.
 
-## Additional free sources in 0.6.0
+## Additional free sources in 0.6.1
+
+The [December 13 reliability review (Chinese)](docs/free-sources-2026-12-13.md) covers quota limits, intermittent failures and missing content. See the [request counts by source](docs/free-sources-2026-12-13.csv) for the underlying observations.
 
 The 16 social platforms expose 82 free operations plus 16 previews that reuse post readers. Availability varies with the input, region and upstream quotas. Run `setup PLATFORM --format markdown` to see the prerequisites and source names. The [access guide](skills/yichen-research/references/access-guide.md) is generated from the same data.
 
@@ -67,6 +85,31 @@ yichen-research --tier free collection reddit:r/python/rules --explain
 
 Use `--free-source NAME` to test one route. A route can require multiple calls to verify an identity. Third parties may receive public identifiers, links or search terms. `--free-source apizero-archive` explicitly submits a clean public WeChat article link to an archival service. Automatic recovery never requests archival. `--browser-read` and `--free-source ego` opt into a separate browser context for supported public pages. Anonymous reads do not open it by default. Stop on a challenge or login prompt.
 
+### What automatic recovery can return
+
+An ordinary search may send public keywords and parameter-free Zhihu article, RedNote or Douyin note URLs to Exa. Check the URL and text of each `exa-page` result. With at least two reads, Douyin keyword searches can find a separate matching note. A direct video lookup keeps its original target. Use `--read-limit 0` to skip enrichment or `--no-primary-index` to disable this index route.
+
+X may use a matching account's media feed and public status IDs, checking the author and post text. That sample covers one account. LinkedIn can verify the name and Person URL on a profile. Disambiguate namesakes with an independent source. When Facebook reports a positive total with no visible comments, `public_comment_count_only` preserves the gap. Use `--explain` to inspect `reported_total`. The reader reports `public_comments_empty` only for an explicitly empty public list on the requested story.
+
+For one public X keyword, [AIHOT](https://aihot.news/) can suggest posts linked from AI news in the last seven days. This is off by default. Personal noncommercial, nonprofit public-interest and internal organizational use are free. External commercial products, client deliverables, public redistribution and other restricted uses need [prior written permission](https://aihot.news/terms).
+
+```bash
+yichen-research --tier free search --query x:OpenAI --allow-aihot --read-limit 3 --explain
+yichen-research --tier free search --query x:OpenAI --free-source aihot --read-limit 2 --explain
+```
+
+The first command falls back only when other searches find no match and read slots remain. The second selects this route directly. AIHOT receives the keyword and returns one page of up to 30 pointers. Only X posts with matching URLs, authors, IDs and literal body text verified via FxTwitter qualify. Failed reads also consume slots. Preserve the post URL, `extra.reference_source` and usage restrictions. Incompatible with `--no-index`, browsing, imports, history and scoped reads. Do not poll. Observe [cache intervals and rate limits](https://aihot.news/openapi-v1.json) on repeat queries.
+
+Instagram can search recent posts from a public account matching the query. If general indexes miss, Threads can send eligible keywords to Algolia's Hacker News search. It verifies the original author, post ID and text on Threads. Both paths cover samples only. YouTube collection reads verify the channel and item ownership. A temporary feed failure can yield public videos from the same channel's Videos tab, labeled `channel_videos_only`.
+
+When authorized, add `--browser-read` to read visible Zhihu or Douyin profile data or verify a public Douyin player. On macOS with Swift developer tools, local Vision may sample part of the visible video in memory. Repeated on-screen text and timestamps appear in `extra.frame_text` and may contain OCR errors or omissions. No images or audio are saved. Do not cite samples as a transcript.
+
+### Optional local speech
+
+For an authorized public Douyin video, use `yichen-research --tier free posts "https://www.douyin.com/video/VIDEO_ID" --browser-read --include-transcript --explain`. Replace VIDEO_ID first. Both options are required. Each eligible video supplied to posts or preview can start a local recognition pass. The post description, when verified separately, stays in the text field. A public player with one uninterrupted 3–60 second Mandarin audio track can yield a machine transcript. Check the original for gaps and errors. The transcript does not establish authorship or the contents of any platform captions.
+
+On Apple silicon, install ego-flow, ego-browser and ffmpeg. Provision a trusted, owner-controlled `~/.local/share/yichen-research/local-whisper/` directory or a link to it. It must contain `env/bin/python` with [mlx-whisper](https://pypi.org/project/mlx-whisper/) (tested with 0.4.3) and a sibling `whisper-large-v3-turbo/` with the local [configuration and weights](https://huggingface.co/mlx-community/whisper-large-v3-turbo/tree/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb). Recognition uses memory buffers and local weights. No model download or cloud recognition is attempted. A changed player, access check, interruption or weak speech evidence stops the transcript path.
+
 ## Recover from a public source outage
 
 Use `--tier free --explain` for route outcomes, counts and remaining cooldowns. The CLI can fall back to Reddit feeds, verified Weibo photo posts, matching Kuaishou captions and exact TikTok hashtags. Check each item's scope. Related trends, suggestions and embedded Channels cards are leads and do not contribute to the result count.
@@ -78,10 +121,11 @@ yichen-research --tier free search --query 'youtube:calculus' --within profile:y
 yichen-research --tier free search --query 'reddit:machine learning' --plan
 ```
 
-- `--no-primary-index` skips Exa and You.com, retaining [keyless AnySearch](https://www.anysearch.com/docs/usage-and-rate-limits) as a reserve. The CLI never sends an account key to the reserve. HTTP 402 pauses it until reset. `--no-index` disables all three indexes. Public platform endpoints and RSS readers may still receive the query.
+- `--no-primary-index` skips Exa and You.com, retaining [keyless AnySearch](https://www.anysearch.com/docs/usage-and-rate-limits) as a reserve. The CLI never sends an account key to the reserve. HTTP 402 pauses it until reset. `--no-index` disables all three indexes, Wikidata and Algolia's Hacker News search. It also blocks both AIHOT options. Public platform endpoints and RSS readers may still receive the query.
 - Use up to three `--within` targets to match locally against public posts, profiles or collections. For Channels, use `--within article:URL` to check embedded cards. For a host search, fill the plan's `input.results` and supply the `input` object to `--candidates FILE` or `--candidates -`. Use `--read-limit 0` for offline imports. See the [schema and privacy rules](skills/yichen-research/references/agent-data-spec.md#public-recovery).
 - LinkedIn defaults to jobs. For public posts and articles use `yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --read-limit 1 --explain`. Keep the same mode for plans and imports. Location filters apply to jobs only.
 - Bilibili and YouTube candidate reads check the returned video ID. A `video_description` is the public description. Use a direct post read with `--include-transcript` for available captions. X reposts that resolve to the original keep the repost in `source_post_url` and attribute metrics to the original.
+- For X, Instagram, Facebook and Threads content or Weibo and LinkedIn user searches, candidates can contain just a `url`. Allow a positive read budget to verify the body or profile. The same six searches support `--cache-hours 6 --recheck-cache --read-limit 2`. On an outage, the reader uses the remaining budget to verify previously saved links. `rechecked_public_links` covers only the sample verified now. The original `cached_at` remains unchanged.
 - Free reads skip the current directory's `.env`. Cross-process rate limits use Retry-After when available or a default of 15 minutes. Set `YICHEN_RESEARCH_STATE_DIR` in the process environment to relocate `~/.cache/yichen-research/free-v1/` under that directory. Link history is off by default. Opt in with `--cache-hours 6` on both the successful and failed request. The range is 1–168 hours. A `historical_link` always needs fresh verification.
 
 ## Meta Ad Library
@@ -92,7 +136,7 @@ The API requires identity and location confirmation. One enrollment flow checked
 
 ## Billing and recovery
 
-Default `--tier auto` tries matching public and official providers. When `SOCIALBATCH_API_KEY` is present, unresolved targets can incur charges. Run in a trusted directory. Prefer injecting secrets through a credential manager. A working-directory `.env` fills missing variables.
+Default `--tier auto` tries matching public and official providers. The CLI requires both `SOCIALBATCH_API_KEY` and a positive, approved `--max-credits` before submitting paid work in `auto` or `sba`. The TikTok recipe also requires the selected quote's `--confirm` code for paid `fetch`. Run in a trusted directory. Inject secrets through a credential manager. Ordinary commands can read a working-directory `.env`. The TikTok recipe skips that file.
 
 The following checks read [SocialBatchAPI](https://socialbatchapi.com/pricing) status or send the targets for pricing without submitting work.
 
@@ -103,9 +147,10 @@ yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --in
 ```
 
 1. Check invalid inputs, estimates, reservations and transcription terms. Speech recognition may be charged by the minute. A free-account upper bound applies only to that provider account class. Use the returned quote for the requested page size.
-2. Only with approval for five credits, for example, run `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait`. Before submission the CLI checks availability and price. The optional per-call ceiling rejects an unbounded estimate. The service settles actual charges.
+2. Only with approval for five credits, for example, run `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait`. Before submission the CLI checks availability and price. The required local ceiling rejects an unbounded estimate. The service settles actual charges.
 3. Save partial results, including any free items in a mixed request. Resume with `batch <id> --wait` or `batch <id> --offset <next_offset>` for a completed batch. Count batch-level charges once across reads.
-4. The CLI journals unresolved fingerprints, operation IDs and batch IDs under `.research-state/` or `YICHEN_RESEARCH_STATE_DIR`. Use the same directory, account and arguments including the idempotency key to resume known pending work. Reconcile unconfirmed submissions without a batch ID before retrying. A fresh request after settlement can start another billable job.
-5. Inspect `status`, `warnings`, `errors` and `extra.content_scope`. Treat `pending` and `unknown` as unsettled. Save JSON when using `aggregate` for analysis.
+4. The CLI journals unresolved fingerprints, operation IDs and batch IDs under `.research-state/` or `YICHEN_RESEARCH_STATE_DIR`. Keep the same credentials, directory, inputs and idempotency key. A budgeted `auto` retry checks the original receipt before public coverage can change. It reads only the accepted paid batch. If its ID is missing, reconcile the account first.
+5. Read `charged_credits` as the original batch total and `new_charged_credits` as the cost added by this call. The service may return `Idempotent-Replayed` for the same key within 48 hours. A replay (`idempotent_replayed`) and an existing batch read (`batch_lookup`) add zero credits. A fresh submission after settlement can incur charges.
+6. Inspect `status`, `warnings`, `errors` and `extra.content_scope`. Treat `pending` and `unknown` as unsettled. Save JSON when using `aggregate` for analysis.
 
 [MIT License](LICENSE)

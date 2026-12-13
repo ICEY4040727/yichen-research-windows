@@ -22,7 +22,7 @@ from ...core.normalize import (
 )
 from ..social_free.catalog import normalize_platform, to_sba_platform
 from ..social_free.http_utils import redact_secrets, sanitize_public_target
-from .client import SocialBatchClient, SocialBatchError, TransportFn
+from .client import SocialBatchClient, SocialBatchError, TransportFn, _default_transport
 from .free_preview import preview_single_url
 from .receipts import ReceiptStore
 
@@ -41,6 +41,9 @@ class SocialBatchProvider(ResearchProvider):
         transport: Optional[TransportFn] = None,
     ) -> None:
         self.client = SocialBatchClient(api_key=api_key, base_url=base_url, transport=transport)
+        # A standalone protocol integration owns its policy only when it supplies
+        # both the transport and the credential. Never inherit this from the environment.
+        self._external_client = bool(api_key and transport and transport is not _default_transport)
         self._cached_caps: Optional[ProviderCapabilities] = None
         self.receipt_dir: Optional[Path] = None
 
@@ -118,6 +121,12 @@ class SocialBatchProvider(ResearchProvider):
             raw=raw,
         )
 
+    def budget_allowed(self, options: Dict[str, Any]) -> bool:
+        if self._external_client and "max_credits" not in options:
+            return True
+        limit = options.get("max_credits")
+        return type(limit) is int and limit > 0
+
     def _enforce_paid_allowed(self, options: Dict[str, Any]) -> None:
         tier = str(options.get("tier", "auto")).strip().lower()
         if tier in {"free", "official", "local"}:
@@ -126,6 +135,9 @@ class SocialBatchProvider(ResearchProvider):
                 status_code=400,
                 code="tier_conflict",
             )
+        if not self.budget_allowed(options):
+            raise SocialBatchError("Paid requests require an approved positive credit budget.",
+                                   code="budget_required")
 
     @staticmethod
     def _check_filters(action: str, options: Dict[str, Any]) -> None:
@@ -217,13 +229,11 @@ class SocialBatchProvider(ResearchProvider):
             return ReceiptStore(self.receipt_dir, self.client.api_key)
         return None
 
-    def _submit(self, action: str, targets: List[Any], options: Dict[str, Any]) -> ResearchEnvelope:
-        wait = bool(options.get("wait", True))
-        poll = bool(options.get("poll", wait))
-        submit = {"post": self.client.posts, "profile": self.client.profiles,
-                  "comments": self.client.comments, "search": self.client.search}[action]
+    @staticmethod
+    def _submission_params(action: str, options: Dict[str, Any]) -> Dict[str, Any]:
         params: Dict[str, Any] = {
-            "fields": options.get("fields"), "wait": wait, "timeout": int(options.get("timeout", 55)),
+            "fields": options.get("fields"), "wait": bool(options.get("wait", True)),
+            "timeout": int(options.get("timeout", 55)),
             "idempotency_key": options.get("idempotency_key"),
         }
         if action == "post":
@@ -234,11 +244,53 @@ class SocialBatchProvider(ResearchProvider):
                 params["include_posts"] = bool(options.get("include_posts", True))
             else:
                 params["sort"] = options.get("sort", "relevance" if action == "search" else "popular")
+        return params
+
+    def auto_receipt(
+        self, action: str, targets: List[Any], options: Dict[str, Any],
+    ) -> Tuple[Optional[str], Optional[ResearchEnvelope]]:
+        """Look up the complete request before the set of free failures can change."""
+        store = self._receipts()
+        action = {"posts": "post", "profiles": "profile", "comment": "comments"}.get(action, action)
+        if not store or action not in {"post", "profile", "comments", "search"}:
+            return None, None
+        try:
+            self._check_filters(action, options)
+        except SocialBatchError:
+            return None, None  # Unsupported paid filters stay on the original public route.
+        original = targets
+        if action == "profile":
+            original = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
+        elif action == "search":
+            try:
+                original = _coerce_search_queries(targets, default_platform=options.get("platform"))
+            except ValueError:
+                # A mixed input can contain invalid entries, handled separately by the router.
+                original = [options.get("platform"), targets]
+        identity = store.fingerprint(action, original, self._submission_params(action, options))
+        active = store.lookup(identity)
+        if not active:
+            return identity, None
+        if not active[1]:
+            return identity, self._unconfirmed(action)
+        wait = bool(options.get("poll", options.get("wait", True)))
+        env = self.fetch_batch(active[1], action_hint=action, wait=wait)
+        if str(env.coverage.get("total_targets")) != str(len(targets)):
+            env.coverage.setdefault("warnings", []).append("resumed_paid_batch")
+            if env.status == "completed":
+                env.status = "partial"
+        return identity, env
+
+    def _submit(self, action: str, targets: List[Any], options: Dict[str, Any]) -> ResearchEnvelope:
+        params = self._submission_params(action, options)
+        poll = bool(options.get("poll", params["wait"]))
+        submit = {"post": self.client.posts, "profile": self.client.profiles,
+                  "comments": self.client.comments, "search": self.client.search}[action]
 
         store = self._receipts()
         operation = None
         if store:
-            operation, known, created = store.reserve(action, targets, params)
+            operation, known, created = store.reserve(action, targets, params, original=options.get("_auto_receipt"))
             if known:
                 return self.fetch_batch(known, action_hint=action, wait=poll)
             if not created:
@@ -265,9 +317,12 @@ class SocialBatchProvider(ResearchProvider):
                 raise
             return self._unconfirmed(action)
 
+        replayed = payload.pop("_idempotent_replayed", False)
         bid = _extract_batch_id(payload)
         if not bid and (status_code == 202 or not payload.get("items") and not payload.get("result")):
             return self._unconfirmed(action)
+        if status_code == 202 and bid and payload.get("items") is None:
+            payload["items"] = []
         saved = True
         if store and bid:
             try:
@@ -277,6 +332,15 @@ class SocialBatchProvider(ResearchProvider):
         if not isinstance(payload.get("batch", {}), dict) or not isinstance(payload.get("items", []), list):
             payload = {"batch_id": bid, "_poll_interrupted": "Invalid response after submission."}
         result = self._read_result(action, payload, status_code, poll, options, store, operation)
+        # Keep the server's batch totals intact. Only a settled fresh POST can add charges.
+        billing = result.billing
+        if replayed:
+            billing.update(idempotent_replayed=True, new_charged_credits=0, new_charged_usd=0)
+        elif not billing.get("settlement_unknown") and not billing.get("settlement_pending"):
+            billing["idempotent_replayed"] = False
+            for field in ("charged_credits", "charged_usd"):
+                if type(billing.get(field)) in (int, float):
+                    billing["new_" + field] = billing[field]
         if not saved:
             result.coverage.setdefault("warnings", []).append("receipt_write_failed")
         return result
@@ -312,7 +376,7 @@ class SocialBatchProvider(ResearchProvider):
         if (store and env.status not in {"queued", "processing"} and not env.billing.get("settlement_unknown")
                 and env.coverage.get("next_offset") is None and not env.billing.get("settlement_pending")):
             try:
-                store.resolve(operation=operation, batch_id=bid)
+                store.on_delivery(operation=operation, batch_id=bid)
             except (OSError, sqlite3.Error):
                 env.coverage.setdefault("warnings", []).append("receipt_cleanup_failed")
         return env
@@ -332,7 +396,9 @@ class SocialBatchProvider(ResearchProvider):
                 )
             payload = {"_poll_interrupted": redact_secrets(exc)}
         payload["batch_id"] = batch_id
-        return self._read_result(action_hint, payload, 200, wait, {}, self._receipts(), offset=offset)
+        result = self._read_result(action_hint, payload, 200, wait, {}, self._receipts(), offset=offset)
+        result.billing.update(batch_lookup=True, new_charged_credits=0, new_charged_usd=0)
+        return result
 
     def _to_envelope(self, action: str, payload: Dict[str, Any], status_code: int) -> ResearchEnvelope:
         batch = payload.get("batch") or {}
@@ -488,7 +554,7 @@ class SocialBatchProvider(ResearchProvider):
                 if not isinstance(comm, dict):
                     continue
                 author = comm.get("author") if isinstance(comm.get("author"), dict) else {}
-                stats = comm.get("stats") if isinstance(comm.get("stats"), dict) else comm
+                stats = {**comm, **comm["stats"]} if isinstance(comm.get("stats"), dict) else comm
                 metrics, approx, missing = extract_metrics(stats)
                 out.append(
                     NormalizedItem(

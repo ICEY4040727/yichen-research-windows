@@ -40,8 +40,8 @@ _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 # Supplemental services are exact-host only. They must not broaden the
 # general-purpose redirect or media allowlist to other subdomains.
 _PUBLIC_SOURCE_HOSTS = {
-    "redlib.hbubli.cc", "api.anysearch.com", "uapis.cn", "v1.apizero.cn", "api.carryfeed.com",
-    "v2.xxapi.cn", "api.pullpush.io", "www.wikidata.org", "getdaytrends.com",
+    "aihot.news", "redlib.hbubli.cc", "api.anysearch.com", "uapis.cn", "v1.apizero.cn", "api.carryfeed.com",
+    "v2.xxapi.cn", "api.pullpush.io", "www.wikidata.org", "getdaytrends.com", "hn.algolia.com",
 }
 
 # Strict outbound domain allowlist for public platforms, official APIs, CDNs, and discovery endpoints.
@@ -321,14 +321,12 @@ def default_http_transport(
 
 def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str, str]:
     """Run a bounded subprocess with array argv (never shell=True)."""
-    # These credentials belong to the API adapters, not the external media or local tools.
-    adapter_keys = {
-        "SOCIALBATCH_API_KEY", "THREADS_ACCESS_TOKEN", "YOUTUBE_API_KEY", "REDDIT_CLIENT_ID",
-        "REDDIT_CLIENT_SECRET", "META_GRAPH_ACCESS_TOKEN", "META_IG_USER_ID", "ZHIHU_OPEN_TOKEN",
-    }
+    # Public media and browser helpers never need the parent process's provider credentials.
+    allowed = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP",
+               "SSL_CERT_FILE", "SSL_CERT_DIR")
     proc = subprocess.run(
         argv,
-        env={k: v for k, v in os.environ.items() if k not in adapter_keys},
+        env={k: os.environ[k] for k in allowed if k in os.environ},
         capture_output=True,
         text=True,
         timeout=timeout,
