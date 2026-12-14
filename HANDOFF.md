@@ -1,9 +1,9 @@
-# yichen-research-skill 0.7.1 · 2026-12-14 · quote --intent 走免费规划，付费 profiles 显式选择范围，运行 python3 -IB scripts/test_offline.py
+# yichen-research-skill 0.8.0 · 2026-12-14 · 评论分析各平台通用，账号补查须写明范围 · 运行 python3 -IB scripts/test_offline.py
 - 0.7.0 增加 plan、run-plan、plan-status。公众号纯目录每次最多 30 篇，预留 260 积分。0.6.4 的 quote、posts 和 profiles 支持 --products content,metrics,comments。账号按篇选购 4–100 篇，包含目录和翻页。保留 0.6.3 的 --history-only 按页查目录和 --cursor 续页。提交前用相同选项免费估价。复查用 python3 -IB scripts/test_offline.py。
 - 安装见 README.zh-CN.md。可直接用 npx skills add mcncarl/yichen-research-skill。改根目录 src/ 或 LICENSE 后运行 python3 -IB scripts/package_skill.py --sync-skill，再用 --check 检查并一并提交 skills/yichen-research 内的副本。平台见 skills/yichen-research/references/access-guide.md。matrix 列 16 个社媒的 82 项独立免费操作和 16 项复用详情的预览。
 - 0.6.2 在公开任务结束时按需提醒一次。--review-gaps 本地分流，获准分享后 --quote-gaps 仅询缺项，批准正数预算后 --fill-gaps，已结算再 merge-gaps。见 skills/yichen-research/references/agent-data-spec.md#gap-review。
-- SocialBatchAPI 只走 REST，已移除其 MCP 调用及导入参数。保留 Exa 和 You.com 免费索引。TikTok 批量评论单独按 skills/yichen-research/recipes/tiktok-comments.md 处理。网址、条件、报价变化须复核，试用积分按账户实际到账，不能假设能锁定赠额。
-- --tier free 跳过工作目录 .env。auto 或 sba 可能计费，提交须明确同意及正数 --max-credits。tiktok-comments fetch 另需 --confirm。预算只做本地预检，不保证服务端锁价。 付费请求重跑先查原任务。缺批次编号先对账，原批费用与新增费用分列。本轮授权仅一次验收，后续付费须另获同意。
+- SocialBatchAPI 只走 REST，已移除其 MCP 调用及导入参数。保留 Exa 和 You.com 免费索引。0.8.0 去掉 tiktok-comments 命令。评论在各平台统一用 --tier free comments 试读，plan 和 run-plan 批量，analyze-comments 离线分析 16 平台的 csv_items 和保存的 plan-status 结果，模板仍在 skills/yichen-research/recipes/tiktok-comments.md。网址、条件、报价变化须复核，试用积分按账户实际到账，不能假设能锁定赠额。
+- --tier free 跳过工作目录 .env。auto 或 sba 可能计费，提交须明确同意及正数 --max-credits。账号补查从 --review-gaps 起就要写 --no-posts 或 --with-posts，否则只列缺口不给 plan，公众号账号改走 plan。原始付费命令的预算只做本地预检，run-plan 由服务端核对上限。0.8.0 在 Python 3.9 和 3.12 各 562 项离线测试通过。已知问题：同一请求有两份补查确认码同时在途时，旧批次交付后重跑后一份仍可能重复提交。0.7.1 起就有，本版只修了顺序触发的情形（receipts.py 的 gap_alias 和 adopt）。下一版改为记录每笔付费的交付时间，凡在交付之前签发的确认一律查回该批次。在此之前，同一批目标一次只运行一个付费补查命令。另有未处理的备注：别名绑定后对同一批次用 --recover-batch 会误报冲突，自动回退只买了部分目标时整组确认可能绑到那一批，公众号只有 sn 的链接与完整链接算两个作品，带前导零的分集号和年份为 0000 的时间解析不准。 付费请求重跑先查原任务。缺批次编号先对账，原批费用与新增费用分列。本轮授权仅一次验收，后续付费须另获同意。
 - yichen-research setup 平台名 --format markdown 查看条件。--free-source 可手选 23 个来源。Monid 仅授权后加 --allow-monid 补搜，或 --free-source monid 直查，--explain 查看尝试顺序和冷却。自动路径不提交第三方归档。
 - --no-primary-index 停 Exa 和 You.com。--no-index 再停 AnySearch、Wikidata 与 Hacker News 的 Algolia 搜索。平台和 RSS 仍可联网。按共享冷却时间重试。
 - AIHOT 需显式启用，保留归因。免费限组织内部、个人非商业和公益非商业用途，客户交付、商业产品与再分发等先获书面授权。

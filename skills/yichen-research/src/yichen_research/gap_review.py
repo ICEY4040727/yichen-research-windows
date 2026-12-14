@@ -114,6 +114,8 @@ class Review:
                 self.params["include_posts"] = not args.no_posts
             else:
                 self.params["sort"] = args.sort
+        # Free lookups include posts by default at no cost. A purchase must name what it buys.
+        self.scope_chosen = self.action != "profile" or bool(args.no_posts or getattr(args, "with_posts", False))
         self.scope_issue = _scope_issue(args)
         self.counts = Counter(self._identity(key) for key in self.keys)
         self.rows = {}
@@ -127,12 +129,16 @@ class Review:
             return "https://www.youtube.com/watch?v=" + value
         return value
 
-    def blocked(self, key):
+    def blocked(self, key, lookup=False):
         plat, value = key
         if self.scope_issue or (plat == "linkedin" and self.action == "search"):
             return "different_scope"
         if self.action not in PLATFORM_FUNCTION_MATRIX.get(plat, {}).get("paid", []):
             return "unsupported"
+        if plat == "wechat" and self.action == "profile" and not lookup:
+            # Account details, the article directory and article products are priced separately.
+            # Reading back a batch bought by an earlier release buys nothing and stays possible.
+            return "plan_required"
         if not _public_value(self.action, plat, self.wire_value(plat, value)):
             return "check_public_input"
         if plat == "facebook" and self.action in {"post", "comments"}:
@@ -184,7 +190,7 @@ class Review:
         scope = digest([self.action, self.keys, self.params, positions])
         return "g1." + "-".join(map(str, positions)) + "." + scope
 
-    def selected(self, selector):
+    def selected(self, selector, lookup=False):
         selector, sep, subset = selector.partition("~")
         if not re.fullmatch(r"g1\.[1-9]\d{0,5}(?:-[1-9]\d{0,5}){0,99}\.[0-9a-f]{32}", selector, re.ASCII):
             raise ValueError("Invalid gap plan. Review the original public inputs again.")
@@ -202,7 +208,7 @@ class Review:
         targets = []
         for n in positions:
             key = self.keys[n - 1]
-            if self.blocked(key):
+            if self.blocked(key, lookup):
                 raise ValueError("This input requires a separate public scope review.")
             p, value = key
             if self.action == "search":
@@ -244,7 +250,12 @@ class Review:
             else:
                 candidates.append(row)
         out = {"candidates": candidates, "manual": manual, "submitted": False, "quoted": False}
-        if candidates and len(candidates) <= 100:
+        if candidates and not self.scope_chosen:
+            out["scope_required"] = True
+            out["notice"] = (f"还有 {len(candidates)} 个账号没查全。付费补查前先明确范围，再重新运行这条免费查询："
+                             "只要账号资料加 --no-posts，资料和作品都要加 --with-posts。"
+                             "只要标题等其他需求，改用 plan 按需求免费询价。本次未提交。")
+        elif candidates and len(candidates) <= 100:
             out["plan"] = self.selector([r["input"] for r in candidates])
             out["notice"] = (f"还有 {len(candidates)} 个目标可尝试用 SocialBatchAPI 按量付费补查，结果不保证。"
                              + _ELIGIBLE + "同意分享这些公开目标后可先免费询价，本次未提交。")
@@ -261,6 +272,9 @@ class Review:
             out["notice"] = (f"免费搜索返回 {sum(self.short.values())}/{len(self.short)*self.params['limit']} 条"
                              "（不足或相关性待核验）。可另选 SocialBatchAPI 付费批量扩展，不保证新增。"
                              "同意分享后先询价，确认积分上限后才提交。" + _ELIGIBLE)
+        if any(row.get("blocked_by") == "plan_required" for row in manual):
+            routed = "公众号账号请改用 plan 按需求免费询价：只要标题、要正文和要账号资料的价格不同。本次未提交。"
+            out["notice"] = out["notice"] + routed if candidates else routed
         if "SocialBatchAPI" in out["notice"]:
             out["pricing"] = PRICING
         env.coverage["follow_up"] = out

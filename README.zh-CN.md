@@ -55,7 +55,7 @@ Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。Y
 
 ## 免费结果与按需补查
 
-0.7.1 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.8.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -85,16 +85,17 @@ python3 -IB work/build-1/yichen-research/scripts/run.py --version
 
 ## 批量调研模板
 
-SocialBatchAPI 是 yichen-research 的可选 REST 数据服务。先用[批量分析 TikTok 评论](skills/yichen-research/recipes/tiktok-comments.md)整理公开长链接，每行一条。离线预览会把去重后的前 3 个视频和其余视频分开。已有逐条 CSV 就直接分析。两条命令都不联网，不读密钥。
+SocialBatchAPI 是 yichen-research 的可选 REST 数据服务。[TikTok 评论批量调研](skills/yichen-research/recipes/tiktok-comments.md)用的都是通用命令，换成其他平台的作品链接同样适用。先免费试读，需要批量时免费询价，拿到明细后离线分析。
 
 ```sh
-yichen-research tiktok-comments plan --links videos.txt
-yichen-research tiktok-comments analyze comments.items.csv --evidence-csv evidence.csv
+yichen-research --tier free comments "https://www.tiktok.com/@creator/video/7106594312292453670" --limit 20
+yichen-research plan --target "https://www.tiktok.com/@creator/video/7106594312292453670" --intent "每个视频取 20 条热门评论"
+yichen-research analyze-comments comments.items.csv --evidence-csv evidence.csv
 ```
 
-用户同意公开试读后，用 `trial --confirm-public` 取前三个视频的样本。获准分享链接后，用 `quote --part remaining` 直连免密钥 `POST /v1/quote`。
+`plan` 只询价，不建单。用户确认范围和积分上限后才用 `run-plan` 执行，上限由服务端核对。也可以由用户在控制台提交并导出逐条 CSV。
 
-优先由用户在控制台核价、执行并导出逐条 CSV。空 `comment_id` 不合并，匿名样本按唯一 `reference` 对照即可。缺少编号时按来源文件和行号，或视频链接、日期和完整正文去重。本地分析列出样本、缺口、引文出处和 AI 提示，不自动调用模型。
+`analyze-comments` 不联网，不读密钥，16 个平台的评论明细都能读，也能读保存下来的 `plan-status` 结果。空 `comment_id` 不合并，匿名样本按唯一 `reference` 对照即可。缺少编号时按来源文件和行号，或作品链接、日期和完整正文去重。它列出样本、缺口、引文出处和 AI 提示，不自动调用模型。
 
 另有[机构周报](skills/yichen-research/recipes/agency-weekly.md)、[小红书笔记](skills/yichen-research/recipes/xiaohongshu.md)、[达人筛选](skills/yichen-research/recipes/creator-review.md)和[品牌反馈](skills/yichen-research/recipes/brand-feedback.md)。五份模板都有中英文。
 
@@ -228,7 +229,7 @@ yichen-research quote --action profile --target wechat_mp:gh_example --history-o
 
 ## 费用和断点恢复
 
-默认 `--tier auto` 先查公开与官方来源。只有用户同意并给出正数 `--max-credits`，配置了 `SOCIALBATCH_API_KEY` 的 CLI 才能提交付费任务，`--tier sba` 同样适用。TikTok 模板的付费 `fetch` 还要求本组报价的 `--confirm`。请在可信目录运行，密钥只通过凭据管理器注入。常规命令可从当前目录的 `.env` 补充配置，TikTok 模板不加载该文件。
+默认 `--tier auto` 先查公开与官方来源。只有用户同意并给出正数 `--max-credits`，配置了 `SOCIALBATCH_API_KEY` 的 CLI 才能提交付费任务，`--tier sba` 同样适用。按需求规划的任务只能用 `run-plan` 执行，须带 `--confirm`，上限要等于本次报价。请在可信目录运行，密钥只通过凭据管理器注入。常规命令可从当前目录的 `.env` 补充配置，`analyze-comments` 不加载该文件。
 
 以下命令会向 [SocialBatchAPI](https://socialbatchapi.com/pricing) 查询状态或发送目标询价，不会提交作业。
 

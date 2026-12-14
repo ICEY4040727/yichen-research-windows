@@ -8,12 +8,35 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from yichen_research.cli import main
 from yichen_research.cli import _autoload_dotenv as read_fixture_env
 from yichen_research.providers.social_sba.client import SocialBatchClient
-from test_yr_growth_comments import URLS, export, run
-from test_yr_growth_mcp import GROUP, LINKS, Wire, quote
+from test_comment_evidence import URLS, export, run
+
+LINK = "https://www.tiktok.com/@fixture/video/7106594312292453670"
+QUOTE = ["quote", "--action", "comments", "--target", LINK, "--limit", "20"]
+
+
+class Wire:
+    """The public estimate endpoint only. Any credential or other host is a failure."""
+    def __init__(self):
+        self.paths = []
+
+    def __call__(self, method, url, headers, body, timeout):
+        parsed = urlsplit(url)
+        if (parsed.scheme, parsed.netloc, parsed.path) != ("https", "socialbatchapi.com", "/v1/quote"):
+            raise AssertionError("unexpected endpoint")
+        if "Authorization" in headers:
+            raise AssertionError("unexpected credentials for public work")
+        self.paths.append(parsed.path)
+        urls = json.loads(body)["urls"]
+        return 200, {}, json.dumps({
+            "action": "comments", "total_items": len(urls), "valid_items": len(urls), "invalid_items": 0,
+            "estimated_total_credits": 3 * len(urls), "reserved_total_credits": 3 * len(urls),
+            "items": [{"valid": True, "platform": "tiktok", "input": u, "estimated_credits": 3} for u in urls],
+        }).encode()
 
 
 class AnonymousEvidenceTests(unittest.TestCase):
@@ -25,7 +48,7 @@ class AnonymousEvidenceTests(unittest.TestCase):
         rows = [{"text": t, "comment_id": str(i)} for i, t in enumerate(markers)]
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "safe.csv"
-            rc, data = run("analyze", "-", "--evidence-csv", str(target),
+            rc, data = run("-", "--evidence-csv", str(target),
                            stdin=export(*rows, {"comment_id": "100", "text": "regular words"}))
             self.assertEqual((rc, data["unique_comments"]), (0, 1))
             self.assertEqual(data["excluded"], {"sensitive_text": len(markers)})
@@ -45,7 +68,7 @@ class AnonymousEvidenceTests(unittest.TestCase):
                 f"completed,,{URLS[1]},,,Same\n")
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "evidence.csv"
-            rc, report = run("analyze", "-", "--evidence-csv", str(target), stdin=text)
+            rc, report = run("-", "--evidence-csv", str(target), stdin=text)
             self.assertEqual((rc, report["unique_comments"], report["duplicate_rows"]), (0, 7, 2))
             self.assertEqual(report["without_comment_id"], 7)
             self.assertEqual(report["evidence"][0]["refs"], ["F1:R2", "F1:R4"])
@@ -59,9 +82,9 @@ class AnonymousEvidenceTests(unittest.TestCase):
         text = ("status,comment_id,reference,text\ncompleted,,S-01,anonymous\n"
                 "completed,,S-02,anonymous\nfailed,,S-03,discard\n"
                 "completed,,=1+1,example\ncompleted,,注sb_oat_offline000,drop\n")
-        rc, report = run("analyze", "-", stdin=text)
+        rc, report = run("-", stdin=text)
         self.assertEqual(rc, 0)
-        self.assertEqual(report["videos_with_comments"], 0)
+        self.assertEqual(report["posts_with_comments"], 0)
         self.assertEqual([x.get("reference") for x in report["evidence"]], ["S-01", "S-02", "'=1+1"])
         self.assertTrue(all(x["post_url"] is None for x in report["evidence"]))
         self.assertNotIn("offline000", str(report))
@@ -71,8 +94,8 @@ class AnonymousEvidenceTests(unittest.TestCase):
                 f"completed,,{URLS[0]},2026-01-01,R01,Same\n"
                 f"completed,,{URLS[0]},2026-01-02,R01,Same\n"
                 f"completed,,{URLS[1]},2026-01-01,R01,Same\n")
-        rc, report = run("analyze", "-", stdin=text)
-        self.assertEqual((rc, report["unique_comments"], report["videos_with_comments"]), (0, 3, 2))
+        rc, report = run("-", stdin=text)
+        self.assertEqual((rc, report["unique_comments"], report["posts_with_comments"]), (0, 3, 2))
 
     def test_source_row_identity_survives_the_same_file_supplied_twice(self):
         text = ("status,comment_id,post_url,text\n"
@@ -80,7 +103,7 @@ class AnonymousEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "detail.csv"
             path.write_text(text, encoding="utf-8")
-            rc, report = run("analyze", str(path), str(path))
+            rc, report = run(str(path), str(path))
         self.assertEqual((rc, report["unique_comments"], report["duplicate_rows"]), (0, 2, 2))
         self.assertEqual(report["evidence"][1]["refs"], ["F1:R3", "F2:R3"])
 
@@ -95,41 +118,47 @@ class QuoteEntryTests(unittest.TestCase):
             init(client, *args, **kwargs)
 
         for p in (patch.object(SocialBatchClient, "__init__", inject),
-                  patch.dict(os.environ, {"SOCIALBATCH_BASE_URL": "https://elsewhere.invalid"}, clear=True),
-                  patch("yichen_research.cli._autoload_dotenv", side_effect=AssertionError("dotenv"))):
+                  patch.dict(os.environ, {}, clear=True),
+                  patch("yichen_research.cli._autoload_dotenv", return_value={})):
             p.start()
             self.addCleanup(p.stop)
 
-    def cli(self, *args, stdin=None):
+    def cli(self, *args):
         output = io.StringIO()
-        with redirect_stdout(output), patch("sys.stdin", io.StringIO(json.dumps(stdin))):
+        with redirect_stdout(output), patch("sys.stderr", io.StringIO()):
             try:
-                rc = main(["tiktok-comments", "quote", *args, *GROUP])
+                rc = main([*QUOTE, *args])
             except SystemExit as exc:
                 return exc.code, {}
         self.assertNotIn("private_", output.getvalue())
         return rc, json.loads(output.getvalue())
 
-    def test_cli_uses_direct_keyless_rest_even_with_ambient_credential(self):
+    def test_estimate_is_keyless_even_with_an_ambient_credential(self):
         for key in ("", "private_fixture"):
             os.environ["SOCIALBATCH_API_KEY"] = key
-            self.wire.calls.clear()
+            self.wire.paths.clear()
             rc, data = self.cli()
             self.assertEqual((rc, self.wire.paths), (0, ["/v1/quote"]))
-            self.assertEqual(data["source"], "POST /v1/quote")
+            self.assertEqual(data["estimated_credits"], 3)
+
+    def test_untrusted_ambient_endpoint_is_never_contacted(self):
+        os.environ.update(SOCIALBATCH_BASE_URL="https://untrusted.test", SOCIALBATCH_API_KEY="private_fixture")
+        rc, data = self.cli()
+        self.assertEqual((rc, data.get("code"), self.wire.paths), (2, "untrusted_base_url", []))
 
     def test_removed_transports_rejected_before_network(self):
-        for args in [("--mcp",), ("--mcp-result", "-")]:
+        for args in [("--mcp",), ("--mcp-result", "-"), ("--rest",)]:
             self.assertEqual(self.cli(*args)[0], 2)
             self.assertFalse(self.wire.paths)
 
-    def test_embedded_cli_does_not_reuse_a_previous_commands_dotenv_key(self):
+    def test_a_previous_commands_dotenv_key_is_not_left_in_the_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fixture.env"
             path.write_text("SOCIALBATCH_API_KEY=private_fixture\n")
             with patch("yichen_research.cli._autoload_dotenv", lambda: read_fixture_env(path)), \
                     redirect_stdout(io.StringIO()):
-                self.assertEqual(main(["matrix"]), 0)
+                self.assertEqual(main(["providers", "--offline"]), 0)
+            self.assertNotIn("SOCIALBATCH_API_KEY", os.environ)
             self.assertEqual(self.cli()[0], 0)
             self.assertEqual(self.wire.paths, ["/v1/quote"])
 
@@ -148,8 +177,7 @@ class QuoteEntryTests(unittest.TestCase):
             path.write_text("SOCIALBATCH_API_KEY=private_fixture\n")
             with patch("yichen_research.cli._autoload_dotenv", lambda: read_fixture_env(path)), \
                     patch("yichen_research.cli.default_registry", registry), redirect_stdout(io.StringIO()):
-                rc = main(["--base-url", "https://socialbatchapi.com", "quote",
-                           "--action", "comments", "--target", LINKS[0], "--limit", "20"])
+                rc = main(["--base-url", "https://socialbatchapi.com", *QUOTE])
                 self.assertEqual(rc, 0)
             self.assertEqual(self.wire.paths, ["/v1/quote"])
 
@@ -166,32 +194,3 @@ class QuoteEntryTests(unittest.TestCase):
         self.wire = redirect
         self.assertEqual(self.cli()[0], 2)
         self.assertEqual(attempts, ["https://socialbatchapi.com/v1/quote"])
-
-    def test_tiktok_replay_keeps_stable_key_and_shows_no_new_charge(self):
-        wire = self.wire
-
-        def replay(method, url, headers, body, timeout):
-            status, resp, data = wire(method, url, headers, body, timeout)
-            if wire.paths.count("/v1/comments") == 2 and url.endswith("/v1/comments"):
-                resp["Idempotent-Replayed"] = "true"
-            return status, resp, data
-
-        self.wire = replay
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
-                "YICHEN_RESEARCH_STATE_DIR": tmp, "SOCIALBATCH_API_KEY": "private_fixture"}), \
-                patch("yichen_research.providers.social_sba.client.time.sleep"):
-            for is_replay in (False, True):
-                rc, offer = self.cli()
-                self.assertEqual(rc, 0)
-                buf = io.StringIO()
-                with redirect_stdout(buf):
-                    rc = main(["tiktok-comments", "fetch", "--confirm", offer["confirmation_code"],
-                               "--max-credits", "3", *GROUP])
-                self.assertNotIn("private_", buf.getvalue())
-                result = json.loads(buf.getvalue())
-                self.assertEqual((rc, result.get("charged_credits")), (0, 3))
-                self.assertIs(result.get("idempotent_replayed"), is_replay)
-                self.assertEqual(result["new_charged_credits"], 0 if is_replay else 3)
-        keys = [key for path, body, key in wire.calls if path == "/v1/comments"]
-        self.assertEqual(len(keys), 2)
-        self.assertTrue(keys[0] and keys[0] == keys[1])

@@ -135,6 +135,8 @@ def normalize_timestamp(value: Any) -> Optional[str]:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    except OverflowError:  # a date at the edge of the calendar cannot be shifted to UTC
+        return None
     except ValueError:
         pass
     for fmt in ("%a %b %d %H:%M:%S %z %Y", "%Y-%m-%d %H:%M:%S"):
@@ -143,6 +145,8 @@ def normalize_timestamp(value: Any) -> Optional[str]:
             if dt2.tzinfo is None:
                 dt2 = dt2.replace(tzinfo=timezone.utc)
             return dt2.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        except OverflowError:  # the format matched. Do not let a looser parser guess another year
+            return None
         except ValueError:
             continue
     try:

@@ -1,7 +1,8 @@
 """A small local journal of unresolved CLI submissions.
 
 Stores fingerprints, operation and batch IDs, gap action and selected positions.
-Settled gap bindings persist separately from unresolved submissions.
+Settled gap bindings persist separately from unresolved submissions. A later approval
+of a purchase that is already under way is bound to the same batch.
 The transaction ends before any network I/O. A second worker can resume a
 known batch but cannot submit the same unresolved request again.
 """
@@ -62,13 +63,37 @@ class ReceiptStore:
             conn.execute("""CREATE TABLE IF NOT EXISTS gap_history (
                 account TEXT, replay TEXT, batch TEXT, details TEXT,
                 PRIMARY KEY(account,replay), UNIQUE(account,batch))""")
+            # One batch has one first approval above. Later approvals of the same purchase point here.
+            conn.execute("""CREATE TABLE IF NOT EXISTS gap_alias (
+                account TEXT, replay TEXT, batch TEXT, details TEXT,
+                PRIMARY KEY(account,replay))""")
             yield conn
+
+    def _bound(self, db: sqlite3.Connection, replay: str):
+        for table in ("gap_history", "gap_alias"):
+            row = db.execute(f"SELECT batch,details FROM {table} WHERE account=? AND replay=?",
+                             (self.account, replay)).fetchone()
+            if row:
+                return row
+        return None
 
     def gap(self, *, batch=None, replay=None):
         with self._transaction() as db:
             row = db.execute("SELECT batch,details FROM gap_history WHERE account=? AND (batch=? OR replay=?)",
                              (self.account, batch, replay)).fetchone()
+            if not row and replay is not None:
+                row = self._bound(db, replay)
             return (row[0], json.loads(row[1])) if row else None
+
+    def adopt(self, gap: Dict[str, Any], batch_id: str) -> None:
+        """Bind another approval of the same purchase to the batch already bought for it."""
+        with self._transaction() as db:
+            bound = self._bound(db, gap["key"])
+            if bound is None:
+                db.execute("INSERT INTO gap_alias VALUES (?,?,?,?)",
+                           (self.account, gap["key"], batch_id, json.dumps(gap, sort_keys=True)))
+            elif bound[0] != batch_id:
+                raise sqlite3.IntegrityError("Conflicting supplement receipt")
 
     @staticmethod
     def fingerprint(action: str, targets: list, params: Dict[str, Any]) -> str:
@@ -92,8 +117,7 @@ class ReceiptStore:
         fingerprint = self.fingerprint(action, targets, params)
         with self._transaction() as db:
             if gap:
-                saved = db.execute("SELECT batch FROM gap_history WHERE account=? AND replay=?",
-                                   (self.account, gap["key"])).fetchone()
+                saved = self._bound(db, gap["key"])
                 if saved:
                     return "", saved[0], False
             # Another worker may have submitted while we were trying free routes.

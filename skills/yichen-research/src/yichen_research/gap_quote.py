@@ -27,10 +27,24 @@ def validate_flags(args):
         return
     if args.tier not in ("auto", "sba") or args.provider not in ("social", "social_tiered", "social_sba"):
         raise ValueError("Request a separate SocialBatchAPI quote or supplement outside the free or private tier.")
+    if args.command == "profiles":
+        _account_scope(args, lookup=getattr(args, "recover_batch", None) is not None)
     if args.quote_gaps is not None and args.max_credits is not None:
         raise ValueError("Use a separate, unbudgeted gap quote before an approved supplement.")
     if args.fill_gaps is not None and (args.max_credits is None or args.max_credits <= 0):
         raise SocialBatchError("An approved positive --max-credits is required.", code="budget_required")
+
+
+def _account_scope(args, *, lookup: bool) -> None:
+    """Checked by the command line and again by the quote and the purchase themselves."""
+    # An empty value is still an option the caller asked for. Never drop one silently.
+    if getattr(args, "history_only", False) or any(getattr(args, k, None) is not None for k in ("products", "cursor")):
+        raise ValueError("A supplement covers account details with or without posts. "
+                         "Plan article history or article products instead.")
+    # A lookup of an earlier batch never buys anything, so it may keep its original flags.
+    if not (getattr(args, "no_posts", False) or getattr(args, "with_posts", False)) and not lookup:
+        raise ValueError("Choose --no-posts for account details only or --with-posts for details plus posts, "
+                         "then review again. For titles only, plan the task.")
 
 
 def _terms(review, positions, targets, quote, ceiling):
@@ -116,6 +130,8 @@ def _check_time(issued):
 
 def quote_gaps(args):
     review = Review(args)
+    if review.action == "profile":
+        _account_scope(args, lookup=False)
     plan = args.quote_gaps
     if "~" in plan:
         raise ValueError("Use the original plan with --inputs.")
@@ -145,6 +161,8 @@ def quote_gaps(args):
             out["notice"] += "本次保守上限超过新户试用积分。仅接受试用时请停在报价。"
     out["estimates"] = [dict(input=n, estimated_credits=row["estimated_credits"],
                              effective_limit=row.get("effective_limit")) for n, row in zip(positions, quote.items)]
+    if review.action == "profile":
+        out["scope"] = "account_and_posts" if review.params["include_posts"] else "account_only"
     return out
 
 
@@ -158,7 +176,10 @@ def fill_gaps(args, provider):
     if (not all(re.fullmatch("[0-9a-f]{32}", x) for x in (terms, expected))
             or digest([plan, issued, terms, expected]) != binding):
         raise ValueError("Invalid quote confirmation.")
-    positions, targets = review.selected(plan)
+    recovery = getattr(args, "recover_batch", None)
+    if review.action == "profile":
+        _account_scope(args, lookup=recovery is not None)
+    positions, targets = review.selected(plan, lookup=recovery is not None)
     if not provider.client.has_api_key:
         raise SocialBatchError("Configure the authorized SocialBatchAPI account to submit.",
                                code="missing_api_key")
@@ -182,7 +203,6 @@ def fill_gaps(args, provider):
     info = dict(key=replay, plan=base, inputs=positions, action=action, expected=expected)
     store = provider._receipts()
     saved = store.gap(replay=replay) if store else None
-    recovery = getattr(args, "recover_batch", None)
     if recovery is not None:
         if not recovery.strip() or (saved and recovery != saved[0]):
             raise ValueError("Check the original batch ID.")
@@ -202,6 +222,11 @@ def fill_gaps(args, provider):
     pending, known = (None, result) if result is not None else provider.auto_receipt(action, targets, {**review.params, "wait": not args.no_wait,
                                                            "_match_batch": match})
     if known is not None:
+        if (result is None and store and known.batch_id and not any(
+                e.get("code") in ("supplement_target_mismatch", "batch_unavailable") for e in known.errors)):
+            # The same purchase is already under way under another plan code. Bind this approval to
+            # that batch before its pending receipt is cleared, or repeating the command would buy it again.
+            store.adopt(info, known.batch_id)
         result = known
     else:
         _check_time(issued)

@@ -26,7 +26,9 @@ yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人�
 yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --quote-gaps "$PLAN"
 ```
 
-该命令仅访问官方匿名状态和报价接口，不带账号密钥，不重查免费来源，不建单。已成功的目标不会被发送。补查按目标计价，若只缺某个字段，服务可能重新获取该目标。询价和补查直接使用 REST。TikTok 批量分组另见[对应流程](../recipes/tiktok-comments.md)。
+该命令仅访问官方匿名状态和报价接口，不带账号密钥，不重查免费来源，不建单。已成功的目标不会被发送。补查按目标计价，若只缺某个字段，服务可能重新获取该目标。询价和补查直接使用 REST。评论批量调研另见[对应模板](../recipes/tiktok-comments.md)。
+
+查账号时在第一步就写明范围：只要账号资料加 `--no-posts`，资料和作品都要加 `--with-posts`，后两步沿用同一个参数。没写范围的账号复核只列出缺口并返回 `scope_required`，不给 `plan`，也不能询价或提交。公众号账号的 `blocked_by` 为 `plan_required`：账号资料、文章目录和按篇内容价格不同，改用 `plan` 按用户需求免费询价。文章目录、按篇内容和续页不属于补查范围。询价结果的 `scope` 写明本次买的是 `account_only` 还是 `account_and_posts`。
 
 ### 获得预算后才提交
 

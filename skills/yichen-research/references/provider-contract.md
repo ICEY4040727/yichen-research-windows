@@ -55,7 +55,9 @@ The CLI enables preflight and a local SQLite receipt journal by default. Python 
 
 Bind a budgeted auto request and its paid subset to one pending operation in the same transaction. Check the original fingerprint before re-routing. If known, read only the existing batch. If unconfirmed, stop for reconciliation. Preserve the first free results separately. A `202` with a batch ID and null items can be polled. Never accept a null item list as a completed page.
 
-The [TikTok recipe](../recipes/tiktok-comments.md) uses SocialBatchAPI as a data service. With permission to share the links, quote one group at a time through keyless REST (`POST /v1/quote`). Never read dotenv for this recipe, follow redirects or attach authorization to public REST requests. The separate REST fetch rechecks the quote before submission. A local check cannot lock the server's final price.
+The [comment recipe](../recipes/tiktok-comments.md) uses the general commands on every platform. A free sample comes from the public tier. A batch goes through `plan` and `run-plan`, where the service enforces the approved ceiling. `analyze-comments` reads local files only. Never follow redirects or attach authorization to public REST requests.
+
+A paid account supplement must state its scope with `--no-posts` or `--with-posts` from the review onward. WeChat Official Account lookups are routed to `plan`, because account details, the article directory and article products are priced separately.
 
 ## Supplemental public routes
 

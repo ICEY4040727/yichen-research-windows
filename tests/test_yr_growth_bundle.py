@@ -40,18 +40,19 @@ class RecipeBundleTests(unittest.TestCase):
                         parser.parse_args(args)
                 for link in re.findall(r"\]\(([^)]+\.md)\)", content):
                     self.assertTrue((doc.parent / link).is_file(), link)
-            self.assertIn("--rest", guide)
             self.assertNotIn("batch_quote", guide)
             self.assertNotIn("--mcp", guide)
-            cmd = [sys.executable, "-IB", str(target / "scripts/run.py"), "tiktok-comments"]
-            for args, stdin in [
-                (["plan", "--links", "-"], "https://www.tiktok.com/@fixture/video/123456789"),
-                (["analyze", "-"], "status,target,comment_id,text\ncompleted,https://www.tiktok.com/@fixture/video/123456789,1,test")
+            # Comment research uses the general commands. No platform has a private purchase path.
+            for text in (guide, *(doc.read_text(encoding="utf-8") for doc in docs)):
+                self.assertIsNone(re.search(r"tiktok-comments (?:plan|trial|quote|fetch|analyze)|--rest\b", text))
+            self.assertIn("analyze-comments", guide)
+            cmd = [sys.executable, "-IB", str(target / "scripts/run.py"), "analyze-comments", "-"]
+            for stdin, platform in [
+                ("status,target,comment_id,text\ncompleted,https://www.tiktok.com/@fixture/video/123456789,1,test", "tiktok"),
+                ("status,platform,post_url,comment_id,text\ncompleted,youtube,https://www.youtube.com/watch?v=U14gMv-ZZeI,1,test",
+                 "youtube"),
             ]:
-                proc = subprocess.run(cmd + args, cwd=tmp, env={"HOME": tmp, "LANG": "en_US.UTF-8"},
+                proc = subprocess.run(cmd, cwd=tmp, env={"HOME": tmp, "LANG": "en_US.UTF-8"},
                                       capture_output=True, text=True, input=stdin, timeout=15, check=True)
                 result = json.loads(proc.stdout)
-                if args[0] == "plan":
-                    self.assertEqual(result["network_requests"], 0)
-                else:
-                    self.assertEqual(result["unique_comments"], 1)
+                self.assertEqual((result["unique_comments"], result["platforms"]), (1, {platform: 1}))

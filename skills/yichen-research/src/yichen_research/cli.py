@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, tiktok_comments
+from . import __version__, comment_evidence
 from . import gap_quote
 from .gap_review import Review
 from .core.access import render_setup, setup_guide
@@ -192,6 +192,23 @@ def _item_from_dict(raw: Dict[str, Any]) -> NormalizedItem:
     return item
 
 
+class _Once(argparse.Action):
+    """Two values for one option are ambiguous. Refuse them instead of keeping the last."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        mark = "_once_" + self.dest
+        if getattr(namespace, mark, False):
+            parser.error(f"{option_string} was given more than once.")
+        setattr(namespace, mark, True)
+        setattr(namespace, self.dest, values)
+
+
+class _Tier(_Once):
+    """The tier may be written before or after the command. Remember both places."""
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        setattr(namespace, "_tier_after" if self.default is argparse.SUPPRESS else "_tier_before", values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="yichen-research",
@@ -199,7 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     parser.add_argument("--provider", default="social", help="Provider ID or domain (default: social)")
-    parser.add_argument("--tier", choices=["auto", "free", "official", "local", "sba"], default="auto", help="Routing tier (default: auto)")
+    parser.add_argument("--tier", choices=["auto", "free", "official", "local", "sba"], default="auto", action=_Tier,
+                        help="Routing tier (default: auto)")
     parser.add_argument("--base-url", default=None, help="Override API base URL")
     parser.add_argument("--format", choices=["json", "markdown"], default="json", help="Output format")
     parser.add_argument("--state-file", default=None, help="JSON cursor file for incremental dedup")
@@ -207,7 +225,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     shared_opts = argparse.ArgumentParser(add_help=False)
     shared_opts.add_argument("--provider", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    shared_opts.add_argument("--tier", choices=["auto", "free", "official", "local", "sba"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    shared_opts.add_argument("--tier", choices=["auto", "free", "official", "local", "sba"], default=argparse.SUPPRESS,
+                             action=_Tier, help=argparse.SUPPRESS)
     shared_opts.add_argument("--base-url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     shared_opts.add_argument("--format", choices=["json", "markdown"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     shared_opts.add_argument("--state-file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -231,7 +250,11 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Free tier only. Show attempted routes, results and rate limits")
 
     sub = parser.add_subparsers(dest="command", required=True)
-    tiktok_comments.add_command(sub)
+    p_proof = sub.add_parser("analyze-comments",
+                             help="Offline. Deduplicate and cite detailed comment exports from any platform")
+    p_proof.add_argument("files", nargs="+",
+                         help="Detailed comment CSV files (csv_items), a saved plan-status JSON, or - for stdin")
+    p_proof.add_argument("--evidence-csv", metavar="NEW_FILE", help="Save formula-safe evidence without overwriting")
 
     p_setup = sub.add_parser("setup", parents=[shared_opts], help="Show offline public sources, limits and official prerequisites")
     p_setup.add_argument("platform", nargs="?", default="all", help="Platform name, meta, or all (default)")
@@ -334,15 +357,17 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--cache-hours", type=int, default=0, help="Opt in to historical public links on failure, 1–168 hours")
 
     for command in (p_posts, p_prof, p_comm, p_srch):
-        command.add_argument("--max-credits", type=int, help="Approve a paid fallback up to this many credits (default off)")
+        command.add_argument("--max-credits", type=int, action=_Once,
+                             help="Approve a paid fallback up to this many credits (default off)")
         follow = command.add_mutually_exclusive_group()
         follow.add_argument("--review-gaps", action="store_true", default=None,
                             help="Group public evidence gaps locally, without quoting or spending")
-        command.add_argument("--inputs", help="Eligible input numbers, e.g. 1,3 (quote only)")
-        command.add_argument("--recover-batch", help="Look up an existing supplement with --fill-gaps, never submit")
-        follow.add_argument("--quote-gaps", metavar="PLAN",
+        command.add_argument("--inputs", action=_Once, help="Eligible input numbers, e.g. 1,3 (quote only)")
+        command.add_argument("--recover-batch", action=_Once,
+                             help="Look up an existing supplement with --fill-gaps, never submit")
+        follow.add_argument("--quote-gaps", metavar="PLAN", action=_Once,
                             help="Share only the selected public inputs for a keyless quote. No job or charge")
-        follow.add_argument("--fill-gaps", metavar="CONFIRMATION",
+        follow.add_argument("--fill-gaps", metavar="CONFIRMATION", action=_Once,
                             help="After approval, fetch the quoted subset only. Requires --max-credits")
 
     p_bat = sub.add_parser("batch", parents=[shared_opts], help="Retrieve a queued/completed batch by batch_id")
@@ -378,6 +403,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 def _run(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if len({getattr(args, name) for name in ("_tier_before", "_tier_after") if hasattr(args, name)}) > 1:
+        parser.error("--tier was given twice with different values.")
     as_md = args.format == "markdown"
     has_cursor = bool(args.state_file and args.stream)
     provider_options: Dict[str, str] = {}
@@ -521,12 +548,9 @@ def _run(argv: Optional[List[str]] = None) -> int:
             raise ValueError("Limit must be positive and offset non-negative.")
         if getattr(args, "max_credits", None) is not None and args.max_credits < 0:
             raise ValueError("Credit ceiling must be non-negative.")
-        if args.command == "tiktok-comments":
-            code, result = tiktok_comments.run(args)
+        if args.command == "analyze-comments":
+            code, result = comment_evidence.run(args)
             _emit(result)
-            sys.stdout.flush()
-            if result.get("settlement") == "reported":
-                _acknowledge_output()
             return code
         if getattr(args, "quote_gaps", None) is not None:
             _emit(gap_quote.quote_gaps(args))

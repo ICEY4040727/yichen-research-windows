@@ -50,7 +50,7 @@ All three support search, posts, first-page comments and profiles. Reddit also s
 
 ## Free results and optional supplements
 
-The 0.7.1 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.8.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -80,16 +80,17 @@ python3 -IB work/build-1/yichen-research/scripts/run.py --version
 
 ## Batch research recipes
 
-SocialBatchAPI is an optional REST data service for yichen-research. Start with the [TikTok comments recipe](skills/yichen-research/recipes/tiktok-comments.md). Put one full public video URL per line. The offline plan separates the first three distinct videos from the remaining links. Already have a detailed CSV? Analyze it directly. Neither command needs a key or network access.
+SocialBatchAPI is an optional REST data service for yichen-research. The [TikTok comments recipe](skills/yichen-research/recipes/tiktok-comments.md) uses general commands, so the same steps work for post links on the other platforms. Read a free sample, get a free estimate before any batch, then analyze the details offline.
 
 ```sh
-yichen-research tiktok-comments plan --links videos.txt
-yichen-research tiktok-comments analyze comments.items.csv --evidence-csv evidence.csv
+yichen-research --tier free comments "https://www.tiktok.com/@creator/video/7106594312292453670" --limit 20
+yichen-research plan --target "https://www.tiktok.com/@creator/video/7106594312292453670" --intent "20 popular comments per video"
+yichen-research analyze-comments comments.items.csv --evidence-csv evidence.csv
 ```
 
-With permission for public reads, use `trial --confirm-public` to sample the first three. Once the user approves sharing links, use `quote --part remaining` for keyless `POST /v1/quote`.
+`plan` only estimates and creates no order. `run-plan` executes after the user approves the scope and a credit ceiling, which the service checks. The user can instead submit in the console and export the detailed CSV.
 
-Prefer having the user review costs, run the batch and export detailed CSV in the console. Never merge rows on blank `comment_id` values. A unique `reference` suffices for anonymous evidence. Otherwise use the source file and row or the video URL, date and full text to deduplicate. Local analysis returns sample counts, gaps, citations and an AI prompt. It calls no model.
+`analyze-comments` needs no key or network access. It reads detailed comment exports from all 16 platforms and saved `plan-status` results. Never merge rows on blank `comment_id` values. A unique `reference` suffices for anonymous evidence. Otherwise use the source file and row or the post URL, date and full text to deduplicate. It returns sample counts, gaps, citations and an AI prompt. It calls no model.
 
 Other bilingual recipes cover [agency reports](skills/yichen-research/recipes/agency-weekly.md), [Xiaohongshu notes](skills/yichen-research/recipes/xiaohongshu.md), [creator shortlists](skills/yichen-research/recipes/creator-review.md) and [brand feedback](skills/yichen-research/recipes/brand-feedback.md).
 
@@ -211,7 +212,7 @@ Use `posts` with article links for available full text by default. Listing and r
 
 ## Billing and recovery
 
-Default `--tier auto` tries matching public and official providers. The CLI requires both `SOCIALBATCH_API_KEY` and a positive, approved `--max-credits` before submitting paid work in `auto` or `sba`. The TikTok recipe also requires the selected quote's `--confirm` code for paid `fetch`. Run in a trusted directory. Inject secrets through a credential manager. Ordinary commands can read a working-directory `.env`. The TikTok recipe skips that file.
+Default `--tier auto` tries matching public and official providers. The CLI requires both `SOCIALBATCH_API_KEY` and a positive, approved `--max-credits` before submitting paid work in `auto` or `sba`. A planned task runs only through `run-plan` with `--confirm` and a ceiling equal to its estimate. Run in a trusted directory. Inject secrets through a credential manager. Ordinary commands can read a working-directory `.env`. `analyze-comments` never reads that file.
 
 The following checks read [SocialBatchAPI](https://socialbatchapi.com/pricing) status or send the targets for pricing without submitting work.
 
