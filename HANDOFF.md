@@ -1,4 +1,4 @@
-# yichen-research-skill 0.7.0 · 2026-12-14 · 开发分支未发布，quote --intent 走免费规划，付费 profiles 显式选择范围，运行 python3 -IB scripts/test_offline.py
+# yichen-research-skill 0.7.1 · 2026-12-14 · quote --intent 走免费规划，付费 profiles 显式选择范围，运行 python3 -IB scripts/test_offline.py
 - 0.7.0 增加 plan、run-plan、plan-status。公众号纯目录每次最多 30 篇，预留 260 积分。0.6.4 的 quote、posts 和 profiles 支持 --products content,metrics,comments。账号按篇选购 4–100 篇，包含目录和翻页。保留 0.6.3 的 --history-only 按页查目录和 --cursor 续页。提交前用相同选项免费估价。复查用 python3 -IB scripts/test_offline.py。
 - 安装见 README.zh-CN.md。可直接用 npx skills add mcncarl/yichen-research-skill。改根目录 src/ 或 LICENSE 后运行 python3 -IB scripts/package_skill.py --sync-skill，再用 --check 检查并一并提交 skills/yichen-research 内的副本。平台见 skills/yichen-research/references/access-guide.md。matrix 列 16 个社媒的 82 项独立免费操作和 16 项复用详情的预览。
 - 0.6.2 在公开任务结束时按需提醒一次。--review-gaps 本地分流，获准分享后 --quote-gaps 仅询缺项，批准正数预算后 --fill-gaps，已结算再 merge-gaps。见 skills/yichen-research/references/agent-data-spec.md#gap-review。
