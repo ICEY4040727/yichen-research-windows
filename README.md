@@ -36,7 +36,7 @@ All three support search, posts, first-page comments and profiles. Reddit also s
 
 ## Free results and optional supplements
 
-The 0.6.3 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.6.4 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -206,3 +206,7 @@ yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --in
 6. Inspect `status`, `warnings`, `errors` and `extra.content_scope`. Treat `pending` and `unknown` as unsettled. Save JSON when using `aggregate` for analysis.
 
 [MIT License](LICENSE)
+
+## WeChat article products
+
+Quote by account with `yichen-research quote --action profile --target wechat_mp:gh_example --limit 20 --products content,metrics,comments`. Choose any combination of text, engagement counters and top-level comments. Discovery is included. Article links use `quote --action post --target "$ARTICLE_URL" --products metrics`. Confirm the price and spending cap before using `--tier sba`. Keep the same selection for the next cursor.

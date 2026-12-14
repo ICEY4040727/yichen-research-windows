@@ -63,6 +63,48 @@ class WechatHistory(unittest.TestCase):
         self.assertNotIn("never-expose", out.getvalue())
         return out.getvalue() if "markdown" in args else json.loads(out.getvalue())
 
+    def test_per_article_billing(self):
+        url = "https://mp.weixin.qq.com/s/TSNQKkRpN1qbKsT7BvzqIw"
+        def transport(method, endpoint, headers, body, timeout):
+            params = json.loads(body) if body else {}
+            path = urlsplit(endpoint).path
+            self.calls.append((path, params))
+            if path == "/v1/status":
+                data = {"platforms": [{"platform":"wechat_mp","actions":["post","profile"],"status":"operational"}]}
+            elif path == "/v1/quote":
+                data = {"action":params["action"],"total_items":1,"valid_items":1,"invalid_items":0,
+                        "reserved_total_credits":850,"estimated_total_credits":850,
+                        "items":[{"valid":True,"platform":"wechat_mp","billing_unit":"article",
+                                  "product_credits":{"content":275,"metrics":260,"comments":315}}]}
+            else:
+                entry = self.row("more",CURSOR)
+                entry["result"]["articles"] = [{
+                    "url":url, "content":{"title":"标题","text":"正文","author":"作者"},
+                    "metrics":{"read_count":28,"watching_count":0}, "comments":[{"text":"留言","replies_count":2}],
+                    "delivered":["content","metrics","comments"],"failed":[],"charged_credits":850}]
+                data = {"batch":{"action":"profile" if path.endswith("profiles") else "post",
+                                 "id":"bat_articles","status":"completed","total":1,"charged_credits":850},
+                        "items":[entry]}
+            return 200,{},json.dumps(data).encode()
+        self.provider.client._transport=transport
+        for command,target in (("profiles",TARGET),("posts",url)):
+            result = self.invoke("--tier","sba",command,target,"--products","content,metrics,comments",
+                                 "--max-credits","850")
+            self.assertEqual(self.calls[-2][1]["products"],["content","metrics","comments"])
+            self.assertEqual(self.calls[-1][1]["products"],self.calls[-2][1]["products"])
+            self.assertEqual(result["items"][0]["metrics"]["watching_count"],0)
+            self.assertEqual(result["items"][0]["text"],"正文")
+            self.assertEqual(result["items"][1]["text"],"留言")
+            self.assertEqual(result["items"][0]["extra"]["article_products"]["charged_credits"],850)
+        self.assertEqual(self.invoke("quote","--action","profile","--target",TARGET,"--limit","100",
+                                     "--products","metrics")["estimated_credits"],850)
+        self.assertEqual(self.calls[-1][1]["products"],["metrics"])
+
+    def test_unrecognized_old_quote_cannot_submit_products(self):
+        error = self.invoke("--tier","sba","profiles",TARGET,"--products","content","--max-credits","9000",code=2)
+        self.assertEqual(error["code"], "invalid_quote")
+        self.assertFalse(any(path=="/v1/profiles" for path, _ in self.calls))
+
     def test_continuation_and_recovery(self):
         base = ["--tier", "sba", "profiles", "wechat:" + GH, "--history-only", "--max-credits", "840"]
         first = self.invoke(*base)

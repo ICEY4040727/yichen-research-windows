@@ -80,11 +80,26 @@ def valid_cursor(token: Any) -> bool:
     return isinstance(token, str) and re.fullmatch(r"pg_[0-9a-f]{32}", token) is not None
 
 
+def _set_products(payload: Dict[str, Any], products: Optional[List[str]]) -> None:
+    if products is None:
+        return
+    if (not products or any(p not in ("content", "metrics", "comments") for p in products)
+            or payload.get("include_transcript") or payload.get("include_posts") is False):
+        raise ValueError("Invalid WeChat product selection.")
+    if "targets" in payload:
+        if (not 4 <= payload.get("limit", 20) <= 100
+                or not all(re.fullmatch(r"wechat_mp:gh_[a-zA-Z0-9_-]{3,64}", t) for t in payload["targets"])):
+            raise ValueError("Use wechat_mp:gh_... and --limit 4–100 with --products.")
+    elif not payload.get("urls") or any(urllib.parse.urlsplit(u).hostname != "mp.weixin.qq.com" for u in payload["urls"]):
+        raise ValueError("Only WeChat article links can use --products.")
+    payload["products"] = products
+
+
 def _set_page_options(payload: Dict[str, Any], history_only: bool, cursor: Optional[str]) -> None:
     if not history_only and cursor is None:
         return
     targets = payload.get("targets") or []
-    if (not targets or not payload.get("include_posts", True) or not 1 <= payload.get("limit", 20) <= 50
+    if (not targets or not payload.get("include_posts", True) or not 1 <= payload.get("limit", 20) <= (100 if payload.get("products") else 50)
             or any(not isinstance(t, str) or not t.startswith("wechat_mp:") for t in targets)):
         raise ValueError("Use WeChat Official Account targets with posts and a limit from 1 to 50.")
     if history_only:
@@ -222,6 +237,7 @@ class SocialBatchClient:
         queries: Optional[List[Dict[str, str]]] = None,
         include_transcript: Optional[bool] = None,
         include_posts: Optional[bool] = None,
+        products: Optional[List[str]] = None,
         history_only: bool = False,
         cursor: Optional[str] = None,
         limit: Optional[int] = None,
@@ -265,6 +281,7 @@ class SocialBatchClient:
         if limit is not None:
             payload["limit"] = int(limit)
 
+        _set_products(payload, products)
         if history_only or cursor is not None:
             if canonical_action != "profile":
                 raise ValueError("Only profile quotes accept history parameters.")
@@ -282,6 +299,7 @@ class SocialBatchClient:
         self,
         urls: List[str],
         *,
+        products: Optional[List[str]] = None,
         include_transcript: bool = False,
         fields: Optional[List[str]] = None,
         wait: bool = True,
@@ -295,6 +313,7 @@ class SocialBatchClient:
             "timeout": int(timeout),
             "format": "json",
         }
+        _set_products(payload, products)
         if fields:
             payload["fields"] = fields
         return self._request(
@@ -310,6 +329,7 @@ class SocialBatchClient:
         targets: List[str],
         *,
         include_posts: bool = True,
+        products: Optional[List[str]] = None,
         history_only: bool = False,
         cursor: Optional[str] = None,
         limit: int = 20,
@@ -326,6 +346,7 @@ class SocialBatchClient:
             "timeout": int(timeout),
             "format": "json",
         }
+        _set_products(payload, products)
         _set_page_options(payload, history_only, cursor)
         if fields:
             payload["fields"] = fields

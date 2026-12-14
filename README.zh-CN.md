@@ -39,7 +39,7 @@ Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。Y
 
 ## 免费结果与按需补查
 
-0.6.3 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.6.4 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -221,3 +221,7 @@ yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --in
 - 结果请检查 `status`、`warnings`、`errors` 和 `extra.content_scope`。`pending` 与 `unknown` 均不能按零费用处理。长结果保存为 JSON 后可用 `aggregate` 汇总。
 
 [MIT License](LICENSE)
+
+## 公众号按篇选购
+
+按账号估价用 `yichen-research quote --action profile --target wechat_mp:gh_example --limit 20 --products content,metrics,comments`。正文、互动统计、一级留言任选，含目录和去重。按链接仅查互动用 `quote --action post --target "$ARTICLE_URL" --products metrics`。先核价、明确授权及上限，再用 `--tier sba` 提交。续页保持选项不变。

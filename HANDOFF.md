@@ -1,5 +1,5 @@
-# yichen-research-skill 0.6.3 · 2026-12-14
-- 12-14 13:34 主线 ed747eb 和四端 f9cbda9 已发布 0.6.3，官网 0a8cb11。profiles 和 quote 支持 --history-only、--cursor。posts 默认可用正文。目录与详情仍分别计费。两次 537 项通过。复查用 python3 -IB scripts/test_offline.py，回执见 work/wx063/online-bundle-replay.log。
+# yichen-research-skill 0.6.4 · 2026-12-14
+- 0.6.4 的 quote、posts 和 profiles 支持 --products content,metrics,comments。账号按篇选购 4–100 篇，包含目录和翻页。保留 0.6.3 的 --history-only 按页查目录和 --cursor 续页。提交前用相同选项免费估价。复查用 python3 -IB scripts/test_offline.py。
 - 从 README.zh-CN.md 和 skills/yichen-research/references/access-guide.md 开始。matrix 列 16 个社媒的 82 项独立免费操作和 16 项复用详情的预览。
 - 0.6.2 在公开任务结束时按需提醒一次。--review-gaps 本地分流，获准分享后 --quote-gaps 仅询缺项，批准正数预算后 --fill-gaps，已结算再 merge-gaps。见 skills/yichen-research/references/agent-data-spec.md#gap-review。
 - SocialBatchAPI 只走 REST，已移除其 MCP 调用及导入参数。保留 Exa 和 You.com 免费索引。TikTok 批量评论单独按 skills/yichen-research/recipes/tiktok-comments.md 处理。网址、条件、报价变化须复核，试用积分按账户实际到账，不能假设能锁定赠额。

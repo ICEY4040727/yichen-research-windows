@@ -290,6 +290,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--no-posts", action="store_true")
     p_prof.add_argument("--no-wait", action="store_true")
     p_prof.add_argument("--idempotency-key", default=None)
+    for reader in (p_prof, p_quote, p_posts):
+        reader.add_argument("--products", help="WeChat articles: comma-separated content,metrics,comments (paid selection)")
     for reader in (p_prof, p_quote):
         reader.add_argument("--history-only", action="store_true",
                             help="List WeChat Official Account articles using wechat_mp:gh_... without a bio lookup")
@@ -386,12 +388,27 @@ def _run(argv: Optional[List[str]] = None) -> int:
                                        status_code=400, code="tier_conflict")
             args.tier = forced
         page_options = {}
+        if getattr(args, "products", None) is not None:
+            products = [p.strip() for p in args.products.split(",")]
+            allowed = ("content", "metrics", "comments")
+            if any(p not in allowed for p in products):
+                raise ValueError("Choose content, metrics and/or comments for --products.")
+            if args.command == "quote":
+                if args.action not in ("profile", "post"):
+                    raise ValueError("Use quote --action post or profile with --products.")
+            elif args.tier != "sba":
+                raise ValueError("Use --tier sba after approving the quote and --max-credits.")
+            if getattr(args, "include_transcript", False) or getattr(args, "no_posts", False):
+                raise ValueError("Article products require posts without transcription.")
+            if (args.command == "profiles" or getattr(args,"action",None) == "profile") and not 4 <= args.limit <= 100:
+                raise ValueError("Account products require 4–100 articles.")
+            page_options["products"] = [p for p in allowed if p in products]
         if getattr(args, "history_only", False) or getattr(args, "cursor", None) is not None:
             if args.command == "quote" and (args.action != "profile" or args.include_transcript):
                 raise ValueError("Article history requires quote --action profile without --include-transcript.")
             if args.command == "profiles" and args.tier != "sba":
                 raise ValueError("Use --tier sba profiles for WeChat history, after approving the quote and --max-credits.")
-            if args.no_posts or not 1 <= args.limit <= 50 or getattr(args, "feed_kind", "all") != "all":
+            if args.no_posts or not 1 <= args.limit <= (100 if "products" in page_options else 50) or getattr(args, "feed_kind", "all") != "all":
                 raise ValueError("WeChat history requires posts, default filters and --limit from 1 to 50.")
             if args.history_only:
                 page_options["history_only"] = True
@@ -704,6 +721,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 "post",
                 args.urls,
                 **execution,
+                **page_options,
                 platform=args.platform,
                 include_transcript=args.include_transcript,
                 include_media=args.include_media,

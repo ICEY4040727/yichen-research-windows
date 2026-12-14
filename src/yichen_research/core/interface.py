@@ -431,6 +431,7 @@ class NormalizedItem:
             "room_status",
             "search_scope",
             "source_post_url",
+            "article_products",
             "query_match",
             "parent_id",
             "transcript_source",

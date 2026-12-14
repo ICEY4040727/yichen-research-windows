@@ -356,6 +356,10 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
             lines.append(f"- transcript: {clean_text(item.transcript, max_chars=600)}")
 
         media_bits: List[str] = []
+        if item.extra.get("article_products"):
+            breakdown = item.extra["article_products"]
+            lines.append("- WeChat: " + ", ".join(breakdown.get("delivered", [])) +
+                         " · " + str(breakdown.get("charged_credits", 0)) + " credits")
         if item.extra.get("video_url"):
             media_bits.append(f"video: {item.extra['video_url']}")
         if item.extra.get("audio_url"):

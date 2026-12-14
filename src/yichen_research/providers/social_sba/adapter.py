@@ -98,7 +98,7 @@ class SocialBatchProvider(ResearchProvider):
                 "profile",
                 targets=norm_targets,
                 include_posts=options.get("include_posts"),
-                **{k: options[k] for k in ("history_only", "cursor") if k in options},
+                **{k: options[k] for k in ("history_only", "cursor", "products") if k in options},
                 limit=options.get("limit"),
             )
         else:
@@ -106,6 +106,7 @@ class SocialBatchProvider(ResearchProvider):
                 act,
                 urls=[str(t) for t in targets],
                 include_transcript=options.get("include_transcript"),
+                **({"products":options["products"]} if "products" in options else {}),
                 limit=options.get("limit"),
             )
         return QuoteResult(
@@ -169,6 +170,9 @@ class SocialBatchProvider(ResearchProvider):
             raise SocialBatchError("Some targets could not be quoted. Check the quote before submitting.",
                                    code="invalid_quote", payload=q.to_public_dict())
         for item in q.items:
+            if params.get("products") and (item.get("billing_unit") != "article"
+                    or set(item.get("product_credits") or {}) != set(params["products"])):
+                raise SocialBatchError("This server did not quote the requested WeChat products.", code="invalid_quote")
             row = live.get(normalize_platform(item.get("platform")))
             if (not row or row.get("available") is False or action not in (row.get("actions") or [])
                     or action in (row.get("paused_actions") or [])
@@ -243,6 +247,8 @@ class SocialBatchProvider(ResearchProvider):
             "timeout": int(options.get("timeout", 55)),
             "idempotency_key": options.get("idempotency_key"),
         }
+        if "products" in options:
+            params["products"] = options["products"]
         if action == "post":
             params["include_transcript"] = bool(options.get("include_transcript"))
         else:
@@ -495,11 +501,13 @@ class SocialBatchProvider(ResearchProvider):
                 records = self._normalize_result(action, platform, target, result) if isinstance(result, dict) else []
                 records = [item for item in records if (
                     item.title or item.text or item.transcript or item.author_name or item.author_handle
-                    or item.item_id or any(v is not None for v in item.metrics.values())
+                    or item.item_id or item.extra.get("article_products") or any(v is not None for v in item.metrics.values())
                 )]
             except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
                 records = []
             if records:
+                if any(item.extra.get("article_products", {}).get("failed") for item in records):
+                    errors.append({"code": "partial_products", "message": "Some article products failed. Check the per-article delivery breakdown."})
                 if action == "profile" and platform == "wechat" and "history_status" in result:
                     status = result["history_status"]
                     token = result.get("next_cursor")
@@ -584,6 +592,26 @@ class SocialBatchProvider(ResearchProvider):
     ) -> List[NormalizedItem]:
         out: List[NormalizedItem] = []
 
+        if platform == "wechat" and isinstance(result.get("articles"), list):
+            for row in result["articles"]:
+                article = row.get("content") or {}
+                url = row["url"]
+                obj = dict(article, url=url, author_name=article.get("author"))
+                item = self._normalize_post_dict(platform, obj)
+                item.extra["article_products"] = {
+                    "delivered": row.get("delivered", []), "failed": row.get("failed", []),
+                    "charged_credits": row.get("charged_credits", 0),
+                    "comment_count_returned": len(row.get("comments") or []),
+                }
+                if article.get("images"):
+                    item.extra["image_urls"] = article["images"]
+                if row.get("metrics"):
+                    item.metrics = {k:v for k,v in row["metrics"].items() if type(v) is int}
+                    item.missing_fields = []
+                out.append(item)
+                if row.get("comments"):
+                    out.extend(self._normalize_result("comments", platform, url, row))
+            return out
         if action == "post":
             out.append(self._normalize_post_dict(platform, result, fallback_url=str(target or "")))
             return out

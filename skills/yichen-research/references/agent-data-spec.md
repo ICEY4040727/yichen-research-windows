@@ -190,6 +190,15 @@ Use both `--state-file` and `--stream` for local deduplication. Comments prefer 
 
 ## 公众号历史文章
 
+按篇选购时，正文 content、互动 metrics、一级留言 comments 可自由组合。一级留言含回复数，不含回复内容，空留言免费。目录和翻页已计入选购项目。只取目录的旧模式另计。用户只给文章链接时用 posts，给公众号原始 ID 时用 profiles，单次 4–100 篇，超过 100 用同一组选项和 next_cursor 续页。
+
+```sh
+yichen-research quote --action profile --target wechat_mp:gh_example --products content,metrics,comments --limit 20
+yichen-research quote --action post --target "$ARTICLE_URL" --products metrics
+```
+
+逐项说明报价，用户明确同意后才用 `--tier sba profiles wechat_mp:gh_example --products content,metrics,comments --limit 20 --max-credits "$APPROVED_CREDITS"`。检查 extra.article_products 的 delivered、failed 和费用，空留言与上游失败需区分。仅当 history_status=end 时才报告到末页。
+
 用公众号的 `gh_` 原始 ID 替换示例。下面的估价无需密钥，不提交订单。
 
 ```sh
