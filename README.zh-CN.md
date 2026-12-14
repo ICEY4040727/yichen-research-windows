@@ -65,6 +65,8 @@ CLI 只在加上 `--review-gaps` 时输出 `follow_up`。它在本机列出能�
 
 ## 按需求规划批量任务
 
+所有平台都先按用户原意规划。获准分享后用 `plan` 或 `quote --action profile --target wechat_mp:gh_example --intent "只拿标题"` 免费询价。仅在明确指定原始操作时使用普通报价。付费 profiles 必须明确范围，纯资料用 `--no-posts`，资料和作品都需要才用 `--with-posts`。公众号纯目录用 `--history-only`。遇到不支持、超预算或范围不清，停止并说明，不能自动改走更贵的命令。
+
 优先交付免费结果。仅在用户同意分享公开目标和需求后，用 `yichen-research plan --target wechat_mp:gh_example --intent "批量取公众号文章" --limit 20` 免费询价。仅取标题用 `--choice titles`，全文用 `--choice content`。按用户语义选择，遇到 `needs_choice` 时列出交付差异和积分，只问一次，选定后重新询价。明确要求最新时加 `--fresh`。预算用 `--budget-credits`，只在用户接受缩小范围时加 `--fit-budget`。核对实际覆盖量和预留。
 
 仅在 `ready` 且用户另行批准额度后，将原命令的 `plan` 换成 `--tier sba run-plan`，保留全部输入并追加 `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`。上限必须等于本次报价。新任务用唯一请求 ID，重试沿用原 ID。用 `yichen-research plan-status "$RUN_ID"` 查进度和实扣。仅同账号同密钥可复用合格结果，复用节省已包含在总节省中，节省为空时不推算。

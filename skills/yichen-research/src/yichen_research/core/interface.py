@@ -227,6 +227,23 @@ class QuoteResult:
         ):
             if key in self.raw and isinstance(self.raw[key], (int, float, bool, str)):
                 out[key] = self.raw[key]
+        # Report coverage separately from the requested limit, without
+        # echoing public inputs or untrusted provider text into agent prompts.
+        units = []
+        for index, row in enumerate(self.items):
+            if not isinstance(row, dict) or not row.get("valid", True):
+                continue
+            terms = {key: row[key] for key in ("effective_limit", "billing_unit_items", "reserved_pages")
+                     if type(row.get(key)) is int}
+            if terms:
+                units.append({"index": index, **terms})
+        if units:
+            out["billing_terms"] = units
+        hint = self.raw.get("planning")
+        if isinstance(hint, dict) and hint.get("scope") == "profile_and_posts":
+            out["planning"] = {"scope": "profile_and_posts", "command": "plan",
+                               **{k: hint[k] for k in ("directory_credits", "directory_max")
+                                  if type(hint.get(k)) is int}}
         pricing = self.raw.get("transcript_pricing")
         if isinstance(pricing, dict):
             out["transcript_pricing"] = {

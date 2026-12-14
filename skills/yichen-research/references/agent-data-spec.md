@@ -213,6 +213,8 @@ yichen-research quote --action profile --target wechat_mp:gh_example --history-o
 
 ## Paid coverage
 
+所有平台都先按用户原意规划。获准分享后用 `plan` 或 `quote --action profile --target wechat_mp:gh_example --intent "只拿标题"` 免费询价。仅在明确指定原始操作时使用普通报价。付费 profiles 必须明确范围，纯资料用 `--no-posts`，资料和作品都需要才用 `--with-posts`。公众号纯目录用 `--history-only`。遇到不支持、超预算或范围不清，停止并说明，不能自动改走更贵的命令。
+
 2026-12-14 的 [REST 价格快照](https://socialbatchapi.com/v1/pricing)。单位为积分。16 个平台各有作品、主页、评论、搜索四类操作。下表拆开主页选项、字幕与音频费用。价格字段数不能当成接口数。先用 `matrix --live` 看状态，用 `pricing` 看现价，以实际询价为准。
 
 | 平台 | 单作品 | 现成字幕加收 | 仅主页 | 主页带作品/计费单位 | 评论/计费单位 | 搜索/计费单位 | 音频取回/视频 |

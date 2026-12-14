@@ -60,6 +60,8 @@ The CLI adds `follow_up` only on request. Review happens locally. Share the miss
 
 ## Plan a batch
 
+Plan natural language requests first, after sharing approval. Use `quote --action profile --target wechat_mp:gh_example --intent "titles only"` for a free plan. Paid raw profiles require an explicit scope such as `--no-posts`, `--with-posts` (account and posts), or `--history-only` (WeChat directory). Never bypass a stopped plan with a paid fallback.
+
 Deliver free results first. With permission to share the public task, use `yichen-research plan --target wechat_mp:gh_example --intent "fetch articles" --limit 20` for a keyless estimate. For `needs_choice`, compare outputs and prices once, then repeat with `--choice titles` or `--choice content`. Directory requests cover up to 30 articles. Use `--fresh` for new data and `--fit-budget` only if reduced coverage is acceptable.
 
 Only after a ready estimate and separate spending approval, replace `plan` with `--tier sba run-plan`, keep all inputs and append `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`. Use a unique request ID per task and reuse it for retries. Read actual charges with `yichen-research plan-status "$RUN_ID"`. Total savings already include reuse.

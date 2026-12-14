@@ -13,7 +13,9 @@ Use the included CLI. Replace `yichen-research` in the examples with `python3 -I
 
 公开样本不足时先交付已有内容和数量，再按用户需求提示一次可选的批量扩展。星图报价、达人画像、巨量算数和蒲公英后台没有独立接口。只分析用户获准提供的导出，不承诺充值即可访问。
 
-公众号可用 `--products content,metrics,comments` 任选正文、互动统计和一级留言。按链接用 posts，按 gh_ 原始 ID 用 profiles，4–100 篇，目录和翻页已含。只查目录另用 `--history-only`。先 quote，取得明确授权和上限后才用 `--tier sba` 提交。同一账号和选项传 `--cursor` 续页。参见[公众号历史文章](references/agent-data-spec.md#公众号历史文章)。
+所有平台都先按用户原意规划。获准分享后用 `plan` 或 `quote --action profile --target wechat_mp:gh_example --intent "只拿标题"` 免费询价。仅在明确指定原始操作时使用普通报价。付费 profiles 必须明确范围，纯资料用 `--no-posts`，资料和作品都需要才用 `--with-posts`。公众号纯目录用 `--history-only`。遇到不支持、超预算或范围不清，停止并说明，不能自动改走更贵的命令。
+
+仅在明确选择文章产品时，公众号可用 `--products content,metrics,comments` 任选正文、互动统计和一级留言。按链接用 posts，按 gh_ 原始 ID 用 profiles，4–100 篇，目录和翻页已含。只查目录另用 `--history-only`。先 quote，取得明确授权和上限后才用 `--tier sba` 提交。同一账号和选项传 `--cursor` 续页。参见[公众号历史文章](references/agent-data-spec.md#公众号历史文章)。
 
 ## 按需求规划批量任务
 

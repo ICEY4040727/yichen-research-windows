@@ -253,7 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_quote.add_argument("--action", required=True, choices=["post", "profile", "comments", "search"])
     p_quote.add_argument("--target", action="append", required=True, help="URL, profile target, or platform:query")
     p_quote.add_argument("--platform", default=None, help="Default platform for search queries")
-    p_quote.add_argument("--limit", type=int, default=20)
+    p_quote.add_argument("--limit", type=int)
+    p_quote.add_argument("--intent", help="Send this public task to the free planner instead of pricing a raw action")
     p_quote.add_argument("--include-transcript", action="store_true")
     p_quote.add_argument("--no-posts", action="store_true", help="Profiles: omit recent posts feed")
 
@@ -289,7 +290,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--platform", default=None)
     p_prof.add_argument("--limit", type=int, default=20)
     p_prof.add_argument("--feed-kind", default="all", choices=["all", "long", "shorts", "live", "popular", "posts"])
-    p_prof.add_argument("--no-posts", action="store_true")
+    profile_scope = p_prof.add_mutually_exclusive_group()
+    profile_scope.add_argument("--no-posts", action="store_true")
+    profile_scope.add_argument("--with-posts", action="store_true", help="Explicitly buy account details plus posts")
     p_prof.add_argument("--no-wait", action="store_true")
     p_prof.add_argument("--idempotency-key", default=None)
     for reader in (p_prof, p_quote, p_posts):
@@ -389,7 +392,19 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 raise SocialBatchError(f"Conflicting options: --provider {args.provider} and --tier {args.tier}.",
                                        status_code=400, code="tier_conflict")
             args.tier = forced
+        if args.command == "quote" and args.limit is None and args.intent is None:
+            args.limit = 20
+        if args.command == "profiles":
+            if args.with_posts and (args.history_only or args.products):
+                raise ValueError("Select a single profile scope.")
+            if ((args.tier == "sba" or (args.tier == "auto" and args.max_credits))
+                    and not (args.no_posts or args.with_posts or args.history_only or args.products or args.cursor)
+                    and not (args.fill_gaps or args.recover_batch)):
+                raise ValueError("Plan the task first. For exact paid profiles specify --no-posts, --with-posts, --history-only or --products.")
         page_options = {}
+        if args.command == "quote" and args.intent is not None:
+            if not args.intent.strip() or any((args.no_posts, args.products, args.include_transcript, args.history_only, args.cursor)):
+                raise ValueError("Use plan with the complete intent instead of mixing raw options.")
         if getattr(args, "products", None) is not None:
             products = [p.strip() for p in args.products.split(",")]
             allowed = ("content", "metrics", "comments")
@@ -683,6 +698,20 @@ def _run(argv: Optional[List[str]] = None) -> int:
             _emit(safe_acct)
             return 0
         if args.command == "quote":
+            if args.intent is not None:
+                body = {"intent": args.intent}
+                if args.limit is not None:
+                    body["limit"] = args.limit
+                if args.platform:
+                    body["platform"] = args.platform
+                if args.action == "search":
+                    if not args.platform or len(args.target) != 1:
+                        raise ValueError("Use plan --platform PLATFORM --query QUERY for search.")
+                    body["query"] = args.target[0]
+                else:
+                    body["targets"] = args.target
+                _emit(_require_client(provider, "plan").plan(body))
+                return 0
             q = provider.quote(
                 args.action,
                 args.target,
