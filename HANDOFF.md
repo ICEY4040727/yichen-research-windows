@@ -16,5 +16,5 @@
 - LinkedIn 默认查职位。用户同名须回读核实。Reddit 归档限非商业。X 与 Threads 公开样本、推荐流和聚合热榜均不代表全站结果。
 - setup meta 列出广告库及专业账户配置。缺少真实身份、所在地、角色或权限时暂停相关验证。普通帖子搜索不可替代广告检索。
 - 修改配置说明后按 provider-contract.md 从 src/yichen_research/core/access.py 重新生成 access-guide.md。后续联网检查先看 --explain，勿清空限流记录。
-- 12-14 审核修复版见 work/final062/验收.md。3.9 和 3.12 各通过 532 项，四端私有同步 0e6c79d。仅本地预览 8896。询价可加 --inputs 1,3，原单 batch ID --wait，旧回执合并加 --original-supplement。Monid 费用未知时停止。
+- 12-14 审核修复版见 work/final062/验收.md。3.9 和 3.12 各通过 532 项，四端私有同步 0e6c79d。12:45 主线 `52fe9b3` 对应的 68 个文件已由 SocialBatchAPI `639c8bd` [正式分发](https://socialbatchapi.com/zh/docs/cli)。[SHA-256](https://socialbatchapi.com/static/downloads/yichen-research-0.6.2.zip.sha256) 与解压内容公网复核通过，私有仓库保持私有。询价可加 --inputs 1,3，原单 batch ID --wait，旧回执合并加 --original-supplement。Monid 费用未知时停止。
 - 12-14 实测见 work/rest/验收.md。复查用 yichen-research merge-gaps work/rest/topics.json work/rest/supplement.json。仅搜索跑通真实支付，其他三类只测实时报价。
