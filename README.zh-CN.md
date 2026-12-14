@@ -4,6 +4,22 @@
 
 面向社媒调研的 Python 3.9+ 命令行工具。核心只使用标准库。部分采集方式需要本地 `yt-dlp`、平台 API 或已授权的官方 CLI。平台包括 `bilibili`、`weibo`、`wechat`、`zhihu`、`douyin`、`xiaohongshu`（含 RedNote）、`wechat_channels`、`kuaishou`、`youtube`、`reddit`、`x`、`tiktok`、`linkedin`、`instagram`、`facebook`、`threads`。
 
+## 安装
+
+需要 Python 3.9 或更高版本，核心不依赖第三方包。
+
+```sh
+git clone https://github.com/mcncarl/yichen-research-skill
+cd yichen-research-skill
+python3 -IB skills/yichen-research/scripts/run.py --version
+```
+
+- **当命令行用**。所有命令都可以写成 `python3 -IB skills/yichen-research/scripts/run.py …`。想用下文示例里的短命令 `yichen-research`，运行 `python3 -m pip install .`。
+- **装成智能体的 Skill**。运行 `python3 -IB scripts/package_skill.py ~/.agents/skills/yichen-research`，把路径换成你的客户端的个人 Skill 目录。脚本会生成自带运行代码的完整 Skill 文件夹，不会覆盖已有文件夹。不要只复制 `skills/yichen-research`，它不含运行代码。
+- **让智能体代装**。把这段话发给它：“请从 https://github.com/mcncarl/yichen-research-skill 安装 yichen-research Skill。克隆后用仓库里的 scripts/package_skill.py 构建到我的个人 Skill 目录，已有同名文件夹先停下告诉我。”
+
+图文步骤见 [Skill 安装指南](https://socialbatchapi.com/zh/docs/skill)和 [CLI 快速入门](https://socialbatchapi.com/zh/docs/cli)。
+
 ## Monid 免费补查
 
 默认不调用 Monid。用户已授权向 Monid 分享公开搜索词时，使用本机已登录的 Monid CLI，在普通免费内容搜索中加 `--allow-monid`。只在返回条数不足时补查 Reddit、YouTube 和 TikTok，按编号和网址去重，保留原结果。遇到访问限制或来源冷却时跳过。不要把私密内容、登录链接或密钥放进命令。未安装、未登录或额度耗尽时继续使用原来源。不要因此自动转付费。

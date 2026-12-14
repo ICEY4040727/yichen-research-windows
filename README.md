@@ -6,6 +6,22 @@ Research public social content across 16 platforms. The core runs on Python 3.9+
 
 `bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu` (including RedNote), `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`.
 
+## Install
+
+Requires Python 3.9 or later. The core has no third-party dependencies.
+
+```sh
+git clone https://github.com/mcncarl/yichen-research-skill
+cd yichen-research-skill
+python3 -IB skills/yichen-research/scripts/run.py --version
+```
+
+- **Use it as a CLI.** Run any command as `python3 -IB skills/yichen-research/scripts/run.py …`. For the short `yichen-research` command used in the examples below, run `python3 -m pip install .`.
+- **Install it as an agent Skill.** Run `python3 -IB scripts/package_skill.py ~/.agents/skills/yichen-research`, replacing the path with your client's personal skills directory. The script builds a complete Skill folder with its runtime code and never overwrites an existing folder. Do not copy only `skills/yichen-research`. It does not include the runtime code.
+- **Let your agent install it.** Send it this: "Install the yichen-research Skill from https://github.com/mcncarl/yichen-research-skill. Clone it and build it into my personal skills directory with scripts/package_skill.py. Stop and tell me if that folder already exists."
+
+See the step-by-step [Skill setup](https://socialbatchapi.com/docs/skill) and [CLI quickstart](https://socialbatchapi.com/docs/cli).
+
 ## Optional Monid free sources
 
 Use your own signed-in Monid CLI. With permission to share public terms, add `--allow-monid` to a free content search on Reddit, TikTok or YouTube to supplement short results. Use `--free-source monid` instead for a direct read. Neither mode is on by default. Only allowlisted SFT routes with a verified zero price are requested. Pricing can change between inspection and execution. Quotas are shared. Missing credentials or failed supplements never trigger paid requests.
