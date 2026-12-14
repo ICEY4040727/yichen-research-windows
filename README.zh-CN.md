@@ -55,7 +55,7 @@ Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。Y
 
 ## 免费结果与按需补查
 
-0.8.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.8.1 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -242,7 +242,7 @@ yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --in
 - 先检查无效项、估算下限、预留和字幕附加费用。无原生字幕时，识别语音可能按分钟计费。免费账户的上限仅适用于该服务对应账户档位。分页以实际报价为准。
 - 明确同意消费后，才执行类似 `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait` 的命令。提交前会再检查服务状态与报价。`--max-credits` 是每次调用的本地预算检查，无法估算上限时拒绝提交。最终费用以服务端结算为准。
 - 收到批次号后，用 `batch <id> --wait` 查询。翻页中断时保留已有数据，按 `batch <id> --offset <next_offset>` 续读。重查同一批的总费用只计算一次。混合请求需同时保存首次返回的免费结果。
-- 命令行在 `.research-state/` 或 `YICHEN_RESEARCH_STATE_DIR` 记录未完成请求的指纹、操作编号和批次号。保持相同凭据、目录、请求内容和幂等键。带预算的 `auto` 重跑先查原始请求的回执，只续读已受理的付费批次，不因免费来源变化另下单。没有批次号时先对账。
+- 命令行在 `.research-state/` 或 `YICHEN_RESEARCH_STATE_DIR` 记录未完成请求的指纹、操作编号和批次号。保持相同凭据、目录、请求内容和幂等键。带预算的 `auto` 重跑先查原始请求的回执，只续读已受理的付费批次，不因免费来源变化另下单。没有批次号时先对账。0.8.1 起还记录每笔付费的交付时间：同一请求还有一笔没交付，或在确认码签发之后才交付时，补查只读回那一批，不再扣积分。
 - `charged_credits` 是原批次费用，`new_charged_credits` 是本次新增。48 小时内同键可能重放，服务端以 `Idempotent-Replayed` 标明。重放时 `idempotent_replayed` 为真，查原单时 `batch_lookup` 为真，两种情况均无新增扣费。已结算后重新提交仍可能产生新费用。
 - 结果请检查 `status`、`warnings`、`errors` 和 `extra.content_scope`。`pending` 与 `unknown` 均不能按零费用处理。长结果保存为 JSON 后可用 `aggregate` 汇总。
 

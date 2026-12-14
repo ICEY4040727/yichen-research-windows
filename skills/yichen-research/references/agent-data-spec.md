@@ -45,7 +45,7 @@ yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --
 ### 异步回读
 
 - 询价、执行时移除免费来源参数。遗留的 `--allow-monid` 或 `--free-source monid` 不触发第三方调用。YouTube 公开作品和评论支持平台前缀加 11 位视频 ID。
-- `--no-wait` 或等待中断后，用同一账号、同一工作目录或同一 `YICHEN_RESEARCH_STATE_DIR` 运行 `yichen-research batch "$BATCH_ID" --wait`，保存完整 JSON。不要用分页片段合并。批次绑定按账号密钥散列隔离，本地保留批次号、摘要和编号。重复确认相同计划及选项会回读旧批，不能据此声称取得了最新资料。确需刷新时单独征得新预算，使用普通独立订单。
+- `--no-wait` 或等待中断后，用同一账号、同一工作目录或同一 `YICHEN_RESEARCH_STATE_DIR` 运行 `yichen-research batch "$BATCH_ID" --wait`，保存完整 JSON。不要用分页片段合并。批次绑定按账号密钥散列隔离，本地保留批次号、摘要和编号。重复确认相同计划及选项会回读旧批。同一请求的另一份确认码，只要签发时那一批还没交付，也只回读该批，不再下单。回读的结果带 `batch_lookup`，本次新增花费为 0，不能据此声称取得了最新资料。确需刷新时单独征得新预算，使用普通独立订单。同一份确认码无论在哪个目录重跑都用同一个幂等键，服务端只建一单。提示 `reconcile_required` 时，先用 `batch "$BATCH_ID" --wait` 读完提示里列出的旧批次，再重新询价。提示 `quote_expired` 时重新询价。
 - 如果报 `submission_unconfirmed`，先到控制台核对。明确原批次号后在原提交命令加 `--recover-batch "$BATCH_ID"`，只读取、核对和关联，不下单。原报价过期也能核对。不能确定对应批次时停下，禁止清空记录重试。
 - 旧版回读缺少计划时使用 `yichen-research merge-gaps free.json readback.json --original-supplement original.json`，只接受对应的原始提交回执。保留未编辑的 JSON。
 

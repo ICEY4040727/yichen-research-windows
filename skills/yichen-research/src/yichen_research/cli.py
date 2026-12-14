@@ -66,7 +66,13 @@ def _emit(payload: Any, as_markdown: bool = False, *, full_markdown: bool = Fals
         payload = payload.to_public_dict()
     elif hasattr(payload, "to_dict"):
         payload = payload.to_dict()
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    try:
+        # Tried strictly first: a lenient stream would replace or drop characters and leave broken JSON behind.
+        text.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except (UnicodeError, LookupError):  # a stream that cannot show the text still gets the same JSON, escaped
+        text = json.dumps(payload, ensure_ascii=True, indent=2) + "\n"
+    sys.stdout.write(text)
 
 
 def _render_matrix_markdown(matrix: Dict[str, Any]) -> str:
@@ -202,11 +208,14 @@ class _Once(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
-class _Tier(_Once):
-    """The tier may be written before or after the command. Remember both places."""
+class _Tier(argparse.Action):
+    """The tier may be written before or after the command, even twice. Only two different values are ambiguous."""
     def __call__(self, parser, namespace, values, option_string=None):
-        super().__call__(parser, namespace, values, option_string)
-        setattr(namespace, "_tier_after" if self.default is argparse.SUPPRESS else "_tier_before", values)
+        place = "_tier_after" if self.default is argparse.SUPPRESS else "_tier_before"
+        if getattr(namespace, place, values) != values:
+            parser.error("--tier was given twice with different values.")
+        setattr(namespace, place, values)
+        setattr(namespace, self.dest, values)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -319,6 +319,18 @@ class CommentTests(unittest.TestCase):
         self.assertEqual((rc, report["excluded"]), (0, {"sensitive_text": 2}))
         self.assertEqual([item["comment_id"] for item in report["evidence"]], [None, "4"])
         self.assertNotIn("AbCdEf", str(report))
+        # An underscore on either side does not hide one. A longer word that merely contains the shape is not one.
+        for prefix in ("plan", "job", "bat"):
+            wrapped = f"_{prefix}_AbCdEf0123456789_"
+            rc, report = run("-", stdin=f"status,reference,comment_id,text\ncompleted,R1,1,{wrapped}\n"
+                                        f"completed,{wrapped},2,fine\ncompleted,R3,{wrapped},fine\n"
+                                        f"completed,R4,4,the com{prefix}_AbCdEf0123456789 team\n")
+            with self.subTest(prefix=prefix):
+                self.assertEqual((rc, report["excluded"]), (0, {"sensitive_text": 2}))
+                self.assertEqual([item["comment_id"] for item in report["evidence"]], [None, "4"])
+                self.assertNotIn("AbCdEf0123456789_", str(report))
+            with self.assertRaises(ValueError):
+                public_post(f"https://www.tiktok.com/@a_{prefix}_abcdef0123456789/video/7106594312292453670")
 
     def test_parts_share_codes_and_resolved_links_follow_the_service(self):
         video = POSTS["bilibili"][0]
@@ -327,6 +339,13 @@ class CommentTests(unittest.TestCase):
                                            {"platform": "bilibili", "target": video + "?p=2", "comment_id": "7", "text": "two"}))
         self.assertEqual((rc, report["unique_comments"], report["duplicate_rows"]), (0, 2, 1))
         self.assertEqual([post["post_url"] for post in report["posts"]], [video + "?p=2", video])
+        # The service reads the part as a number. Zeros in front do not move it to the first part.
+        for value, link in (("00002", video + "?p=2"), ("0000000000000000000000002", video + "?p=2"), ("09999", video + "?p=9999"),
+                            ("0", video), ("000", video), ("01", video), ("x2", video), ("", video)):
+            self.assertEqual(public_post(video + "?p=" + value)[2], link, value)
+        for value in ("10000", "000010000", "9" * 30):          # no such part: neither cited nor folded into the first
+            with self.subTest(part=value), self.assertRaises(ValueError):
+                public_post(video + "?p=" + value)
         # The request named a share code or a short link. The service answered with the link it resolved to.
         article, channel = POSTS["wechat_mp"][0], POSTS["wechat_channels"][0]
         resolved = [("wechat_mp", "https://mp.weixin.qq.com/s/AbCdEf0123456789GhIjKl", article),
@@ -349,9 +368,163 @@ class CommentTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 public_post(url)
 
+    def test_an_article_signature_belongs_to_its_account(self):
+        base, sign = "https://mp.weixin.qq.com/s?", "1" * 32
+        rows = [{"platform": "wechat_mp", "target": base + f"__biz={account}&sn={sign}", "comment_id": "7", "text": text}
+                for account, text in (("MTIzNA==", "first"), ("NTY3OA==", "second"), ("MTIzNA==", "first"))]
+        rc, report = run("-", stdin=export(*rows))
+        self.assertEqual((rc, report["unique_comments"], report["posts_with_comments"]), (0, 2, 2))
+        self.assertEqual((report["duplicate_rows"], report["conflicting_duplicates"]), (1, 0))
+        self.assertEqual(public_post(base + "sn=" + sign)[1], "signature:" + sign)
+        self.assertEqual(public_post(base + "__biz=MTIzNA==&sn=" + sign.replace("1", "A"))[1], "signature:MTIzNA==_" + "a" * 32)
+
+    def test_what_the_request_and_the_answer_both_state_must_agree(self):
+        """The two links are read separately. Only a short link or a share code is taken on trust."""
+        article, channel, tube = POSTS["wechat_mp"][0], POSTS["wechat_channels"][0], POSTS["youtube"][0]
+        sign, feed = "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "https://channels.weixin.qq.com/web/pages/feed?"
+        agree = [("wechat_mp", "https://mp.weixin.qq.com/s?sn=" + sign.upper(), article),
+                 ("wechat_mp", "https://mp.weixin.qq.com/s?__biz=MzA3MDM3NjE5NQ==&sn=" + sign, article),
+                 ("wechat_mp", "https://mp.weixin.qq.com/s?__biz=MzA3MDM3NjE5NQ==&sn=" + sign, "https://mp.weixin.qq.com/s?sn=" + sign),
+                 ("wechat_mp", "https://mp.weixin.qq.com/s?sn=" + "1" * 32, article.replace("&sn=" + sign, "")),
+                 ("wechat_channels", channel + "&feedId=ABC123", feed + "feedId=ABC123"),
+                 ("wechat_channels", feed + "eid=export%2FUzFfAgtgekIEAQAAAAAAabcDEF0123456789&feedId=ABC123", channel),
+                 ("wechat_mp", article.replace("&idx=1", ""), article.replace("idx=1", "idx=2")),   # a missing page states nothing
+                 ("bilibili", "https://b23.tv/AbCd123", POSTS["bilibili"][0]),
+                 ("bilibili", "https://t.cn/A6AbCd12", POSTS["bilibili"][0]),
+                 ("youtube", "the video everyone shared", tube),
+                 ("tiktok", URLS[0].replace("/video/", "/photo/"), URLS[0]),
+                 ("tiktok", URLS[0].replace("/video/", "/photo/").replace("www.", "m.") + "/?lang=en", URLS[0])]
+        differ = [("wechat_mp", "https://mp.weixin.qq.com/s?sn=" + "1" * 32, article),
+                  ("wechat_mp", "https://mp.weixin.qq.com/s?__biz=NTY3OA==&sn=" + sign, article),
+                  ("wechat_mp", "https://mp.weixin.qq.com/s?__biz=NTY3OA==&sn=" + sign, "https://mp.weixin.qq.com/s?__biz=MTIzNA==&sn=" + sign),
+                  ("wechat_mp", article.replace("idx=1", "idx=2"), article),
+                  ("wechat_mp", "https://mp.weixin.qq.com/s?idx=2&sn=" + sign, article),
+                  ("wechat_mp", "https://mp.weixin.qq.com/s?idx=2&sn=" + sign, "https://mp.weixin.qq.com/s?idx=3&sn=" + sign),
+                  # A part number the service never produces still names its video.
+                  ("bilibili", POSTS["bilibili"][0] + "?p=10000", "https://www.bilibili.com/video/BV1T9xp8EFZB"),
+                  ("bilibili", POSTS["bilibili"][0] + "?p=10000", POSTS["bilibili"][0]),
+                  # One parameter written twice hides which value names the post. That is not a short link.
+                  ("bilibili", POSTS["bilibili"][0] + "?p=10000&x=1&x=2", "https://www.bilibili.com/video/BV1T9xp8EFZB"),
+                  ("bilibili", "https://www.bilibili.com/video/BV1AAAAAAAAA?x=1&x=2", POSTS["bilibili"][0]),
+                  ("wechat_mp", "https://mp.weixin.qq.com/s?idx=2&idx=2&sn=" + sign, article),
+                  # A photo post is asked for by its own number, like a video.
+                  ("tiktok", URLS[1].replace("/video/", "/photo/"), URLS[0]),
+                  ("tiktok", URLS[0].replace("/video/", "/photo/") + "?x=1&x=2", URLS[0]),
+                  ("tiktok", URLS[0], URLS[0] + "?x=1&x=2"),
+                  ("tiktok", "", URLS[0] + "?x=1&x=2"),
+                  ("youtube", URLS[0].replace("/video/", "/photo/"), tube), ("", URLS[0].replace("/video/", "/photo/"), tube),
+                  ("wechat_channels", channel + "&feedId=ABC123", feed + "feedId=DEF456"),
+                  ("wechat_channels", feed + "objectId=14688002330252229002&feedId=ABC123", channel + "&feedId=ABC123"),
+                  ("youtube", POSTS["x"][0], tube), ("", POSTS["x"][0], tube), ("youtube", URLS[0], tube),
+                  ("", "https://www.bilibili.com/video/BV1AAAAAAAAA", URLS[0]),
+                  ("wechat_channels", article, channel), ("youtube", "https://youtu.be/Sk-i1cYbWPo", tube)]
+        for expected, cases in (((0, {}), agree), ((2, {"unverified_source": 1}), differ)):
+            for platform, asked, cited in cases:
+                with self.subTest(asked=asked, cited=cited):
+                    rc, report = run("-", stdin=export({"platform": platform, "target": asked, "post_url": cited}))
+                    self.assertEqual((rc, report["excluded"]), expected)
+
+    def test_a_damaged_value_never_merges_two_comments(self):
+        tube = POSTS["youtube"][0]
+        saved = {"results": [{"url": tube, "comments": [
+            {"id": "a\udc80", "text": "first"}, {"id": "a\udc81", "text": "second"},
+            {"text": "x\udc80", "published_at": "2026-01-01"}, {"text": "x\udc81", "published_at": "2026-01-01"},
+            {"text": "same", "author": {"handle": "n\udc80"}}, {"text": "same", "author": {"handle": "n\udc81"}},
+            {"id": "ok-1", "text": "kept"}, {"id": "ok-1", "text": "kept"}]}]}
+        rc, report = run("-", stdin=json.dumps(saved))
+        self.assertEqual((rc, report["records"], report["unique_comments"]), (0, 8, 7))
+        self.assertEqual((report["duplicate_rows"], report["conflicting_duplicates"], report["without_comment_id"]), (1, 0, 6))
+        self.assertEqual([item["comment_id"] for item in report["evidence"]], [None] * 6 + ["ok-1"])
+        json.dumps(report, ensure_ascii=False).encode("utf-8")
+
+    def test_damaged_text_is_judged_as_written_and_escaped_only_when_shown(self):
+        tube = POSTS["youtube"][0]
+        saved = {"results": [{"url": tube, "comments": [
+            {"text": "\udc80plan_AbCdEf0123456789", "published_at": 1},      # the escape must not hide what follows it
+            {"text": "\udc80", "published_at": 1}, {"text": "\\udc80", "published_at": 1},
+            {"id": "7", "text": "x\udc80"}, {"id": "7", "text": "x\\udc80"}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, report = run("-", "--evidence-csv", str(Path(tmp) / "out.csv"), stdin=json.dumps(saved))
+            written = (Path(tmp) / "out.csv").read_text(encoding="utf-8-sig")
+        self.assertEqual((rc, report["records"], report["unique_comments"], report["excluded"]), (0, 5, 3, {"sensitive_text": 1}))
+        self.assertEqual([item["text"] for item in report["evidence"]], ["\\udc80", "\\udc80", "x\\udc80"])
+        # One comment ID with two different texts is a conflict, even when both are shown alike.
+        self.assertEqual((report["duplicate_rows"], report["conflicting_duplicates"]), (1, 1))
+        self.assertNotIn("AbCdEf", str(report) + written)
+        self.assertEqual(written.count("udc80"), 3)
+
+    def test_two_texts_under_one_id_are_compared_as_written(self):
+        tube = POSTS["youtube"][0]
+        saved = {"results": [{"url": tube, "comments": [{"id": "7", "text": "\udc80=2"}, {"id": "7", "text": "'\udc80=2"}]}]}
+        rc, report = run("-", stdin=json.dumps(saved))
+        self.assertEqual((rc, report["unique_comments"], report["duplicate_rows"], report["conflicting_duplicates"]), (0, 1, 1, 1))
+        rc, report = run("-", stdin=export({"target": URLS[0], "comment_id": "8", "text": "=2+2"},
+                                           {"target": URLS[0], "comment_id": "8", "text": "'=2+2"},
+                                           {"target": URLS[0], "comment_id": "8", "text": "=2+2"}))
+        self.assertEqual((rc, report["unique_comments"], report["duplicate_rows"], report["conflicting_duplicates"]), (0, 1, 2, 1))
+        self.assertEqual((report["evidence"][0]["text"], len(report["evidence"][0]["refs"])), ("'=2+2", 2))
+
+    def test_a_terminal_that_cannot_show_the_text_still_gets_the_report(self):
+        for lossy in ("strict", "backslashreplace", "replace", "ignore"):       # a lenient stream would write broken JSON
+            raw = io.BytesIO()
+            narrow = io.TextIOWrapper(raw, encoding="ascii", errors=lossy)
+            with self.subTest(errors=lossy), patch("sys.stdin", io.StringIO(export({"text": "好用吗 café"}))), \
+                    patch("sys.stdout", narrow):
+                rc = main(["analyze-comments", "-"])
+                narrow.flush()
+                report = json.loads(raw.getvalue().decode("ascii"))
+                self.assertEqual((rc, report["evidence"][0]["text"]), (0, "好用吗 café"))
+
+    def test_an_id_that_a_spreadsheet_would_compute_is_not_quoted(self):
+        rc, report = run("-", stdin=export({"comment_id": "+1+2", "text": "one"}, {"comment_id": "-1", "text": "two"},
+                                           {"comment_id": "a+1", "text": "three"}, {"comment_id": "+1+2", "text": "one"}))
+        self.assertEqual((rc, report["unique_comments"], report["duplicate_rows"]), (0, 3, 1))
+        self.assertEqual([item["comment_id"] for item in report["evidence"]], [None, None, "a+1"])
+
+    def test_the_record_limit_stops_reading_a_saved_result(self):
+        from yichen_research import comment_evidence
+        made, rows = [], comment_evidence._plan_rows
+
+        def counted(data):
+            for row in rows(data):
+                made.append(1)
+                yield row
+
+        saved = json.dumps({"results": [{"url": POSTS["youtube"][0], "comments": [None] * 100500}]})
+        with patch.object(comment_evidence, "_plan_rows", counted):
+            rc, report = run("-", stdin=saved)
+        self.assertEqual((rc, "evidence" in report, len(made)), (2, False, 100001))
+        with self.assertRaises(ValueError):                              # the shape is still checked before any row
+            comment_evidence._plan_rows({"results": [{"comments": "none"}]})
+
     def test_odd_dates_null_entries_broken_text_and_long_blanks(self):
         rc, report = run("-", stdin="status,reference,text,published_at\ncompleted,R1,x,Mon Jan 01 00:00:00 +0100 0001\n")
         self.assertEqual((rc, report["evidence"][0]["published_at"]), (0, None))
+        # A year that was not written is not a date. The mail parser would read 0000 or 099 as a recent year.
+        from yichen_research.core.normalize import normalize_timestamp
+        for odd in ("Mon Jan 01 00:00:00 +0100 0000", "Mon, 01 Jan 0000 00:00:00 +0100", "0000-01-01 00:00:00",
+                    "01 Jan 099 00:00:00 +0000", "Mon, 01 Jan 0024 00:00:00 +0000", "1 Jan 12:00:00 +2024",
+                    "Mon, 24 Jan 0024 00:00:00 +0000", "Mon, 01 Jan 0020 00:00:00 +2020",    # the day or the offset is not the year
+                    "01 Jan 0000 10:00:00+2000", "01-Jan-0024 00:00:00 GMT", "Sunday, 06-Nov-094 08:49:37 GMT",
+                    "1 Jan 12:00 GMT +0000", "1 Jan 12:00 GMT +2024", "01-January-0000 10:00 GMT",       # the zone read as a year
+                    "Jan 01 12:00:00 +0000 0005", "1 Jan 12:00 (edited 2 hours ago)", "1 Jan 12:00 (2024)"):   # a note is not a year
+            self.assertIsNone(normalize_timestamp(odd), odd)
+        for written, expected in (("Mon, 01 Jan 2024 00:00:00 +0100", "2023-12-31T23:00:00+00:00"),
+                                  ("01-Jan-2024 00:00:00 GMT", "2024-01-01T00:00:00+00:00"),
+                                  ("Mon, 01 Jan 24 10:00:00 -0500", "2024-01-01T15:00:00+00:00"),
+                                  ("01 Jan 24 10:00:00-0500", "2024-01-01T15:00:00+00:00"),
+                                  ("01 Jan 2024 10:00:00-0030", "2024-01-01T10:30:00+00:00"),
+                                  ("Sunday, 06-Nov-94 08:49:37 GMT", "1994-11-06T08:49:37+00:00"),
+                                  ("Mon, 01 Jan 2024 10:00:00 +0000", "2024-01-01T10:00:00+00:00"),
+                                  ("Mon, 01 Jan 2024 10:00:00 -0030", "2024-01-01T10:30:00+00:00"),
+                                  ("01 Jan 2024 10:00 GMT (UTC 0000)", "2024-01-01T10:00:00+00:00"),    # a trailing note is not the year
+                                  ("Mon, 01 Jan 2024 10:00:00 +0100 (CET)", "2024-01-01T09:00:00+00:00"),
+                                  ("Mon, 01 Jan 2024 (New Year (observed)) 10:00:00 +0000", "2024-01-01T10:00:00+00:00"),
+                                  ("Sun Nov  6 08:49:37 1994", "1994-11-06T08:49:37+00:00"),
+                                  ("01-January-2024 10:00 GMT", "2024-01-01T10:00:00+00:00"),
+                                  ("5 Jan 05 10:00 GMT", "2005-01-05T10:00:00+00:00"),
+                                  ("Mon Jan 01 00:00:00 +0100 2024", "2023-12-31T23:00:00+00:00")):
+            self.assertEqual(normalize_timestamp(written), expected, written)
         tube = POSTS["youtube"][0]
         saved = {"results": [{"url": tube, "comments": [None, 7, {"text": "ok"}, {"id": "9", "text": "broken \udc80 text"}]}]}
         rc, report = run("-", stdin=json.dumps(saved))

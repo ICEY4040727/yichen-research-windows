@@ -199,22 +199,40 @@ def fill_gaps(args, provider):
         return _match_batch(action, len(targets), expected, payload, batch_id)
 
     base = plan.split("~")[0]
+    # The key of the order, and what ties this plan to its batch for good. It comes from the confirmation
+    # alone, never from local records: the same confirmation sends the same order from any directory.
     replay = "yr-gap-" + digest([base, positions, action])
     info = dict(key=replay, plan=base, inputs=positions, action=action, expected=expected)
     store = provider._receipts()
     saved = store.gap(replay=replay) if store else None
+    identity = provider.request_identity(action, targets, review.params)
+    approval = digest([args.fill_gaps])
     if recovery is not None:
-        if not recovery.strip() or (saved and recovery != saved[0]):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", recovery) or (saved and recovery != saved[0]):
             raise ValueError("Check the original batch ID.")
-        identity, _ = provider.auto_receipt(action, targets, {**review.params, "_identity_only": True})
         active = store.lookup(identity) if store and identity else None
         if active and active[1] not in (None, recovery):
             raise ValueError("Conflicting pending batch.")
+        if active and active[1] is None:
+            # A submission without a batch yet may be in flight at this moment. Only the confirmation that made
+            # it closes it, or anyone once it is too old to be in flight, and never with another submission's batch.
+            earlier, _ = provider.auto_receipt(action, targets, {**review.params, "idempotency_key": replay,
+                                                                 "_identity_only": True})
+            elsewhere = store.bought_elsewhere(recovery, active[0])
+            if elsewhere and store.made(active[0], approval):
+                raise ValueError("Conflicting pending batch.")  # that batch is the outcome of another submission
+            if elsewhere or not store.may_settle(active[0], approval, earlier or ""):
+                active = None
+        if store and identity:
+            store.name(recovery, identity)  # on record before it is read: whoever comes meanwhile reads it too
         result = provider.fetch_batch(recovery, action_hint=action, wait=not args.no_wait, match=match)
         if (result.items and result.status in ("completed", "partial") and store
                 and not result.billing.get("settlement_unknown") and not result.billing.get("settlement_pending")):
             store.acknowledge(active[0] if active else "", recovery, info)
             store.on_delivery(batch_id=recovery)
+        elif store and identity and any(
+                e.get("code") in ("supplement_target_mismatch", "batch_unavailable") for e in result.errors):
+            store.forget(recovery, identity)  # it is not this request's batch after all
     elif saved:
         result = provider.fetch_batch(saved[0], action_hint=action, wait=not args.no_wait, match=match)
     else:
@@ -222,16 +240,13 @@ def fill_gaps(args, provider):
     pending, known = (None, result) if result is not None else provider.auto_receipt(action, targets, {**review.params, "wait": not args.no_wait,
                                                            "_match_batch": match})
     if known is not None:
-        if (result is None and store and known.batch_id and not any(
-                e.get("code") in ("supplement_target_mismatch", "batch_unavailable") for e in known.errors)):
-            # The same purchase is already under way under another plan code. Bind this approval to
-            # that batch before its pending receipt is cleared, or repeating the command would buy it again.
-            store.adopt(info, known.batch_id)
         result = known
     else:
         _check_time(issued)
-        options = dict(review.params, wait=not args.no_wait, preflight=True, tier="sba",
-                       max_credits=args.max_credits, idempotency_key=replay, _gap=info,
+        # The service keeps one order per key and answers the same key with it only when the body is the same.
+        # So the body must not depend on how the caller waits: the wait is done here by polling.
+        options = dict(review.params, wait=False, poll=not args.no_wait, preflight=True, tier="sba",
+                       max_credits=args.max_credits, idempotency_key=replay, _gap=info, _issued=issued, _approval=approval,
                        _auto_receipt=pending, _review_quote=check, _match_batch=match)
         if action == "search":
             result = provider.search(targets, **options)

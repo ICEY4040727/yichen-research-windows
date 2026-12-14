@@ -109,6 +109,38 @@ def parse_metric_count(value: Any) -> Tuple[Optional[int], bool]:
     return int(round(num * mult)), approx
 
 
+def _mail_year(raw: str) -> Optional[str]:
+    """The field that email.utils reads as the year. It follows the first steps of that parser and nothing else."""
+    data = raw.split()
+    if not data:
+        return None
+    if data[0].endswith(",") or data[0].lower() in ("mon", "tue", "wed", "thu", "fri", "sat", "sun"):
+        del data[0]
+    else:
+        comma = data[0].rfind(",")
+        if comma >= 0:
+            data[0] = data[0][comma + 1:]
+    if len(data) == 3:  # the older form 06-Nov-94
+        parts = data[0].split("-")
+        if len(parts) == 3:
+            data = parts + data[1:]
+    if len(data) == 4:
+        sign = data[3].find("+")
+        if sign == -1:
+            sign = data[3].find("-")
+        data[3:] = [data[3][:sign], data[3][sign:]] if sign > 0 else [data[3], ""]
+    if len(data) < 5:
+        return None
+    year, clock, zone = data[2], data[3], data[4]
+    if year.find(":") > 0:
+        year, clock = clock, year
+    if year.endswith(","):
+        year = year[:-1]
+    if year and not year[0].isdigit():
+        year, zone = zone, year
+    return year or None
+
+
 def normalize_timestamp(value: Any) -> Optional[str]:
     """Normalize Unix epoch (s/ms) or ISO string to ISO-8601 UTC."""
     if value is None or isinstance(value, bool):
@@ -152,7 +184,21 @@ def normalize_timestamp(value: Any) -> Optional[str]:
     try:
         from email.utils import parsedate_to_datetime
 
-        dt3 = parsedate_to_datetime(raw)
+        plain = raw
+        while "(" in plain:  # a note in brackets is not part of the date, and never its year
+            shorter = re.sub(r"\([^()]*\)", " ", plain)
+            if shorter == plain:
+                break
+            plain = shorter
+        dt3 = parsedate_to_datetime(plain)
+        # The mail parser moves any year below 100 into 1969-2068, even one written as 0000 or 099, and it
+        # can take a zone offset for the year. Keep the date only if the field it read as the year is a plain
+        # number that gives this very year, written with two digits or in full.
+        year = _mail_year(plain)
+        if not year or not re.fullmatch(r"[0-9]{1,4}", year) or (len(year) > 2 and int(year) < 100):
+            return None
+        if int(year) + (0 if int(year) >= 100 else 1900 if int(year) > 68 else 2000) != dt3.year:
+            return None
         if dt3.tzinfo is None:
             dt3 = dt3.replace(tzinfo=timezone.utc)
         return dt3.astimezone(timezone.utc).replace(microsecond=0).isoformat()

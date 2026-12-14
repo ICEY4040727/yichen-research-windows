@@ -50,7 +50,7 @@ All three support search, posts, first-page comments and profiles. Reddit also s
 
 ## Free results and optional supplements
 
-The 0.8.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.8.1 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -225,7 +225,7 @@ yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --in
 1. Check invalid inputs, estimates, reservations and transcription terms. Speech recognition may be charged by the minute. A free-account upper bound applies only to that provider account class. Use the returned quote for the requested page size.
 2. Only with approval for five credits, for example, run `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait`. Before submission the CLI checks availability and price. The required local ceiling rejects an unbounded estimate. The service settles actual charges.
 3. Save partial results, including any free items in a mixed request. Resume with `batch <id> --wait` or `batch <id> --offset <next_offset>` for a completed batch. Count batch-level charges once across reads.
-4. The CLI journals unresolved fingerprints, operation IDs and batch IDs under `.research-state/` or `YICHEN_RESEARCH_STATE_DIR`. Keep the same credentials, directory, inputs and idempotency key. A budgeted `auto` retry checks the original receipt before public coverage can change. It reads only the accepted paid batch. If its ID is missing, reconcile the account first.
+4. The CLI journals unresolved fingerprints, operation IDs and batch IDs under `.research-state/` or `YICHEN_RESEARCH_STATE_DIR`. Keep the same credentials, directory, inputs and idempotency key. A budgeted `auto` retry checks the original receipt before public coverage can change. It reads only the accepted paid batch. If its ID is missing, reconcile the account first. Since 0.8.1 the journal also records when each purchase was delivered. A gap supplement whose confirmation was issued before that delivery, or while the same request is still undelivered, reads that batch back and is not charged again.
 5. Read `charged_credits` as the original batch total and `new_charged_credits` as the cost added by this call. The service may return `Idempotent-Replayed` for the same key within 48 hours. A replay (`idempotent_replayed`) and an existing batch read (`batch_lookup`) add zero credits. A fresh submission after settlement can incur charges.
 6. Inspect `status`, `warnings`, `errors` and `extra.content_scope`. Treat `pending` and `unknown` as unsettled. Save JSON when using `aggregate` for analysis.
 

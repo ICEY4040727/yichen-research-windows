@@ -24,7 +24,7 @@ from ..social_free.catalog import normalize_platform, to_sba_platform
 from ..social_free.http_utils import redact_secrets, sanitize_public_target
 from .client import SocialBatchClient, SocialBatchError, TransportFn, _default_transport, valid_cursor
 from .free_preview import preview_single_url
-from .receipts import ReceiptStore
+from .receipts import ReceiptStore, Unrecorded
 
 
 class SocialBatchProvider(ResearchProvider):
@@ -265,18 +265,15 @@ class SocialBatchProvider(ResearchProvider):
                 params["sort"] = options.get("sort", "relevance" if action == "search" else "popular")
         return params
 
-    def auto_receipt(
-        self, action: str, targets: List[Any], options: Dict[str, Any],
-    ) -> Tuple[Optional[str], Optional[ResearchEnvelope]]:
-        """Look up the complete request before the set of free failures can change."""
-        store = self._receipts()
+    def request_identity(self, action: str, targets: List[Any], options: Dict[str, Any]) -> Optional[str]:
+        """The request as the journal names it: the action, the inputs as they are sent and the options that are billed."""
         action = {"posts": "post", "profiles": "profile", "comment": "comments"}.get(action, action)
-        if not store or action not in {"post", "profile", "comments", "search"}:
-            return None, None
+        if action not in {"post", "profile", "comments", "search"}:
+            return None
         try:
             self._check_filters(action, options)
         except SocialBatchError:
-            return None, None  # Unsupported paid filters stay on the original public route.
+            return None  # Unsupported paid filters stay on the original public route.
         original = targets
         if action == "profile":
             original = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
@@ -286,7 +283,17 @@ class SocialBatchProvider(ResearchProvider):
             except ValueError:
                 # A mixed input can contain invalid entries, handled separately by the router.
                 original = [options.get("platform"), targets]
-        identity = store.fingerprint(action, original, self._submission_params(action, options))
+        return ReceiptStore.fingerprint(action, original, self._submission_params(action, options))
+
+    def auto_receipt(
+        self, action: str, targets: List[Any], options: Dict[str, Any],
+    ) -> Tuple[Optional[str], Optional[ResearchEnvelope]]:
+        """Look up the complete request before the set of free failures can change."""
+        store = self._receipts()
+        action = {"posts": "post", "profiles": "profile", "comment": "comments"}.get(action, action)
+        identity = self.request_identity(action, targets, options) if store else None
+        if not identity:
+            return None, None
         active = store.lookup(identity)
         if not active or options.get("_identity_only"):
             return identity, None
@@ -309,9 +316,20 @@ class SocialBatchProvider(ResearchProvider):
         store = self._receipts()
         operation = None
         if store:
-            operation, known, created = store.reserve(action, targets, params, original=options.get("_auto_receipt"), gap=options.get("_gap"))
+            try:
+                operation, known, created = store.reserve(
+                    action, targets, params, original=options.get("_auto_receipt"), gap=options.get("_gap"),
+                    since=options.get("_issued"), approval=options.get("_approval"))
+            except Unrecorded as exc:
+                raise SocialBatchError(str(exc), code=exc.code) from None
             if known:
-                return self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"))
+                found = self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"))
+                if any(e.get("code") == "supplement_target_mismatch" for e in found.errors):
+                    try:  # a batch someone only named for this request, and its rows say otherwise
+                        store.forget(known, store.request(action, targets, params))
+                    except (OSError, sqlite3.Error):
+                        pass
+                return found
             if not created:
                 return self._unconfirmed(action)
             if not params["idempotency_key"]:
@@ -330,7 +348,7 @@ class SocialBatchProvider(ResearchProvider):
                                                code="budget_exceeded")
                     if options.get("_review_quote"):
                         options["_review_quote"](q, ceiling)
-            except Exception:
+            except BaseException:  # an interrupt too: nothing was sent, so the reservation must not outlive it
                 if store:
                     store.resolve(operation=operation)
                 raise
@@ -398,8 +416,9 @@ class SocialBatchProvider(ResearchProvider):
         match = options.get("_match_batch")
         if match:
             env.coverage.pop("history_pages", None)
-            if env.billing.get("settlement_pending") or payload.get("_poll_interrupted"):
-                # Partial pages cannot establish the identity of every approved input.
+            if (env.billing.get("settlement_pending") or payload.get("_poll_interrupted")
+                    or payload.get("_pagination_interrupted_offset") is not None):
+                # Partial pages cannot establish the identity of every approved input, for or against.
                 env.items = []
                 env.coverage["normalized_items"] = 0
                 return env
