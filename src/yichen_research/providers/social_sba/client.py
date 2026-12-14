@@ -76,6 +76,27 @@ def _default_transport(
         raise SocialBatchError(f"Network error contacting {safe_url_for_log(url)}: {redact_secrets(exc.reason)}") from exc
 
 
+def valid_cursor(token: Any) -> bool:
+    return isinstance(token, str) and re.fullmatch(r"pg_[0-9a-f]{32}", token) is not None
+
+
+def _set_page_options(payload: Dict[str, Any], history_only: bool, cursor: Optional[str]) -> None:
+    if not history_only and cursor is None:
+        return
+    targets = payload.get("targets") or []
+    if (not targets or not payload.get("include_posts", True) or not 1 <= payload.get("limit", 20) <= 50
+            or any(not isinstance(t, str) or not t.startswith("wechat_mp:") for t in targets)):
+        raise ValueError("Use WeChat Official Account targets with posts and a limit from 1 to 50.")
+    if history_only:
+        if not all(re.fullmatch(r"wechat_mp:gh_[a-zA-Z0-9_-]{3,64}", t) for t in targets):
+            raise ValueError("--history-only requires wechat_mp:gh_... account IDs.")
+        payload["history_only"] = True
+    if cursor is not None:
+        if len(targets) != 1 or not valid_cursor(cursor):
+            raise ValueError("Use one WeChat account and its previous next_cursor.")
+        payload["cursor"] = cursor
+
+
 class SocialBatchClient:
     """Thin REST client aligned with live SocialBatchAPI endpoints."""
 
@@ -201,6 +222,8 @@ class SocialBatchClient:
         queries: Optional[List[Dict[str, str]]] = None,
         include_transcript: Optional[bool] = None,
         include_posts: Optional[bool] = None,
+        history_only: bool = False,
+        cursor: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Call zero-cost POST /v1/quote.
@@ -242,6 +265,10 @@ class SocialBatchClient:
         if limit is not None:
             payload["limit"] = int(limit)
 
+        if history_only or cursor is not None:
+            if canonical_action != "profile":
+                raise ValueError("Only profile quotes accept history parameters.")
+            _set_page_options(payload, history_only, cursor)
         _, data = self._request("POST", "/v1/quote", json_body=payload, require_auth=False)
         return data
 
@@ -283,6 +310,8 @@ class SocialBatchClient:
         targets: List[str],
         *,
         include_posts: bool = True,
+        history_only: bool = False,
+        cursor: Optional[str] = None,
         limit: int = 20,
         fields: Optional[List[str]] = None,
         wait: bool = True,
@@ -297,6 +326,7 @@ class SocialBatchClient:
             "timeout": int(timeout),
             "format": "json",
         }
+        _set_page_options(payload, history_only, cursor)
         if fields:
             payload["fields"] = fields
         return self._request(

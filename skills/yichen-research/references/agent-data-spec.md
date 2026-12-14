@@ -188,6 +188,20 @@ Use both `--state-file` and `--stream` for local deduplication. Comments prefer 
 `aggregate` accepts saved result JSON. It reports platform counts, author count, medians, selected items and views relative to the median. Check `view_samples` and `like_samples` for the number of eligible records. An all-topic chart has zero view samples and a null view median. Legacy `hot_topic` values stored under views, likes, comments and bookmarks are excluded. Refresh old records for the corrected source units. Its budget estimates the selected items. The outer summary adds overhead. When present, `source` retains input status, warning and error counts, billing and recovery fields. Markdown is a reading view and truncates long bodies. Keep the original JSON as evidence.
 
 
+## 公众号历史文章
+
+用公众号的 `gh_` 原始 ID 替换示例。下面的估价无需密钥，不提交订单。
+
+```sh
+yichen-research quote --action profile --target wechat_mp:gh_example --history-only --limit 20
+```
+
+历史目录包含标题、日期和链接。用户已同意支付本页费用且报价在上限内时，运行 `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 840`。每次下单前核对当前报价和剩余预算。多账号请按 `history_pages` 分开处理。
+
+下一页沿用同一账号、模式和条数，在估价和读取命令中都追加 `--cursor "$NEXT_CURSOR"`，变量填入上次返回的 `next_cursor`。缺少游标时停止，仅 `history_status=end` 表示上游已确认末页。批次恢复用已有批次 ID，避免重复下单。
+
+按文章链接读正文用 `posts`，默认包含可用的正文。当前目录和正文分别计费。需要正文时先按链接询价并核对授权，只有内嵌音视频转写才需要加 `--include-transcript`。
+
 ## Paid coverage
 
 2026-12-14 的 [REST 价格快照](https://socialbatchapi.com/v1/pricing)。单位为积分。16 个平台各有作品、主页、评论、搜索四类操作。下表拆开主页选项、字幕与音频费用。价格字段数不能当成接口数。先用 `matrix --live` 看状态，用 `pricing` 看现价，以实际询价为准。

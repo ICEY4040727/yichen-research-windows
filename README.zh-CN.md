@@ -23,7 +23,7 @@ Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。Y
 
 ## 免费结果与按需补查
 
-0.6.2 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.6.3 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -170,6 +170,20 @@ printf '%s\n' '{"platform":"weibo","mode":"user","query":"央视新闻","results
 查美国等市场当前在投的商业广告，网络可达时优先用[广告资料库网页版](https://www.facebook.com/ads/library/)。[官方 API](https://www.facebook.com/ads/library/api/)覆盖近七年全球社会议题、选举与政治广告，以及近一年在英国或欧盟投放的各类广告。美国普通商业广告可能查不全。免费层的普通帖子搜索不能当作广告检索。
 
 API 要求核实身份和所在地。2026 年 12 月 12 日实测的一个注册流程没有中国大陆选项。若本人常住中国大陆且当前页面无法如实选择，请暂停申请。美国手机号和双重验证不能代替住址核实。`--region` 只筛选广告触达地。错误 `10/2332002` 表示权限不足，单凭它无法判断是否与地区有关。详见[核验与错误说明](skills/yichen-research/references/agent-data-spec.md#meta-ad-library)。
+
+## 公众号历史文章
+
+用公众号的 `gh_` 原始 ID 替换示例。下面的估价无需密钥，不提交订单。
+
+```sh
+yichen-research quote --action profile --target wechat_mp:gh_example --history-only --limit 20
+```
+
+历史目录包含标题、日期和链接。用户已同意支付本页费用且报价在上限内时，运行 `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 840`。每次下单前核对当前报价和剩余预算。多账号请按 `history_pages` 分开处理。
+
+下一页沿用同一账号、模式和条数，在估价和读取命令中都追加 `--cursor "$NEXT_CURSOR"`，变量填入上次返回的 `next_cursor`。缺少游标时停止，仅 `history_status=end` 表示上游已确认末页。批次恢复用已有批次 ID，避免重复下单。
+
+按文章链接读正文用 `posts`，默认包含可用的正文。当前目录和正文分别计费。需要正文时先按链接询价并核对授权，只有内嵌音视频转写才需要加 `--include-transcript`。
 
 ## 费用和断点恢复
 

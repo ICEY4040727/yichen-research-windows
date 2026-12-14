@@ -105,7 +105,7 @@ def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
             envelope.items = items
             envelope.coverage.update(incremental_stream=args.stream, incremental_skipped_seen=skipped,
                                      incremental_new_items=len(items))
-        _emit(envelope, as_markdown=args.format == "markdown", full_markdown=bool(args.state_file))
+        _emit(envelope, as_markdown=args.format == "markdown", full_markdown=bool(args.state_file or envelope.coverage.get("history_pages")))
         sys.stdout.flush()
         delivered = True
 
@@ -290,6 +290,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--no-posts", action="store_true")
     p_prof.add_argument("--no-wait", action="store_true")
     p_prof.add_argument("--idempotency-key", default=None)
+    for reader in (p_prof, p_quote):
+        reader.add_argument("--history-only", action="store_true",
+                            help="List WeChat Official Account articles using wechat_mp:gh_... without a bio lookup")
+        reader.add_argument("--cursor", help="Previous next_cursor for one WeChat profile with the same mode and limit")
 
     p_comm = sub.add_parser("comments", parents=[shared_opts], help="Fetch comments and replies")
     p_comm.add_argument("urls", nargs="+")
@@ -381,6 +385,18 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 raise SocialBatchError(f"Conflicting options: --provider {args.provider} and --tier {args.tier}.",
                                        status_code=400, code="tier_conflict")
             args.tier = forced
+        page_options = {}
+        if getattr(args, "history_only", False) or getattr(args, "cursor", None) is not None:
+            if args.command == "quote" and (args.action != "profile" or args.include_transcript):
+                raise ValueError("Article history requires quote --action profile without --include-transcript.")
+            if args.command == "profiles" and args.tier != "sba":
+                raise ValueError("Use --tier sba profiles for WeChat history, after approving the quote and --max-credits.")
+            if args.no_posts or not 1 <= args.limit <= 50 or getattr(args, "feed_kind", "all") != "all":
+                raise ValueError("WeChat history requires posts, default filters and --limit from 1 to 50.")
+            if args.history_only:
+                page_options["history_only"] = True
+            if args.cursor is not None:
+                page_options["cursor"] = args.cursor
         gap_quote.validate_flags(args)
         cache_hours = getattr(args, "cache_hours", 0)
         within = getattr(args, "within", None)
@@ -532,7 +548,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
             summary = aggregate_for_agent(items, token_budget=args.token_budget, top_n=args.top_n)
             # Keep evidence gaps and recovery information when shortening a public result.
             source = {key: raw[key] for key in ("status", "batch_id", "next_offset", "warnings", "follow_up",
-                                               "supplement_inputs", "review_required")
+                                               "supplement_inputs", "review_required", "history_status",
+                                               "next_cursor", "has_more", "history_pages", "article_count")
                       if key in raw}
             if isinstance(raw.get("billing"), dict):
                 billing = raw["billing"]
@@ -647,6 +664,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 limit=args.limit,
                 include_transcript=True if args.include_transcript else None,
                 include_posts=(not args.no_posts) if args.action == "profile" else None,
+                **page_options,
             )
             _emit(q)
             return 0
@@ -702,6 +720,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 **execution,
                 platform=args.platform,
                 include_posts=not args.no_posts,
+                **page_options,
                 feed_kind=args.feed_kind,
                 limit=args.limit,
                 wait=not args.no_wait,

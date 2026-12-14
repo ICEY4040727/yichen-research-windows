@@ -264,6 +264,11 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         "- " + " | ".join(header_bits),
     ]
 
+    for page in envelope.coverage.get("history_pages", []):
+        line = f"- WeChat input {page['input']} · {page['articles']} articles · history_status `{page['history_status']}`"
+        if page.get("next_cursor"):
+            line += f" · next_cursor `{page['next_cursor']}`"
+        lines.append(line)
     if envelope.coverage.get("supplement_inputs"):
         lines.append("- 补查原输入序号 " + ", ".join(map(str, envelope.coverage["supplement_inputs"])))
     review = envelope.coverage.get("follow_up")
@@ -345,7 +350,8 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         if metric_bits:
             lines.append("- metrics: " + ", ".join(metric_bits))
         if item.text:
-            lines.append(f"- text: {clean_text(item.text, max_chars=400)}")
+            full = envelope.action == "post" and item.platform == "wechat" and item.provider_id == "social_sba"
+            lines.append(f"- text: {clean_text(item.text, max_chars=None if full else 400)}")
         if item.transcript:
             lines.append(f"- transcript: {clean_text(item.transcript, max_chars=600)}")
 

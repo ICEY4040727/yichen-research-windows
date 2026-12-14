@@ -22,7 +22,7 @@ from ...core.normalize import (
 )
 from ..social_free.catalog import normalize_platform, to_sba_platform
 from ..social_free.http_utils import redact_secrets, sanitize_public_target
-from .client import SocialBatchClient, SocialBatchError, TransportFn, _default_transport
+from .client import SocialBatchClient, SocialBatchError, TransportFn, _default_transport, valid_cursor
 from .free_preview import preview_single_url
 from .receipts import ReceiptStore
 
@@ -98,6 +98,7 @@ class SocialBatchProvider(ResearchProvider):
                 "profile",
                 targets=norm_targets,
                 include_posts=options.get("include_posts"),
+                **{k: options[k] for k in ("history_only", "cursor") if k in options},
                 limit=options.get("limit"),
             )
         else:
@@ -248,6 +249,12 @@ class SocialBatchProvider(ResearchProvider):
             params["limit"] = int(options.get("limit", 20))
             if action == "profile":
                 params["include_posts"] = bool(options.get("include_posts", True))
+                # These keys also distinguish receipts for different pages. Preserve
+                # fingerprints for requests made before history was supported.
+                if options.get("history_only"):
+                    params["history_only"] = True
+                if options.get("cursor") is not None:
+                    params["cursor"] = options["cursor"]
             else:
                 params["sort"] = options.get("sort", "relevance" if action == "search" else "popular")
         return params
@@ -384,6 +391,7 @@ class SocialBatchProvider(ResearchProvider):
         env = self._to_envelope(action, payload, status_code=status_code)
         match = options.get("_match_batch")
         if match:
+            env.coverage.pop("history_pages", None)
             if env.billing.get("settlement_pending") or payload.get("_poll_interrupted"):
                 # Partial pages cannot establish the identity of every approved input.
                 env.items = []
@@ -458,7 +466,8 @@ class SocialBatchProvider(ResearchProvider):
         normalized: List[NormalizedItem] = []
         errors: List[Dict[str, Any]] = []
 
-        for entry in raw_items:
+        pages = []
+        for position, entry in enumerate(raw_items, 1):
             if not isinstance(entry, dict):
                 continue
             item_status = str(entry.get("status") or "completed").lower()
@@ -466,7 +475,7 @@ class SocialBatchProvider(ResearchProvider):
             target = entry.get("target") or entry.get("url")
             if item_status == "failed" or entry.get("error"):
                 raw_err = entry.get("error")
-                err_code = raw_err.get("code") if isinstance(raw_err, dict) else "upstream_failed"
+                err_code = raw_err.get("code") if isinstance(raw_err, dict) else entry.get("error_code") or "upstream_failed"
                 err_msg = raw_err.get("message") if isinstance(raw_err, dict) else str(raw_err or "failed")
                 errors.append(
                     {
@@ -491,6 +500,17 @@ class SocialBatchProvider(ResearchProvider):
             except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
                 records = []
             if records:
+                if action == "profile" and platform == "wechat" and "history_status" in result:
+                    status = result["history_status"]
+                    token = result.get("next_cursor")
+                    if status not in ("more", "end", "unknown", "stalled") or (status == "more" and not valid_cursor(token)):
+                        status = "unknown"
+                    page = {"input": position, "history_status": status,
+                            "has_more": {"more": True, "end": False}.get(status),
+                            "articles": sum(r.item_type == "post" for r in records)}
+                    if status == "more":
+                        page["next_cursor"] = token
+                    pages.append(page)
                 normalized.extend(records)
             else:
                 errors.append({"platform": platform, "code": "empty_result",
@@ -524,6 +544,8 @@ class SocialBatchProvider(ResearchProvider):
             "processing_targets": batch.get("processing", 0),
             "normalized_items": len(normalized),
         }
+        if pages:
+            coverage["history_pages"] = pages
         if payload.get("_pagination_interrupted_offset") is not None:
             coverage["next_offset"] = payload["_pagination_interrupted_offset"]
         billing = {

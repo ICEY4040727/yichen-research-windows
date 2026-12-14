@@ -20,7 +20,7 @@ All three support search, posts, first-page comments and profiles. Reddit also s
 
 ## Free results and optional supplements
 
-The 0.6.2 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.6.3 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -155,6 +155,20 @@ yichen-research --tier free search --query 'reddit:machine learning' --plan
 Use the [web library](https://www.facebook.com/ads/library/) where accessible for current commercial ads, including US campaigns. The [API](https://www.facebook.com/ads/library/api/) covers social issue, election and political ads worldwide over seven years and all ad types delivered in the UK or EU over the past year. A US commercial campaign may be absent. Public post search cannot verify ads.
 
 The API requires identity and location confirmation. One enrollment flow checked on 2026-12-12 lacked a mainland China option. If the applicant's real residence is missing, pause enrollment. A US number and two-factor login cannot replace residence verification. `--region` filters ad delivery. A permission error such as `10/2332002` alone cannot establish a geographic restriction. See [diagnostic details](skills/yichen-research/references/agent-data-spec.md#meta-ad-library).
+
+## WeChat Official Account history
+
+Replace the example with the account's original `gh_` ID. This quote requires no key and places no order.
+
+```sh
+yichen-research quote --action profile --target wechat_mp:gh_example --history-only --limit 20
+```
+
+After approval, use `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 840` for titles, dates and links. Check the current quote and remaining budget before each order. For multiple accounts, read `history_pages` separately.
+
+To continue one account, pass the last `next_cursor` as `--cursor "$NEXT_CURSOR"` to both commands, keeping the same account, mode and limit. Stop when the cursor is absent. Only `history_status=end` confirms the last page. Recover an existing batch by its ID to avoid a new order.
+
+Use `posts` with article links for available full text by default. Listing and reading articles are billed separately. Quote the links and confirm budget coverage before fetching. Use `--include-transcript` only for embedded audio or video transcription.
 
 ## Billing and recovery
 

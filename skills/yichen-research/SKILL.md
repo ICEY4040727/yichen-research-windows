@@ -13,6 +13,8 @@ Use the included CLI. Replace `yichen-research` in the examples with `python3 -I
 
 公开样本不足时先交付已有内容和数量，再按用户需求提示一次可选的批量扩展。星图报价、达人画像、巨量算数和蒲公英后台没有独立接口。只分析用户获准提供的导出，不承诺充值即可访问。
 
+公众号历史目录支持 `--history-only` 和 `--cursor`。按账号分开核对游标、费用和覆盖范围。文章链接由 `posts` 默认读取正文，目录和正文分开报价。参见[公众号历史文章](references/agent-data-spec.md#公众号历史文章)。
+
 ## Monid 免费补查
 
 默认不调用 Monid。用户已授权向 Monid 分享公开搜索词时，使用本机已登录的 Monid CLI，在普通免费内容搜索中加 `--allow-monid`。只在返回条数不足或全为待核线索时补查 Reddit、YouTube 和 TikTok，按编号和网址去重，保留原结果。遇到访问限制或来源冷却时跳过。不要把私密内容、登录链接或密钥放进命令。未安装、未登录或额度耗尽时继续使用原来源。不要因此自动转付费。

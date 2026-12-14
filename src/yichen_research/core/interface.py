@@ -527,6 +527,13 @@ class ResearchEnvelope:
                 "new_items": self.coverage.get("incremental_new_items"),
                 "skipped_seen": self.coverage.get("incremental_skipped_seen"),
             }
+        pages = self.coverage.get("history_pages")
+        if pages and self.provider_id == "social_sba":
+            if len(pages) == 1 and self.coverage.get("total_targets") == 1:
+                out.update({k: pages[0][k] for k in ("history_status", "has_more", "next_cursor") if k in pages[0]})
+                out["article_count"] = pages[0]["articles"]
+            else:
+                out["history_pages"] = pages
         if self.coverage.get("next_offset") is not None:
             out["next_offset"] = self.coverage["next_offset"]
         if self.errors:
