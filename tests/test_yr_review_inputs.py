@@ -118,16 +118,10 @@ class QuoteEntryTests(unittest.TestCase):
             self.assertEqual((rc, self.wire.paths), (0, ["/v1/quote"]))
             self.assertEqual(data["source"], "POST /v1/quote")
 
-    def test_explicit_mcp_needs_environment_key_before_any_network(self):
-        rc, data = self.cli("--mcp")
-        self.assertEqual((rc, data.get("code")), (2, "missing_api_key"))
-        self.assertEqual(self.wire.paths, [])
-
-    def test_native_authenticated_result_import_stays_offline(self):
-        rc, data = self.cli("--mcp-result", "-", stdin={"structuredContent":quote(LINKS[3:])})
-        self.assertEqual((rc, data["source"], self.wire.paths), (0, "batch_quote (import)", []))
-        self.assertEqual(self.cli("--mcp-result", "")[0], 2)
-        self.assertFalse(self.wire.paths)
+    def test_removed_transports_rejected_before_network(self):
+        for args in [("--mcp",), ("--mcp-result", "-")]:
+            self.assertEqual(self.cli(*args)[0], 2)
+            self.assertFalse(self.wire.paths)
 
     def test_embedded_cli_does_not_reuse_a_previous_commands_dotenv_key(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -136,8 +130,8 @@ class QuoteEntryTests(unittest.TestCase):
             with patch("yichen_research.cli._autoload_dotenv", lambda: read_fixture_env(path)), \
                     redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["matrix"]), 0)
-            rc, data = self.cli("--mcp")
-            self.assertEqual((rc, data.get("code"), self.wire.paths), (2, "missing_api_key", []))
+            self.assertEqual(self.cli()[0], 0)
+            self.assertEqual(self.wire.paths, ["/v1/quote"])
 
     def test_ordinary_command_can_use_its_own_dotenv_without_exporting_it(self):
         from yichen_research.core.registry import default_registry
@@ -159,19 +153,19 @@ class QuoteEntryTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
             self.assertEqual(self.wire.paths, ["/v1/quote"])
 
-    def test_mcp_redirect_never_follows_or_falls_through_to_another_transport(self):
+    def test_rest_redirect_never_follows_or_falls_through_to_another_transport(self):
         os.environ["SOCIALBATCH_API_KEY"] = "private_fixture"
         attempts = []
 
         def redirect(method, url, headers, body, timeout):
             attempts.append(url)
-            self.assertEqual(headers.get("Authorization"), "Bearer private_fixture")
+            self.assertNotIn("Authorization", headers)
             self.assertNotIn(b"private_fixture", body)
             return 307, {"Location": "https://elsewhere.invalid/mcp"}, b""
 
         self.wire = redirect
-        self.assertEqual(self.cli("--mcp")[0], 2)
-        self.assertEqual(attempts, ["https://socialbatchapi.com/mcp"])
+        self.assertEqual(self.cli()[0], 2)
+        self.assertEqual(attempts, ["https://socialbatchapi.com/v1/quote"])
 
     def test_tiktok_replay_keeps_stable_key_and_shows_no_new_charge(self):
         wire = self.wire

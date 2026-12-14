@@ -40,7 +40,9 @@ class RecipeBundleTests(unittest.TestCase):
                         parser.parse_args(args)
                 for link in re.findall(r"\]\(([^)]+\.md)\)", content):
                     self.assertTrue((doc.parent / link).is_file(), link)
-            self.assertIn("batch_quote", guide)
+            self.assertIn("--rest", guide)
+            self.assertNotIn("batch_quote", guide)
+            self.assertNotIn("--mcp", guide)
             cmd = [sys.executable, "-IB", str(target / "scripts/run.py"), "tiktok-comments"]
             for args, stdin in [
                 (["plan", "--links", "-"], "https://www.tiktok.com/@fixture/video/123456789"),

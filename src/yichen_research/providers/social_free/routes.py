@@ -16,7 +16,7 @@ from .recovery import Result
 
 SOURCES = (
     "aihot", "apizero", "apizero-archive", "arctic-id", "bili-basic", "bili-suggest", "carryfeed",
-    "douyin-player", "ego", "fediverse", "fx", "fx-zh", "linkedin-embed", "oembed", "pullpush", "pullpush-id",
+    "douyin-player", "ego", "fediverse", "fx", "fx-zh", "linkedin-embed", "monid", "oembed", "pullpush", "pullpush-id",
     "tikwm-topic", "uapi", "uapi-live", "wikidata", "xxapi", "ytdlp",
 )
 

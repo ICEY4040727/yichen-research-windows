@@ -324,6 +324,9 @@ def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str
     # Public media and browser helpers never need the parent process's provider credentials.
     allowed = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP",
                "SSL_CERT_FILE", "SSL_CERT_DIR")
+    if argv and os.path.basename(argv[0]).lower() in {"monid", "monid.exe"}:
+        allowed += ("XDG_CONFIG_HOME", "APPDATA", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+                    "https_proxy", "http_proxy", "no_proxy")
     proc = subprocess.run(
         argv,
         env={k: os.environ[k] for k in allowed if k in os.environ},

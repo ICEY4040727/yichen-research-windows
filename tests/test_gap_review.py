@@ -208,6 +208,17 @@ class TestFreeReview(unittest.TestCase):
             label_query_match(row, "OpenAI")
             self.assertEqual(row.extra["query_match"], expected)
 
+    def test_short_search_and_youtube_id(self):
+        r = Review(cli.build_parser().parse_args(["search", "--query", "youtube:coffee", "--limit", "30"]))
+        hit = item("youtube", "search_hit", title="coffee")
+        r.observe(*r.keys[0], [hit], [], [], [])
+        env = ResearchEnvelope("social_free", "social", "search", "completed", items=[hit])
+        r.finish(env)
+        self.assertIn("1/30", env.coverage["follow_up"]["notice"])
+        self.assertNotIn("plan", env.coverage["follow_up"])
+        r = Review(cli.build_parser().parse_args(["posts", "youtube:M7lc1UVf-VE"]))
+        self.assertEqual(r.selected(r.selector([1]))[1], ["https://www.youtube.com/watch?v=M7lc1UVf-VE"])
+
     def test_restricted_evidence_never_yields_a_plan(self):
         for cmd, hit in ((["search", "--query", "x:science"],
                           item("x", "search_hit", extra={"query_match": "unverified"})),
@@ -289,6 +300,39 @@ class TestFreeReview(unittest.TestCase):
         self.change, self.line = {}, {"canonical": A}
         self.assertEqual(self.fill(confirm)["code"], "invalid_quote")
         self.assertFalse(self.posts)
+
+    def test_batch_restores_plan_and_requote_cannot_resubmit(self):
+        self.reply = "pending"
+        free = self.review()
+        with patch("time.time", return_value=1800000000):
+            token = self.quote()["confirmation"]
+            self.fill(token)
+        paid = self.run_cli(["batch", "sample", "--wait"])
+        self.assertEqual(merge_gaps(free, paid)["count"], 2)
+        with patch("time.time", return_value=1800001000):
+            for code in (token, self.quote()["confirmation"]):
+                self.assertEqual(self.fill(code)["billing"]["new_charged_credits"], 0)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_unconfirmed_recovery_never_posts(self):
+        self.reply = "timeout"
+        code = self.quote()["confirmation"]
+        self.fill(code)
+        self.reply = "success"
+        result = self.run_cli([*BASE, "--fill-gaps", code, "--max-credits", "4", "--recover-batch", "sample"])
+        self.assertEqual(result["supplement_inputs"], [2])
+        self.assertEqual(self.fill(code)["billing"]["new_charged_credits"], 0)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_selected_inputs_only(self):
+        argv = ["comments", A.replace("601", "603"), B, "--limit", "4", "--no-wait"]
+        free = self.review(argv)
+        plan = free["follow_up"]["plan"]
+        for value in ("2,2", "2,1", "3", "0", "1-2"):
+            self.assertNotIn("confirmation", self.run_cli([*argv, "--quote-gaps", plan, "--inputs", value]))
+        quote = self.run_cli([*argv, "--quote-gaps", plan, "--inputs", "2", "--free-source", "monid"])
+        paid = self.run_cli([*argv, "--fill-gaps", quote["confirmation"], "--max-credits", "4"])
+        self.assertEqual(merge_gaps(free, paid)["supplement_inputs"], [2])
 
     def test_pending_resumes_only_by_batch(self):
         self.reply = "pending"

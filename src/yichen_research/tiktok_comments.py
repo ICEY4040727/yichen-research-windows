@@ -14,8 +14,8 @@ from .core.interface import CHARGE_FIELDS
 from .providers.social_free.adapter import SocialFreeProvider
 from .providers.social_sba.adapter import SocialBatchProvider
 from .providers.social_sba.client import DEFAULT_BASE_URL, SocialBatchError
-from .providers.social_sba.mcp_quote import (
-    approval, checked_cost, estimate, quote_call, quote_summary, structured_quote, verify_scope,
+from .providers.social_sba.comment_quote import (
+    approval, checked_cost, estimate, quote_summary, verify_scope,
 )
 
 
@@ -25,11 +25,8 @@ def add_command(sub) -> None:
     plan = steps.add_parser("plan", help="Offline. Deduplicate links and preview both groups")
     trial = steps.add_parser("trial", allow_abbrev=False, help="Opt in to a free public sample on at most three videos")
     trial.add_argument("--confirm-public", action="store_true", help="Allow public TikTok and TikWM reads")
-    quote = steps.add_parser("quote", allow_abbrev=False, help="Estimate via keyless REST or use authorized batch_quote")
-    mode = quote.add_mutually_exclusive_group()
-    mode.add_argument("--mcp-result", metavar="FILE", help="Check a native batch_quote result offline (- for stdin)")
-    mode.add_argument("--rest", action="store_true", help="Use only keyless POST /v1/quote (default)")
-    mode.add_argument("--mcp", action="store_true", help="Authorize MCP estimates with the runtime SOCIALBATCH_API_KEY")
+    quote = steps.add_parser("quote", allow_abbrev=False, help="Estimate via keyless REST")
+    quote.add_argument("--rest", action="store_true", help="Use keyless POST /v1/quote (default)")
     fetch = steps.add_parser("fetch", allow_abbrev=False, help="Paid REST only after separate approval and a credit limit")
     fetch.add_argument("--confirm", metavar="CODE", help="Approval code from the exact group quote")
     fetch.add_argument("--max-credits", type=int, help="Approved positive per-call ceiling in credits")
@@ -75,7 +72,7 @@ def _plan(groups: dict, duplicates: int, limit: int) -> dict:
               "unique_videos": sum(map(len, groups.values())), "limit": limit}
     for part, urls in groups.items():
         result[part] = {"videos": len(urls), "max_comments": len(urls) * limit,
-                        "urls": urls, "mcp_quote": quote_call(urls, limit) if urls else None}
+                        "urls": urls, "rest_quote": {"action": "comments", "urls": urls, "limit": limit} if urls else None}
     return result
 
 
@@ -172,18 +169,12 @@ def run(args) -> tuple[int, dict]:
         if not urls:
             raise ValueError("No remaining videos. Nothing sent.")
         if args.step == "quote":
-            if args.mcp_result is not None:
-                if args.mcp_result == args.links == "-":
-                    raise ValueError("Standard input can be read only once.")
-                raw = structured_quote(json.loads(read_input(args.mcp_result, 2 * 1024 * 1024).decode("utf-8-sig")))
-                source = "batch_quote (import)"
-            else:
-                source, raw = estimate(urls, args.limit, use_mcp=args.mcp)
+            source, raw = estimate(urls, args.limit)
             return 0, quote_summary(source, raw, urls, args.part, args.limit)
         return _report(_fetch(args, urls), urls, args.part, paid=True)
     except SocialBatchError as exc:
         safe = {"budget_exceeded", "budget_unknown", "missing_api_key", "action_unavailable",
-                "invalid_quote", "preflight_failed", "mcp_unavailable"}
+                "invalid_quote", "preflight_failed"}
         code = exc.code if isinstance(exc.code, str) and exc.code in safe else "service_unavailable"
         return 2, {"code": code, "error": "Check the quote, access and original batch before retrying."}
     except (csv.Error, UnicodeError, OSError, sqlite3.Error, json.JSONDecodeError, RecursionError):

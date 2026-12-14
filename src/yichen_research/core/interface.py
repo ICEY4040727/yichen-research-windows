@@ -498,7 +498,7 @@ class ResearchEnvelope:
             b_out = {
                 k: v
                 for k, v in self.billing.items()
-                if k in ("charged_credits", "charged_usd", *CHARGE_FIELDS) and v is not None
+                if k in ("charged_credits", "charged_usd", "monid_alert", *CHARGE_FIELDS) and v is not None
             }
             if settlement_unknown:
                 b_out["charged_credits"] = None

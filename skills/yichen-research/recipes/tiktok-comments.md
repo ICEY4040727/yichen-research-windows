@@ -29,9 +29,7 @@ yichen-research tiktok-comments analyze first.items.csv rest.items.csv --evidenc
 yichen-research tiktok-comments trial --links videos.txt --limit 20 --confirm-public
 ```
 
-**只询价**。用户允许分享所选链接后，优先使用宿主已授权的 SocialBatchAPI MCP 工具 `batch_quote`。按下方模板询价，直接把结构化结果交给 `--mcp-result` 离线核对。没有授权的原生工具时，`quote` 默认直连免密钥 `POST /v1/quote`，也可显式加 `--rest`。两组分别询价。预留与最终扣费分开报告。
-
-只有用户另行授权本地 MCP 询价时才用 `--mcp`。通过凭据管理器向进程注入 `SOCIALBATCH_API_KEY`。命令不读 `.env`，缺少凭据时不联网。只向 `https://socialbatchapi.com/mcp` 发送鉴权请求，不跟随重定向。缺工具或鉴权被拒时可回退免密钥 REST，检查输出的 `source`。
+**只询价**。获准分享所选链接后，通过免密钥 REST 接口 `POST /v1/quote` 查询本组价格。分组询价，每次只运行获准的一组。区分预留和最终扣费。
 
 ## English
 
@@ -60,48 +58,16 @@ yichen-research tiktok-comments analyze first.items.csv rest.items.csv --evidenc
 yichen-research tiktok-comments trial --links videos.txt --limit 20 --confirm-public
 ```
 
-**Estimate only.** Get permission to share the selected links. Prefer the host's authorized SocialBatchAPI MCP tool `batch_quote`. Check its structured result offline with `--mcp-result`. Without a native quote, `quote` uses keyless `POST /v1/quote` directly by default. The explicit `--rest` option does the same. Quote each group separately. Distinguish reservations from final charges.
+**Estimate only.** After obtaining permission to share the selected links, call the keyless REST endpoint `POST /v1/quote`. Run only the approved group. Quote remaining links separately. Distinguish the reservation from the final charge.
 
-Use `--mcp` only with separate approval for local MCP estimates. Have a credential manager inject `SOCIALBATCH_API_KEY` into the process. The command skips `.env` and stops before any request if the key is missing. It authenticates only at `https://socialbatchapi.com/mcp` and refuses redirects. If the tool is missing or access is denied, it can fall back to keyless REST. Check `source`.
+## 分组询价 · Quote one group
 
-## Agent 使用 MCP · Native MCP calls
+第一组使用 `trial`。获得单独授权后，如需询价其余视频，将 `trial` 改为 `remaining`。
 
-由宿主配置 SocialBatchAPI 数据服务，地址为 `https://socialbatchapi.com/mcp`，传输选 Streamable HTTP。凭据只放在宿主管理的安全凭据区。不要在对话、示例、命令行、配置明文或日志里放密钥。用 `tools/list` 核对实际工具。只把选中组的 `mcp_quote` 对象作为 `tools/call` 参数，使用返回的 `structuredContent`。没有结构化报价就停下或另用免密钥 REST 估价。
-
-Configure SocialBatchAPI in the agent host at `https://socialbatchapi.com/mcp` using Streamable HTTP. Keep credentials in the host secret store, outside chat, examples, shell arguments, plain configuration and logs. Inspect `tools/list`. Pass the selected group's `mcp_quote` object as the `tools/call` parameters. Use only `structuredContent`. If unavailable, stop or use the keyless REST estimate.
-
-```json
-{"name":"batch_quote","arguments":{"action":"comments","urls":["https://www.tiktok.com/@tiktok/video/7106594312292453675"],"limit":20}}
-```
+Use `trial` for the first group. To quote the rest with separate permission, replace `trial` with `remaining`.
 
 ```sh
-yichen-research tiktok-comments quote --links videos.txt --part remaining --limit 20 --mcp-result quote.json
-yichen-research tiktok-comments quote --links videos.txt --part trial --limit 20
-yichen-research tiktok-comments quote --links videos.txt --part remaining --limit 20
-```
-
-另获授权后可用本地 MCP 询价。Only with separate permission for local MCP.
-
-```sh
-yichen-research tiktok-comments quote --links videos.txt --part remaining --limit 20 --mcp
-```
-
-当前不能依靠 `batch_comments` 强制逐单限额。本流程不自动调用它，不把预算塞进未声明的字段。已受理的批次才可用 `batch_status`，使用本地保管的批次号，按返回的任务总数和已读数量分页。排队中只查原单。未拿到批次号先对账。不要跨 MCP 和 REST 重发。
-
-This workflow never auto-submits `batch_comments`. Its per-call spending cap cannot be assumed. Do not invent a budget parameter. For an already accepted batch, use `batch_status` with the privately held ID. Page by jobs read and total jobs. Poll only the original batch. Reconcile an uncertain submission before any retry. Never switch transports and submit again.
-
-下表供核对原生工具参数。当前取数只选控制台或下方带确认的 REST。幂等键不能代替预算控制。
-
-Use this table to inspect native arguments. Collect through the console or the approved REST path below. Idempotency alone cannot enforce a budget.
-
-| 原生工具 / Tool | 参数映射 / Argument mapping | 边界 / Scope |
-| --- | --- | --- |
-| `batch_quote` | `action=comments`, `urls`, `limit` | 仅估价 / Estimate only |
-| `batch_comments` | `urls`, `limit`, `sort=popular`, `format=json`, `wait=false`, `idempotency_key` | 本流程不调用 / Disabled here |
-| `batch_status` | `batch_id`, `offset`, `limit`, `format=json` | 只查已受理的原单 / Accepted jobs only |
-
-```json
-{"name":"batch_status","arguments":{"batch_id":"<local batch ID>","offset":0,"limit":200,"format":"json"}}
+yichen-research tiktok-comments quote --links videos.txt --part trial --limit 20 --rest
 ```
 
 ## 可选的付费 REST · Optional paid REST

@@ -13,7 +13,7 @@ from .providers.social_free.http_utils import PRIVATE_TEXT, redact_secrets, vali
 
 ACTIONS = {"posts": "post", "profiles": "profile", "comments": "comments", "search": "search"}
 # A hint is not consent. Nothing in this list relaxes the router's _NO_AUTO_CHARGE.
-_RETRY = {"public_search_limited", "public_search_unavailable", "public_quota_exhausted",
+_RETRY = {"yt_dlp_missing", "public_search_limited", "public_search_unavailable", "public_quota_exhausted",
           "public_read_limited", "public_timeout", "public_parse_failed", "fetch_failed",
           "search_unavailable", "unavailable"}
 _RESTRICTED = {"public_login_required", "public_access_required", "public_identity_mismatch",
@@ -86,12 +86,12 @@ def _public_value(action, platform, value):
 
 
 def _scope_issue(args):
-    if (getattr(args, "search_type", "content") != "content" or getattr(args, "region", None)
+    if (getattr(args, "free_source", "") not in ("", None, "monid") or getattr(args, "search_type", "content") != "content" or getattr(args, "region", None)
             or (args.command == "search" and args.sort != "relevance")
             or (args.command == "comments" and args.sort != "popular")
             or getattr(args, "location", "") or getattr(args, "feed_kind", "all") != "all"
             or any(getattr(args, k, None) for k in (
-                "expand_thread", "include_media", "include_replies", "within", "free_source",
+                "expand_thread", "include_media", "include_replies", "within",
                 "allow_aihot", "candidates", "no_index", "no_primary_index", "cache_hours",
                 "recheck_cache", "state_file", "browser_read", "plan"))):
         return "different_scope"
@@ -117,9 +117,15 @@ class Review:
         self.scope_issue = _scope_issue(args)
         self.counts = Counter(self._identity(key) for key in self.keys)
         self.rows = {}
+        self.short = {}
 
     def _identity(self, key):
-        return (post_key(*key) or key) if self.action in {"post", "comments"} else key
+        return (post_key(key[0], self.wire_value(*key)) or key) if self.action in {"post", "comments"} else key
+
+    def wire_value(self, plat, value):
+        if self.action in {"post", "comments"} and plat == "youtube" and re.fullmatch("[A-Za-z0-9_-]{11}", value):
+            return "https://www.youtube.com/watch?v=" + value
+        return value
 
     def blocked(self, key):
         plat, value = key
@@ -127,7 +133,7 @@ class Review:
             return "different_scope"
         if self.action not in PLATFORM_FUNCTION_MATRIX.get(plat, {}).get("paid", []):
             return "unsupported"
-        if not _public_value(self.action, plat, value):
+        if not _public_value(self.action, plat, self.wire_value(plat, value)):
             return "check_public_input"
         if plat == "facebook" and self.action in {"post", "comments"}:
             u = urlsplit(value)
@@ -165,6 +171,9 @@ class Review:
         elif self.action == "search" and all(i.extra.get("query_match") == "unverified"
                                              or i.extra.get("content_scope") == "indexed_links" for i in items):
             reason = "unverified_leads"
+        if (self.action == "search" and items and not self.blocked(key) and not evidence & _RESTRICTED
+                and (len(items) < self.params["limit"] or "query_match_unconfirmed" in evidence)):
+            self.short[key] = len(items)
         if reason:
             blocked = next(iter(sorted(evidence & _RESTRICTED)), None)
             if reason in {"empty_or_unverified", "identity_candidates_only"}:
@@ -176,12 +185,20 @@ class Review:
         return "g1." + "-".join(map(str, positions)) + "." + scope
 
     def selected(self, selector):
+        selector, sep, subset = selector.partition("~")
         if not re.fullmatch(r"g1\.[1-9]\d{0,5}(?:-[1-9]\d{0,5}){0,99}\.[0-9a-f]{32}", selector, re.ASCII):
             raise ValueError("Invalid gap plan. Review the original public inputs again.")
         positions = [int(s) for s in selector.split(".")[1].split("-")]
         if (positions != sorted(set(positions)) or positions[-1] > len(self.keys)
                 or self.selector(positions) != selector):
             raise ValueError("The action, targets, filters or limits changed. Review again.")
+        if sep:
+            if not re.fullmatch(r"[1-9][0-9]{0,5}(?:-[1-9][0-9]{0,5}){0,99}", subset):
+                raise ValueError("Use --inputs 1,3 with eligible input numbers.")
+            chosen = list(map(int, subset.split("-")))
+            if chosen != sorted(set(chosen)) or not set(chosen) <= set(positions):
+                raise ValueError("Choose unique eligible inputs in ascending order.")
+            positions = chosen
         targets = []
         for n in positions:
             key = self.keys[n - 1]
@@ -193,7 +210,7 @@ class Review:
             elif self.action == "profile" and not value.startswith(("https://", "http://")):
                 targets.append(p + ":" + value)
             else:
-                targets.append(value)
+                targets.append(self.wire_value(p, value))
         return positions, targets
 
     def finish(self, env):
@@ -238,6 +255,12 @@ class Review:
             out["notice"] = "没有适合直接询价的缺口。保留已有结果，核对权限、范围或原始链接。"
         else:
             out["notice"] = "免费查询已完成。如需批量扩展，可选 SocialBatchAPI 按量付费服务。" + _ELIGIBLE
+        if self.short and not manual and not candidates and not env.errors and all(not self.blocked(k) for k in self.keys):
+            out["shortfalls"] = [dict(input=n, returned=self.short[k], requested=self.params["limit"])
+                                 for n, k in enumerate(self.keys, 1) if k in self.short]
+            out["notice"] = (f"免费搜索返回 {sum(self.short.values())}/{len(self.short)*self.params['limit']} 条"
+                             "（不足或相关性待核验）。可另选 SocialBatchAPI 付费批量扩展，不保证新增。"
+                             "同意分享后先询价，确认积分上限后才提交。" + _ELIGIBLE)
         if "SocialBatchAPI" in out["notice"]:
             out["pricing"] = PRICING
         env.coverage["follow_up"] = out

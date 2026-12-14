@@ -2,6 +2,7 @@
 
 本页列出 16 个平台。用 `yichen-research setup 平台名 --format markdown` 单独查询。
 
+- 付费查询限公开作品、主页、评论、搜索及支持的字幕选项。星图、巨量算数和蒲公英后台不在范围内。用 matrix --live 和 pricing 查看状态与现价。
 - 本页离线生成，只列配置条件。需要 Python 3.9 或更新版本。公开层默认无需账号或 API 密钥。使用 --tier free 限定公开来源。搜索词可能发给第三方索引，请勿输入私密内容。
 - 加 --explain 查看 attempts 中各条路径的结果。index_a 为 Exa，index_b 为 You.com，anonymous_index 为免密钥 AnySearch。用 --no-primary-index 跳过前两家，用 --no-index 停用三家、Wikidata 和 Hacker News 的 Algolia 搜索。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。只想在已知来源里匹配时可用 --within，私密资料请用本地层。
 - 公开搜索或微博、Reddit 合集可加 --plan 离线生成站点检索式。用可靠公开来源填好 input.results 后，将 input 对象交给 --candidates 文件名。导入不会重复检索。用 --read-limit 0 可关闭搜索的可选补读。仅在明确需要故障时的历史链接时启用 --cache-hours 1 到 168。
@@ -186,7 +187,7 @@ yt-dlp、频道与播放列表 Atom、视频页、字幕、社区、oEmbed、Ret
 
 - **公开入口**　搜索、主页、单条详情、预览、合集
 - **受限入口**　评论
-- **补充来源**　频道合集先核对频道编号及订阅项的归属。订阅源暂时不可用时可读同频道的视频页，channel_videos_only 只包含该页可见视频样本，不代表完整频道或播放列表。公开评论可选 ytdlp，默认只取主评论。--include-replies 与主评论共用上限，latest 取最新，默认优先热门。最多尝试 100 条，关闭评论或地区受限时可能为空。
+- **补充来源**　频道合集先核对频道编号及订阅项的归属。订阅源暂时不可用时可读同频道的视频页，channel_videos_only 只包含该页可见视频样本，不代表完整频道或播放列表。公开评论可选 ytdlp，默认只取主评论。--include-replies 与主评论共用上限，latest 取最新，默认优先热门。最多尝试 100 条，关闭评论或地区受限时可能为空。 可选 Monid CLI，登录后用 --free-source monid 查询，或用 --allow-monid 在公开搜索不足时补查。仅限标价为零的 sft 接口。
 
 ```sh
 yichen-research --tier free profiles youtube:@3blue1brown --no-posts
@@ -211,7 +212,7 @@ Arctic Shift 帖子、社区、用户摘要、前缀搜索及评论树，另有 
 
 - **公开入口**　单条详情、预览、评论、合集
 - **受限入口**　搜索、主页、搜人
-- **补充来源**　评论可用 pullpush 或 arctic-id 逐条核对归属，作者可用 arctic-id 查可见归档身份。作者和版块资料可用 pullpush-id 从 PullPush 取得编号后由 Arctic Shift 复核。版块列表可指定 pullpush。r/版块名 后可接 /rules、/about、/wiki 查归档资料，可能缺失或过时。
+- **补充来源**　评论可用 pullpush 或 arctic-id 逐条核对归属，作者可用 arctic-id 查可见归档身份。作者和版块资料可用 pullpush-id 从 PullPush 取得编号后由 Arctic Shift 复核。版块列表可指定 pullpush。r/版块名 后可接 /rules、/about、/wiki 查归档资料，可能缺失或过时。 可选 Monid CLI，登录后用 --free-source monid 查询，或用 --allow-monid 在公开搜索不足时补查。仅限标价为零的 sft 接口。
 
 ```sh
 yichen-research --tier free collection reddit:r/MachineLearning --limit 2
@@ -251,7 +252,7 @@ yichen-research --tier free collection x:media/NASA --limit 3
 
 - **公开入口**　热榜、搜人、单条详情、预览、评论、主页
 - **受限入口**　搜索、合集
-- **补充来源**　详情可用 ytdlp。话题搜索可指定 tikwm-topic 核对同名话题，不能推断视频命中量。
+- **补充来源**　详情可用 ytdlp。话题搜索可指定 tikwm-topic 核对同名话题，不能推断视频命中量。 可选 Monid CLI，登录后用 --free-source monid 查询，或用 --allow-monid 在公开搜索不足时补查。仅限标价为零的 sft 接口。
 
 ```sh
 yichen-research --tier free search --query 'tiktok:tiktok' --search-type user --limit 3

@@ -107,6 +107,25 @@ class LiveContracts(unittest.TestCase):
         self.assertIn("replies_unavailable", e.to_public_dict()["warnings"])
         p.sba.fetch.assert_not_called()
 
+    def test_official_before_limited_index_and_quota_falls_back_free(self):
+        router = TieredSocialProvider(api_key="fixture")
+        router.free.can_handle_natively = Mock(return_value=False)
+        router.official.can_handle = Mock(return_value=True)
+        events = []
+        def official(*args, **kwargs):
+            events.append("official")
+            return ResearchEnvelope("social_official", "social", "search", "failed",
+                                    errors=[dict(platform="youtube", query="coffee", code="official_quota_unavailable")])
+        def public(*args, **kwargs):
+            events.append("free")
+            return ResearchEnvelope("social_free", "social", "search", "completed")
+        router.official.search = official
+        router.free.search = public
+        router.sba.search = Mock(side_effect=AssertionError("unexpected charge"))
+        router.search(["youtube:coffee"], max_credits=1)
+        self.assertEqual(events, ["official", "free"])
+        router.sba.search.assert_not_called()
+
     def test_explicit_douyin_transcript_supplements_public_video(self):
         cmd = Mock(return_value=(0, json.dumps({"title":"Public video","id":"7400000000001"}), ""))
         off = SocialOfficialProvider(douyin_cli_bin="fixture", cmd_runner=lambda *_: (

@@ -31,7 +31,7 @@ from .quality import linkedin_profile_url
 from .recovery import Result, reddit_feed, reddit_user_feed, scoped_posts, subreddit_query, tiktok_tag_posts
 from .hot import HOT_SUPPORTED_PLATFORMS, fetch_hot
 from .routes import Route, archive_author, routes
-from . import bili_lists, discussion, meta_posts, page_extract, references, x_sources
+from . import monid, bili_lists, discussion, meta_posts, page_extract, references, x_sources
 from .http_utils import CmdRunner, HttpTransport, default_cmd_runner, default_http_transport, redact_secrets
 from .platforms_cn import (
     bilibili_collection,
@@ -112,6 +112,7 @@ class SocialFreeProvider(ResearchProvider):
         self.no_primary_index = False
         self.explain = False
         self.free_source = ""
+        self.allow_monid = False
         self.allow_aihot = False
         self.browser_read = False
         self.cache_hours = 0
@@ -153,6 +154,7 @@ class SocialFreeProvider(ResearchProvider):
         return act in cov.tier1_native or act in cov.tier1_limited
 
     def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
+        options["_monid"] = {}
         default_platform = normalize_platform(options.get("platform"))
         limit = int(options.get("limit", 20))
         search_type = str(options.get("search_type", "content")).lower()
@@ -308,6 +310,9 @@ class SocialFreeProvider(ResearchProvider):
                 )
 
             finally:
+                if self.allow_monid:
+                    monid.supplement(self.cmd_runner, plat, qtext, limit, options,
+                                     all_items, errors, warnings, first_item, first_error)
                 if self.gap_review is not None:
                     self.gap_review.observe(plat, qtext, all_items[first_item:], errors[first_error:],
                                             warnings[first_warning:], attempts)
@@ -327,6 +332,9 @@ class SocialFreeProvider(ResearchProvider):
                                "browser_context", "browser_gate", "browser_unavailable", "suggestions_only"}
                          for w in warnings)
         status = "completed" if all_items and not errors and not incomplete else ("partial" if all_items else "failed")
+        billing = monid.settlement(options, errors)
+        if billing.get("monid_alert"):
+            status = "failed"
         return ResearchEnvelope(
             provider_id=self.provider_id,
             domain=self.domain,
@@ -339,7 +347,7 @@ class SocialFreeProvider(ResearchProvider):
                 "warnings": list(dict.fromkeys(warnings)),
                 "returned_items": len(all_items),
             },
-            billing={"charged_credits": 0, "charged_usd": 0.0},
+            billing=billing,
             hygiene=compute_hygiene_stats(raw_blobs, all_items),
             errors=errors,
         )
@@ -635,6 +643,7 @@ class SocialFreeProvider(ResearchProvider):
         return warnings
 
     def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
+        options["_monid"] = {}
         act = _canonical_action(action)
         if act == "hot":
             if not targets:
@@ -755,6 +764,9 @@ class SocialFreeProvider(ResearchProvider):
         status = "partial" if all_items else "failed"
         if all_items and not errors and not warnings:
             status = "preview" if action == "preview" else "completed"
+        billing = monid.settlement(options, errors)
+        if billing.get("monid_alert"):
+            status = "failed"
         return ResearchEnvelope(
             provider_id=self.provider_id,
             domain=self.domain,
@@ -768,7 +780,7 @@ class SocialFreeProvider(ResearchProvider):
                 "failed_targets": len(errors),
                 "returned_items": len(all_items),
             },
-            billing={"charged_credits": 0, "charged_usd": 0.0},
+            billing=billing,
             hygiene=compute_hygiene_stats(raw_blobs, all_items),
             errors=errors,
         )
@@ -1224,6 +1236,8 @@ class SocialFreeProvider(ResearchProvider):
         mode = "user" if user else search_type
         steps = options["_attempts"]
         source = options.get("free_source") or self.free_source
+        if source == "monid":
+            return monid.read(self.cmd_runner, platform, "search", query, limit, options)
         def supplemental(name: str) -> Result:
             if name == "aihot" and platform == "x" and mode == "content":
                 return self._aihot(query, limit, options)
@@ -1389,6 +1403,8 @@ class SocialFreeProvider(ResearchProvider):
             raise PublicSourceError("public_read_limited", "Previous X read limit has not expired.", delay=delay)
         options = dict(options, browser_read=bool(self.browser_read or options.get("browser_read")) and platform not in stops)
         try:
+            if source == "monid":
+                return monid.read(self.cmd_runner, platform, action, value, int(options.get("limit", 20)), options)
             result = self._recover_fetch(action, platform, value, options, source, steps)
         except PublicSourceError as exc:
             if platform == "x" and action in {"post", "comments"} and exc.code == "public_read_limited":

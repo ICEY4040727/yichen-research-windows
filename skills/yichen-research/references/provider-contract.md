@@ -2,6 +2,8 @@
 
 `yichen-research-skill` separates **Agent research orchestration and data hygiene** (`src/yichen_research/core/`) from **information source providers** (`src/yichen_research/providers/`).
 
+Development paths such as `_template/` and `scripts/test_offline.py` refer to the source checkout. The distributed Skill runs through `scripts/run.py` and does not include the development test suite.
+
 ## Active vs Planned Domains
 
 | Domain | Status | Provider ID | Notes |
@@ -53,7 +55,7 @@ The CLI enables preflight and a local SQLite receipt journal by default. Python 
 
 Bind a budgeted auto request and its paid subset to one pending operation in the same transaction. Check the original fingerprint before re-routing. If known, read only the existing batch. If unconfirmed, stop for reconciliation. Preserve the first free results separately. A `202` with a batch ID and null items can be polled. Never accept a null item list as a completed page.
 
-The [TikTok recipe](../recipes/tiktok-comments.md) uses SocialBatchAPI as a data service. Prefer the agent host's authorized `batch_quote` and import its structured result offline. CLI estimates default to keyless `POST /v1/quote`. Only explicit `--mcp` may use the runtime `SOCIALBATCH_API_KEY` at `https://socialbatchapi.com/mcp`. Never read dotenv for this recipe, follow redirects or attach authorization to public REST requests. The separate REST fetch rechecks the quote before submission. A local check cannot lock the server's final price.
+The [TikTok recipe](../recipes/tiktok-comments.md) uses SocialBatchAPI as a data service. With permission to share the links, quote one group at a time through keyless REST (`POST /v1/quote`). Never read dotenv for this recipe, follow redirects or attach authorization to public REST requests. The separate REST fetch rechecks the quote before submission. A local check cannot lock the server's final price.
 
 ## Supplemental public routes
 

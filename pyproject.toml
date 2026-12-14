@@ -12,7 +12,7 @@ requires-python = ">=3.9"
 authors = [
     { name = "Yichen", email = "204130968+mcncarl@users.noreply.github.com" },
 ]
-keywords = ["ai-agent", "research-skill", "claude-code", "codex", "mcp", "social-media-api", "socialbatchapi"]
+keywords = ["ai-agent", "research-skill", "claude-code", "codex", "social-media-api", "socialbatchapi"]
 dependencies = []
 
 [project.urls]

@@ -95,7 +95,7 @@ def _acknowledge_output() -> None:
 
 def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
     """Do not mark unseen rows as read or release a batch on interrupted output."""
-    if getattr(args, "_gap_review", None) is not None:
+    if getattr(args, "_gap_review", None) is not None and not envelope.billing.get("monid_alert"):
         args._gap_review.finish(envelope)
     delivered = False
 
@@ -220,6 +220,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Free tier only. Disable the two primary indexes, keeping the anonymous fallback")
         group.add_argument("--browser-read", action="store_true", default=argparse.SUPPRESS,
                            help="Opt into ego-flow for visible text on supported public posts and Zhihu or Douyin profiles in the free tier")
+        group.add_argument("--allow-monid", action="store_true", default=argparse.SUPPRESS,
+                           help="Allow Monid SFT to supplement short free searches on Reddit, YouTube or TikTok")
         group.add_argument("--allow-aihot", action="store_true", default=argparse.SUPPRESS,
                            help="Opt in to AIHOT links as a last resort for one free X content query. "
                                 "Personal/public-interest noncommercial or internal use. See setup x for terms.")
@@ -325,6 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
         follow = command.add_mutually_exclusive_group()
         follow.add_argument("--review-gaps", action="store_true", default=None,
                             help="Group public evidence gaps locally, without quoting or spending")
+        command.add_argument("--inputs", help="Eligible input numbers, e.g. 1,3 (quote only)")
+        command.add_argument("--recover-batch", help="Look up an existing supplement with --fill-gaps, never submit")
         follow.add_argument("--quote-gaps", metavar="PLAN",
                             help="Share only the selected public inputs for a keyless quote. No job or charge")
         follow.add_argument("--fill-gaps", metavar="CONFIRMATION",
@@ -341,6 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agg.add_argument("--top-n", type=int, default=15)
 
     merge = sub.add_parser("merge-gaps", help="Combine a saved public review and its settled supplement offline")
+    merge.add_argument("--original-supplement", help="Original saved response for legacy batches")
     merge.add_argument("free_json")
     merge.add_argument("supplement_json")
 
@@ -387,6 +392,23 @@ def _run(argv: Optional[List[str]] = None) -> int:
         source = getattr(args, "free_source", "")
         browser_read = getattr(args, "browser_read", False)
         allow_aihot = getattr(args, "allow_aihot", False)
+        allow_monid = getattr(args, "allow_monid", False)
+        if getattr(args, "inputs", None) is not None and not getattr(args, "quote_gaps", None):
+            raise ValueError("--inputs requires --quote-gaps.")
+        if getattr(args, "recover_batch", None) is not None and not getattr(args, "fill_gaps", None):
+            raise ValueError("--recover-batch requires --fill-gaps.")
+        if getattr(args, "quote_gaps", None) or getattr(args, "fill_gaps", None):
+            allow_monid = args.allow_monid = False
+            if source == "monid":
+                source = args.free_source = ""
+        if allow_monid or source == "monid":
+            if (args.tier != "free" or args.command not in {"search", "posts", "profiles", "comments", "collection"}
+                    or allow_monid and (source or args.command != "search") or allow_aihot or no_index
+                    or browser_read or supplied is not None or within or cache_hours or has_cursor or offline_plan
+                    or getattr(args, "sort", "relevance") != ("popular" if args.command == "comments" else "relevance")
+                    or getattr(args, "search_type", "content") != "content"
+                    or getattr(args, "include_media", False) or getattr(args, "include_replies", False)):
+                raise ValueError("Use Monid only for public free reads with default filters and no history or imports.")
         if source == "aihot" or allow_aihot:
             from .providers.social_free.catalog import parse_target_with_platform
             from .providers.social_free.references import aihot_query
@@ -472,8 +494,20 @@ def _run(argv: Optional[List[str]] = None) -> int:
             return 0
         if args.command == "merge-gaps":
             from .gap_merge import merge_gaps
-            _emit(merge_gaps(*(json.loads(Path(name).read_text(encoding="utf-8"))
-                               for name in (args.free_json, args.supplement_json))))
+            free, paid = (json.loads(Path(name).read_text(encoding="utf-8"))
+                          for name in (args.free_json, args.supplement_json))
+            if args.original_supplement:
+                original = json.loads(Path(args.original_supplement).read_text(encoding="utf-8"))
+                if (not isinstance(original, dict) or not isinstance(paid, dict)
+                        or not original.get("batch_id") or not paid.get("billing", {}).get("batch_lookup")
+                        or any(original.get(k) != paid.get(k) for k in ("action", "batch_id"))
+                        or original.get("items") and original["items"] != paid.get("items")
+                        or any(k in paid and paid[k] != original.get(k)
+                               for k in ("supplement_inputs", "supplement_plan"))):
+                    raise ValueError("Check the original receipt, batch ID and results.")
+                for field in ("supplement_inputs", "supplement_plan"):
+                    paid[field] = original.get(field)
+            _emit(merge_gaps(free, paid))
             return 0
         if args.tier != "free" and args.command != "aggregate" and (args.command != "matrix" or args.live):
             provider_options = _autoload_dotenv()
@@ -525,13 +559,14 @@ def _run(argv: Optional[List[str]] = None) -> int:
             args._gap_review = Review(args)
             reg.get("social_free").gap_review = args._gap_review
 
-        if args.tier == "free" and (browser_read or source or allow_aihot or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
+        if args.tier == "free" and (allow_monid or browser_read or source or allow_aihot or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
             free = reg.get("social_free")
             free.within = within or []
             free.no_index = bool(no_index or within)
             free.no_primary_index = no_primary_index
             free.explain = explain
             free.free_source = source
+            free.allow_monid = allow_monid
             free.allow_aihot = allow_aihot
             free.browser_read = browser_read
             free.cache_hours = cache_hours

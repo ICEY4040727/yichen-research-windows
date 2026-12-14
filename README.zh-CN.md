@@ -4,9 +4,26 @@
 
 面向社媒调研的 Python 3.9+ 命令行工具。核心只使用标准库。部分采集方式需要本地 `yt-dlp`、平台 API 或已授权的官方 CLI。平台包括 `bilibili`、`weibo`、`wechat`、`zhihu`、`douyin`、`xiaohongshu`（含 RedNote）、`wechat_channels`、`kuaishou`、`youtube`、`reddit`、`x`、`tiktok`、`linkedin`、`instagram`、`facebook`、`threads`。
 
+## Monid 免费补查
+
+默认不调用 Monid。用户已授权向 Monid 分享公开搜索词时，使用本机已登录的 Monid CLI，在普通免费内容搜索中加 `--allow-monid`。只在返回条数不足时补查 Reddit、YouTube 和 TikTok，按编号和网址去重，保留原结果。遇到访问限制或来源冷却时跳过。不要把私密内容、登录链接或密钥放进命令。未安装、未登录或额度耗尽时继续使用原来源。不要因此自动转付费。
+
+明确指定 Monid 时使用 `--free-source monid`，仅查询该来源，不能和 `--allow-monid` 混用。两种模式都要求 `--tier free`。已有免费结果时只对缺项单独查询，不重跑整批。通过 `extra.public_source=monid-sft` 和 `--explain` 核对出处。当前只接受提供商 sft 标价为零的固定接口，每次先检查价格，价格缺失或不为零就停止。检查与执行分两步，服务端不锁价。各接口共享账号免费额度，实际额度以 Monid 为准。
+
+```sh
+yichen-research --tier free search --query "youtube:pour over coffee" --limit 25 --allow-monid --explain
+yichen-research --tier free search --query "tiktok:coffee" --limit 5 --free-source monid
+yichen-research --tier free collection reddit:r/coffee --limit 5 --free-source monid
+yichen-research --tier free comments reddit:1yi3h29 --limit 5 --free-source monid
+yichen-research --tier free profiles youtube:@YouTube --no-posts --free-source monid
+yichen-research --tier free posts youtube:M7lc1UVf-VE --include-transcript --free-source monid
+```
+
+Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。YouTube 和 TikTok 可搜视频、读详情、评论、账号、近期作品及已有字幕。只看账号时加 `--no-posts`，否则近期作品另用一次额度。字幕只在明确要求时加 `--include-transcript`，另用一次额度，缺字幕保留详情。评论仅取首页，条数和排序以实际返回为准。搜索摘要不能当作全文。
+
 ## 免费结果与按需补查
 
-0.6.2 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI 或 MCP。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.6.2 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -27,14 +44,14 @@ python3 -IB work/build-1/yichen-research/scripts/run.py --version
 
 ## 批量调研模板
 
-SocialBatchAPI 是 yichen-research 的 MCP 数据服务。先用[批量分析 TikTok 评论](skills/yichen-research/recipes/tiktok-comments.md)整理公开长链接，每行一条。离线预览会把去重后的前 3 个视频和其余视频分开。已有逐条 CSV 就直接分析。两条命令都不联网，不读密钥。
+SocialBatchAPI 是 yichen-research 的可选 REST 数据服务。先用[批量分析 TikTok 评论](skills/yichen-research/recipes/tiktok-comments.md)整理公开长链接，每行一条。离线预览会把去重后的前 3 个视频和其余视频分开。已有逐条 CSV 就直接分析。两条命令都不联网，不读密钥。
 
 ```sh
 yichen-research tiktok-comments plan --links videos.txt
 yichen-research tiktok-comments analyze comments.items.csv --evidence-csv evidence.csv
 ```
 
-用户同意公开试读后，用 `trial --confirm-public` 取前三个视频的样本。获准分享链接后，Agent 优先通过宿主已授权的 SocialBatchAPI MCP 调用 `batch_quote`，用 `quote --part remaining --mcp-result quote.json` 离线核对剩余组。没有宿主报价时，`quote --part remaining` 默认直连免密钥 `POST /v1/quote`。仅在获准使用运行环境中的 `SOCIALBATCH_API_KEY` 时才加 `--mcp`。
+用户同意公开试读后，用 `trial --confirm-public` 取前三个视频的样本。获准分享链接后，用 `quote --part remaining` 直连免密钥 `POST /v1/quote`。
 
 优先由用户在控制台核价、执行并导出逐条 CSV。空 `comment_id` 不合并，匿名样本按唯一 `reference` 对照即可。缺少编号时按来源文件和行号，或视频链接、日期和完整正文去重。本地分析列出样本、缺口、引文出处和 AI 提示，不自动调用模型。
 

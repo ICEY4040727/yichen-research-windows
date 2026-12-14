@@ -1,4 +1,4 @@
-"""Offline native quotes, keyless REST estimates and opt-in authenticated batch_quote."""
+"""Keyless REST quotes and approval checks for TikTok comments."""
 from __future__ import annotations
 
 import hashlib
@@ -7,66 +7,10 @@ import re
 import time
 from decimal import Decimal
 
-from ... import __version__
-from .client import DEFAULT_BASE_URL, SocialBatchClient, SocialBatchError
+from .client import DEFAULT_BASE_URL, SocialBatchClient
 
 
-def quote_call(urls: list[str], limit: int) -> dict:
-    return {"name": "batch_quote", "arguments": {"action": "comments", "urls": urls, "limit": limit}}
-
-
-def _rpc(client: SocialBatchClient, number: int, method: str, params: dict) -> dict:
-    request = {"jsonrpc": "2.0", "method": method, "params": params}
-    if number:
-        request["id"] = number
-    _, data = client._request("POST", "/mcp", json_body=request, require_auth=True)
-    if not number:
-        return {}
-    if (data.get("jsonrpc") != "2.0" or data.get("id") != number or "error" in data
-            or not isinstance(data.get("result"), dict)):
-        raise SocialBatchError("No compatible MCP response.", code="mcp_unavailable")
-    return data["result"]
-
-
-def _mcp_quote(client: SocialBatchClient, call: dict) -> dict:
-    hello = _rpc(client, 1, "initialize", {
-        "protocolVersion": "2025-03-26", "capabilities": {},
-        "clientInfo": {"name": "yichen-research", "version": __version__},
-    })
-    capabilities = hello.get("capabilities")
-    if not isinstance(capabilities, dict) or not isinstance(capabilities.get("tools"), dict):
-        raise SocialBatchError("No MCP tools.", code="mcp_unavailable")
-    _rpc(client, 0, "notifications/initialized", {})
-    listing = _rpc(client, 2, "tools/list", {})
-    tools = listing.get("tools")
-    if not isinstance(tools, list) or not any(isinstance(t, dict) and t.get("name") == "batch_quote" for t in tools):
-        raise SocialBatchError("No batch_quote tool.", code="mcp_unavailable")
-    return structured_quote(_rpc(client, 3, "tools/call", call))
-
-
-def structured_quote(data: dict) -> dict:
-    """Read MCP structured content only. Never interpret tool prose as a quote."""
-    if isinstance(data, dict) and "jsonrpc" in data and "error" not in data:
-        data = data.get("result")
-    if not isinstance(data, dict) or data.get("isError") or "error" in data:
-        raise SocialBatchError("MCP estimate unavailable.", code="mcp_unavailable")
-    quote = data.get("structuredContent", data)
-    if not isinstance(quote, dict) or "action" not in quote:
-        raise SocialBatchError("No structured quote.", code="mcp_unavailable")
-    return quote
-
-
-def estimate(urls: list[str], limit: int, *, use_mcp: bool = False) -> tuple[str, dict]:
-    if use_mcp:
-        # Only this opt-in path may consult the runtime key. Check before the handshake.
-        client = SocialBatchClient(base_url=DEFAULT_BASE_URL, timeout=15)
-        if not client.has_api_key or not re.fullmatch(r"[!-~]+", client.api_key):
-            raise SocialBatchError("MCP requires a runtime credential.", code="missing_api_key")
-        try:
-            return "batch_quote", _mcp_quote(client, quote_call(urls, limit))
-        except SocialBatchError as exc:
-            if exc.code != "mcp_unavailable" and exc.status_code not in {401, 403, 404, 405}:
-                raise
+def estimate(urls: list[str], limit: int) -> tuple[str, dict]:
     # An explicit empty key also prevents ambient credentials crossing transports.
     client = SocialBatchClient(api_key="", base_url=DEFAULT_BASE_URL, timeout=15)
     return "POST /v1/quote", client.quote("comments", urls=urls, limit=limit)

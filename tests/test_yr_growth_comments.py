@@ -46,8 +46,8 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(p["trial"]["urls"], URLS[:3])
         self.assertEqual(p["remaining"]["urls"], URLS[3:])
         self.assertEqual(p["remaining"]["max_comments"], 14)
-        self.assertEqual(p["trial"]["mcp_quote"], {"name": "batch_quote", "arguments": {
-            "action": "comments", "urls": URLS[:3], "limit": 7}})
+        self.assertEqual(p["trial"]["rest_quote"], {
+            "action": "comments", "urls": URLS[:3], "limit": 7})
         self.assertNotIn("do_not_echo", str(p))
         self.assertNotIn("batch_comments", str(p))
 
@@ -63,7 +63,7 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(run("plan", "--links", "-", stdin="\n")[0], 2)
         self.assertEqual(run("plan", "--links", "-", stdin="\n".join(
             f"https://www.tiktok.com/@a/video/{10000000+n}" for n in range(201)))[0], 2)
-        self.assertIsNone(run("plan", URLS[0])[1]["remaining"]["mcp_quote"])
+        self.assertIsNone(run("plan", URLS[0])[1]["remaining"]["rest_quote"])
         with patch("yichen_research.tiktok_comments.estimate", side_effect=AssertionError):
             self.assertEqual(run("quote", "--part", "remaining", *URLS[:3])[0], 2)
 

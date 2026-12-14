@@ -1,6 +1,7 @@
 """A small local journal of unresolved CLI submissions.
 
-Only fingerprints, random operation IDs and server-issued batch IDs are stored.
+Stores fingerprints, operation and batch IDs, gap action and selected positions.
+Settled gap bindings persist separately from unresolved submissions.
 The transaction ends before any network I/O. A second worker can resume a
 known batch but cannot submit the same unresolved request again.
 """
@@ -58,7 +59,16 @@ class ReceiptStore:
             conn.execute("""CREATE TABLE IF NOT EXISTS pending (
                 account TEXT, fingerprint TEXT, operation TEXT, batch_id TEXT,
                 PRIMARY KEY (account, fingerprint))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS gap_history (
+                account TEXT, replay TEXT, batch TEXT, details TEXT,
+                PRIMARY KEY(account,replay), UNIQUE(account,batch))""")
             yield conn
+
+    def gap(self, *, batch=None, replay=None):
+        with self._transaction() as db:
+            row = db.execute("SELECT batch,details FROM gap_history WHERE account=? AND (batch=? OR replay=?)",
+                             (self.account, batch, replay)).fetchone()
+            return (row[0], json.loads(row[1])) if row else None
 
     @staticmethod
     def fingerprint(action: str, targets: list, params: Dict[str, Any]) -> str:
@@ -77,10 +87,15 @@ class ReceiptStore:
             return self._find(db, fingerprint)
 
     def reserve(self, action: str, targets: list, params: Dict[str, Any], *,
-                original: Optional[str] = None) -> Tuple[str, Optional[str], bool]:
+                original: Optional[str] = None, gap=None) -> Tuple[str, Optional[str], bool]:
         """Atomically bind the original auto request and the actual paid subset to one operation."""
         fingerprint = self.fingerprint(action, targets, params)
         with self._transaction() as db:
+            if gap:
+                saved = db.execute("SELECT batch FROM gap_history WHERE account=? AND replay=?",
+                                   (self.account, gap["key"])).fetchone()
+                if saved:
+                    return "", saved[0], False
             # Another worker may have submitted while we were trying free routes.
             if original and original != fingerprint:
                 active = self._find(db, original)
@@ -96,8 +111,15 @@ class ReceiptStore:
                 db.execute("INSERT INTO pending VALUES (?,?,?,NULL)", (self.account, identity, operation))
             return operation, None, True
 
-    def acknowledge(self, operation: str, batch_id: str) -> None:
+    def acknowledge(self, operation: str, batch_id: str, gap=None) -> None:
         with self._transaction() as db:
+            if gap:
+                db.execute("INSERT OR IGNORE INTO gap_history VALUES (?,?,?,?)",
+                           (self.account, gap["key"], batch_id, json.dumps(gap, sort_keys=True)))
+                saved = db.execute("SELECT batch,details FROM gap_history WHERE account=? AND replay=?",
+                                   (self.account, gap["key"])).fetchone()
+                if not saved or saved[0] != batch_id or json.loads(saved[1]) != gap:
+                    raise sqlite3.IntegrityError("Conflicting supplement receipt")
             db.execute("UPDATE pending SET batch_id=? WHERE account=? AND operation=?",
                        (batch_id, self.account, operation))
 

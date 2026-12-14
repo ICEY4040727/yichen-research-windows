@@ -1,10 +1,10 @@
 # yichen-research-skill 0.6.2 · 2026-12-14
 - 从 README.zh-CN.md 和 skills/yichen-research/references/access-guide.md 开始。matrix 列 16 个社媒的 82 项独立免费操作和 16 项复用详情的预览。
 - 0.6.2 在公开任务结束时按需提醒一次。--review-gaps 本地分流，获准分享后 --quote-gaps 仅询缺项，批准正数预算后 --fill-gaps，已结算再 merge-gaps。见 skills/yichen-research/references/agent-data-spec.md#gap-review。
-- 内置 CLI 直连 REST，MCP 可选。TikTok 批量评论单独按 skills/yichen-research/recipes/tiktok-comments.md 处理。网址、条件、报价变化须复核，试用积分按账户实际到账，不能假设能锁定赠额。
+- SocialBatchAPI 只走 REST，已移除其 MCP 调用及导入参数。保留 Exa 和 You.com 免费索引。TikTok 批量评论单独按 skills/yichen-research/recipes/tiktok-comments.md 处理。网址、条件、报价变化须复核，试用积分按账户实际到账，不能假设能锁定赠额。
 - --tier free 跳过工作目录 .env。auto 或 sba 可能计费，提交须明确同意及正数 --max-credits。tiktok-comments fetch 另需 --confirm。预算只做本地预检，不保证服务端锁价。
-- 付费请求重跑先查原任务。缺批次编号先对账，原批费用与新增费用分列。MCP 与匿名 REST 仅曾核对报价，未据此推断真实结算。
-- yichen-research setup 平台名 --format markdown 查看条件。--free-source 可手选 22 个来源，--explain 查看尝试顺序和冷却。自动路径不提交第三方归档。
+- 付费请求重跑先查原任务。缺批次编号先对账，原批费用与新增费用分列。本轮授权仅一次验收，后续付费须另获同意。
+- yichen-research setup 平台名 --format markdown 查看条件。--free-source 可手选 23 个来源。Monid 仅授权后加 --allow-monid 补搜，或 --free-source monid 直查，--explain 查看尝试顺序和冷却。自动路径不提交第三方归档。
 - --no-primary-index 停 Exa 和 You.com。--no-index 再停 AnySearch、Wikidata 与 Hacker News 的 Algolia 搜索。平台和 RSS 仍可联网。按共享冷却时间重试。
 - AIHOT 需显式启用，保留归因。免费限组织内部、个人非商业和公益非商业用途，客户交付、商业产品与再分发等先获书面授权。
 - --plan 离线生成计划。--candidates - 可为 X、三个 Meta 平台的内容和微博、LinkedIn 的搜人导入公开网址。--read-limit 0 禁止补读。--within 限 1 至 3 个目标。
@@ -16,5 +16,5 @@
 - LinkedIn 默认查职位。用户同名须回读核实。Reddit 归档限非商业。X 与 Threads 公开样本、推荐流和聚合热榜均不代表全站结果。
 - setup meta 列出广告库及专业账户配置。缺少真实身份、所在地、角色或权限时暂停相关验证。普通帖子搜索不可替代广告检索。
 - 修改配置说明后按 provider-contract.md 从 src/yichen_research/core/access.py 重新生成 access-guide.md。后续联网检查先看 --explain，勿清空限流记录。
-- python3 -IB scripts/test_offline.py 在 Python 3.9、3.12 各通过 518 项。python3 -IB scripts/package_skill.py 新目录/yichen-research 输出 67 个文件，SHA-256 为 5d36c520a9c5f189c0315afc1acab61f28ad1bc37db11a8d3cf04dd921689c6c。
-- 四端同步仓 5cdcc11 已回读。四端、全局命令、独立包各通过 17 项补查测试。联网四平台搜索仅询价 3 个缺口，另验 6 种匿名报价。提交、续查、结算与合并为模拟，未花积分，未重跑全网矩阵。
+- 12-14 审核修复版见 work/final062/验收.md。3.9 和 3.12 各通过 532 项，四端私有同步 0e6c79d。仅本地预览 8896。询价可加 --inputs 1,3，原单 batch ID --wait，旧回执合并加 --original-supplement。Monid 费用未知时停止。
+- 12-14 实测见 work/rest/验收.md。复查用 yichen-research merge-gaps work/rest/topics.json work/rest/supplement.json。仅搜索跑通真实支付，其他三类只测实时报价。

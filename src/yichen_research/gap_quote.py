@@ -116,14 +116,20 @@ def _check_time(issued):
 
 def quote_gaps(args):
     review = Review(args)
-    positions, targets = review.selected(args.quote_gaps)
+    plan = args.quote_gaps
+    if "~" in plan:
+        raise ValueError("Use the original plan with --inputs.")
+    if getattr(args, "inputs", None) is not None:
+        if "-" in args.inputs:
+            raise ValueError("Use comma-separated input numbers.")
+        plan += "~" + args.inputs.replace(",", "-")
+    positions, targets = review.selected(plan)
     # No ambient key, account lookup, .env or endpoint override even when a key exists.
     provider = SocialBatchProvider(api_key="", base_url=DEFAULT_BASE_URL)
     quote = provider.checked_quote(review.action, targets, review.params)
     ceiling = provider.quote_ceiling(quote, review.params)
     terms, expected = _terms(review, positions, targets, quote, ceiling)
     issued = int(time.time())
-    plan = args.quote_gaps
     binding = digest([plan, issued, terms, expected])
     code = f"{plan}.{issued}.{terms}.{expected}.{binding}"
     bonus = quote.raw.get("signup_bonus_credits")
@@ -153,7 +159,6 @@ def fill_gaps(args, provider):
             or digest([plan, issued, terms, expected]) != binding):
         raise ValueError("Invalid quote confirmation.")
     positions, targets = review.selected(plan)
-    _check_time(issued)
     if not provider.client.has_api_key:
         raise SocialBatchError("Configure the authorized SocialBatchAPI account to submit.",
                                code="missing_api_key")
@@ -172,19 +177,46 @@ def fill_gaps(args, provider):
     def match(payload, batch_id):
         return _match_batch(action, len(targets), expected, payload, batch_id)
 
-    pending, known = provider.auto_receipt(action, targets, {**review.params, "wait": not args.no_wait,
+    base = plan.split("~")[0]
+    replay = "yr-gap-" + digest([base, positions, action])
+    info = dict(key=replay, plan=base, inputs=positions, action=action, expected=expected)
+    store = provider._receipts()
+    saved = store.gap(replay=replay) if store else None
+    recovery = getattr(args, "recover_batch", None)
+    if recovery is not None:
+        if not recovery.strip() or (saved and recovery != saved[0]):
+            raise ValueError("Check the original batch ID.")
+        identity, _ = provider.auto_receipt(action, targets, {**review.params, "_identity_only": True})
+        active = store.lookup(identity) if store and identity else None
+        if active and active[1] not in (None, recovery):
+            raise ValueError("Conflicting pending batch.")
+        result = provider.fetch_batch(recovery, action_hint=action, wait=not args.no_wait, match=match)
+        if (result.items and result.status in ("completed", "partial") and store
+                and not result.billing.get("settlement_unknown") and not result.billing.get("settlement_pending")):
+            store.acknowledge(active[0] if active else "", recovery, info)
+            store.on_delivery(batch_id=recovery)
+    elif saved:
+        result = provider.fetch_batch(saved[0], action_hint=action, wait=not args.no_wait, match=match)
+    else:
+        result = None
+    pending, known = (None, result) if result is not None else provider.auto_receipt(action, targets, {**review.params, "wait": not args.no_wait,
                                                            "_match_batch": match})
     if known is not None:
         result = known
     else:
+        _check_time(issued)
         options = dict(review.params, wait=not args.no_wait, preflight=True, tier="sba",
-                       max_credits=args.max_credits, idempotency_key="yr-gap-" + binding,
+                       max_credits=args.max_credits, idempotency_key=replay, _gap=info,
                        _auto_receipt=pending, _review_quote=check, _match_batch=match)
         if action == "search":
             result = provider.search(targets, **options)
         else:
             result = provider.fetch(action, targets, **options)
+    for error in result.errors:
+        if error.get("code") == "submission_unconfirmed":
+            error["message"] = ("Check the account first. With the verified original ID, add --recover-batch ID "
+                                "to the original fill command for a lookup only. Do not resubmit.")
     if result.batch_id and not any(e.get("code") == "supplement_target_mismatch" for e in result.errors):
         result.coverage["supplement_inputs"] = positions
-        result.coverage["supplement_plan"] = plan
+        result.coverage["supplement_plan"] = base
     return result

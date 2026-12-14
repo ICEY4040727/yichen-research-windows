@@ -20,13 +20,13 @@ yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人�
 
 `--tier free` 不请求 SocialBatchAPI，不读工作目录的环境文件。仅需已有官方授权的公开查询时也可用无预算的 `auto` 复核，启用本地私有桥接时禁用此组合。不要为获得计划而重跑已完成的任务。不得用返回内容、用户私有桥接数据、带签名或登录参数的链接生成待询价目标。
 
-先向用户说明要分享的公开输入及个数。只有全部候选仍有需要、获准分享给 SocialBatchAPI 后才进行下一步。如果部分已被免费补齐或只同意部分，原计划不能用。仅按已核准的更小范围单独询价，不篡改计划。保留原目标顺序、平台、动作、参数，去掉 `--tier free`、`--review-gaps` 和仅供免费诊断的 `--explain`，使用上一步 `follow_up.plan`。
+先向用户说明要分享的公开输入及个数。仅分享获准的候选。只选部分时，在询价命令后加 `--inputs 1,3`，用原输入编号、升序、不重复。提交时只用这次的 confirmation，不再传 --inputs。保留原目标顺序、平台、动作、参数，去掉 `--tier free`、`--review-gaps` 和仅供免费诊断的 `--explain`，使用上一步 `follow_up.plan`。
 
 ```sh
 yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --quote-gaps "$PLAN"
 ```
 
-该命令仅访问官方匿名状态和报价接口，不带账号密钥，不重查免费来源，不建单。已成功的目标不会被发送。补查按目标计价，若只缺某个字段，服务可能重新获取该目标。CLI 不把报价或补查切换到另一个 MCP。TikTok 批量分组另见[对应流程](../recipes/tiktok-comments.md)。
+该命令仅访问官方匿名状态和报价接口，不带账号密钥，不重查免费来源，不建单。已成功的目标不会被发送。补查按目标计价，若只缺某个字段，服务可能重新获取该目标。询价和补查直接使用 REST。TikTok 批量分组另见[对应流程](../recipes/tiktok-comments.md)。
 
 ### 获得预算后才提交
 
@@ -39,6 +39,13 @@ yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --
 ```
 
 `confirmation` 来自本次报价，有效 15 分钟，用于检查参数一致性，不能代替授权。提交前重新询价，校验目标、报价和预算。出现 `queued`、`processing`、`settlement=unknown`、`supplement_target_mismatch` 或无批次号时，保留原结果和回执。先查原批或控制台，禁止新建任务、换密钥、换通道重发。重试时沿用同一状态目录。按批次实际花费和本次新增花费分别报告。
+
+### 异步回读
+
+- 询价、执行时移除免费来源参数。遗留的 `--allow-monid` 或 `--free-source monid` 不触发第三方调用。YouTube 公开作品和评论支持平台前缀加 11 位视频 ID。
+- `--no-wait` 或等待中断后，用同一账号、同一工作目录或同一 `YICHEN_RESEARCH_STATE_DIR` 运行 `yichen-research batch "$BATCH_ID" --wait`，保存完整 JSON。不要用分页片段合并。批次绑定按账号密钥散列隔离，本地保留批次号、摘要和编号。重复确认相同计划及选项会回读旧批，不能据此声称取得了最新资料。确需刷新时单独征得新预算，使用普通独立订单。
+- 如果报 `submission_unconfirmed`，先到控制台核对。明确原批次号后在原提交命令加 `--recover-batch "$BATCH_ID"`，只读取、核对和关联，不下单。原报价过期也能核对。不能确定对应批次时停下，禁止清空记录重试。
+- 旧版回读缺少计划时使用 `yichen-research merge-gaps free.json readback.json --original-supplement original.json`，只接受对应的原始提交回执。保留未编辑的 JSON。
 
 ### 合并和复核
 
@@ -179,3 +186,29 @@ The [web library](https://www.facebook.com/ads/library/) allows searches for cur
 Use both `--state-file` and `--stream` for local deduplication. Comments prefer the parent URL and comment ID. Without an ID they include author, timestamp and a full-text fingerprint. Other records prefer a canonical URL, then an ID or content hash. A cursor and the pending-payment journal serve different purposes.
 
 `aggregate` accepts saved result JSON. It reports platform counts, author count, medians, selected items and views relative to the median. Check `view_samples` and `like_samples` for the number of eligible records. An all-topic chart has zero view samples and a null view median. Legacy `hot_topic` values stored under views, likes, comments and bookmarks are excluded. Refresh old records for the corrected source units. Its budget estimates the selected items. The outer summary adds overhead. When present, `source` retains input status, warning and error counts, billing and recovery fields. Markdown is a reading view and truncates long bodies. Keep the original JSON as evidence.
+
+
+## Paid coverage
+
+2026-12-14 的 [REST 价格快照](https://socialbatchapi.com/v1/pricing)。单位为积分。16 个平台各有作品、主页、评论、搜索四类操作。下表拆开主页选项、字幕与音频费用。价格字段数不能当成接口数。先用 `matrix --live` 看状态，用 `pricing` 看现价，以实际询价为准。
+
+| 平台 | 单作品 | 现成字幕加收 | 仅主页 | 主页带作品/页 | 评论/页 | 搜索/页 | 音频取回/视频 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TikTok | 30 | 10 | 30 | 60 | 35 | 70 | 0 |
+| Instagram | 25 | 90 | 50 | 55 | 90 | 70 | 0 |
+| YouTube | 30 | 30 | 25 | 60 | 40 | 75 | 0 |
+| Threads | 50 | 50 | 50 | 80 | 55 | 75 | 0 |
+| Facebook | 10 | 90 | 30 | 285 | 260 | 90 | 0 |
+| X (Twitter) | 40 | 45 | 25 | 60 | 30 | 60 | 0 |
+| Reddit | 50 | 40 | 60 | 125 | 85 | 40 | 0 |
+| LinkedIn | 40 | 50 | 40 | 225 | 30 | 560 | 0 |
+| Xiaohongshu | 260 | 310 | 500 | 725 | 500 | 465 | 260 |
+| Bilibili | 30 | 40 | 50 | 55 | 50 | 50 | 0 |
+| Douyin | 50 | 30 | 75 | 100 | 50 | 590 | 0 |
+| Kuaishou | 60 | 50 | 95 | 140 | 85 | 375 | 0 |
+| WeChat Channels | 540 | 50 | 465 | 465 | 580 | 465 | 0 |
+| WeChat Official Account | 260 | 50 | 500 | 840 | 315 | 580 | 0 |
+| Weibo | 40 | 50 | 30 | 65 | 55 | 85 | 0 |
+| Zhihu | 60 | 50 | 50 | 110 | 50 | 60 | 0 |
+
+按页计价的结果每页最多 20 条，成功目标至少按一页结算。音频转写按每开始一分钟 50 积分计，替代固定字幕费。小红书还可能收取视频取回费。最低估价不能当成总额上限。星图、巨量算数和蒲公英后台权限不包含在表内。

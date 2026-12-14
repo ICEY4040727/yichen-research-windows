@@ -40,7 +40,7 @@ from ..social_sba.adapter import SocialBatchProvider
 _NO_AUTO_CHARGE = frozenset({
     "empty_result", "public_comments_empty", "unsupported_filter", "public_search_limited", "public_search_unavailable",
     "public_quota_exhausted", "public_login_required", "public_identity_mismatch", "public_index_disabled", "public_timeout",
-    "public_profile_not_found",
+    "public_profile_not_found", "yt_dlp_missing",
     "public_parse_failed", "share_unavailable", "invalid_target", "public_access_required", "public_read_limited",
 })
 
@@ -121,6 +121,7 @@ class TieredSocialProvider(ResearchProvider):
         free_qs: List[Any] = []
         off_qs: List[Any] = []
         sba_qs: List[Any] = []
+        official_first = set()
         no_charge_queries = set()
         fallback_free_qs: List[Any] = []
         invalid_errs: List[Dict[str, Any]] = []
@@ -154,6 +155,11 @@ class TieredSocialProvider(ResearchProvider):
                                          "message": "Ads require authorized Meta Ad Library access on Facebook or Instagram. See yichen-research setup meta --format markdown."})
             elif search_type == "content" and self.local.can_handle(plat, "search", require_auto=True):
                 local_qs.append(raw_q)
+            elif (search_type == "content" and self.free.can_handle_free(plat, "search")
+                  and not self.free.can_handle_natively(plat, "search")
+                  and self.official.can_handle(plat, "search", search_type=search_type)):
+                official_first.add((plat, qtext))
+                off_qs.append(raw_q)
             elif self.free.can_handle_free(plat, "search"):
                 free_qs.append(raw_q)
             elif self.official.can_handle(plat, "search", search_type=search_type):
@@ -225,7 +231,9 @@ class TieredSocialProvider(ResearchProvider):
                     ep = normalize_platform(err.get("platform"))
                     eq = str(err.get("query") or "")
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
-                    if (ep and eq and sba_ready and search_type == "content" and (ep, eq) not in no_charge_queries
+                    if (ep, eq) in official_first:
+                        fallback_free_qs.append({"platform": ep, "query": eq})
+                    elif (ep and eq and sba_ready and search_type == "content" and (ep, eq) not in no_charge_queries
                             and err.get("code") not in {"empty_result", "unsupported_filter", "official_quota_unavailable"}
                             and (cov is None or cov.tier3_sba_live)):
                         sba_qs.append({"platform": ep, "query": eq})
@@ -279,6 +287,7 @@ class TieredSocialProvider(ResearchProvider):
         free_t: List[str] = []
         off_t: List[str] = []
         sba_t: List[str] = []
+        official_first = set()
         no_charge_targets = set()
         fallback_free_t: List[str] = []
         invalid_errs: List[Dict[str, Any]] = []
@@ -310,6 +319,11 @@ class TieredSocialProvider(ResearchProvider):
                                      "message": "Archive lookups require a local archive and --tier local."})
             elif use_local:
                 local_t.append(tgt)
+            elif (not (plat == "douyin" and act == "post")
+                  and self.free.can_handle_free(plat, act) and not self.free.can_handle_natively(plat, act)
+                  and self.official.can_handle(plat, act)):
+                official_first.add(tgt)
+                off_t.append(tgt)
             elif self.free.can_handle_free(plat, act):
                 free_t.append(tgt)
             elif self.official.can_handle(plat, act):
@@ -392,8 +406,10 @@ class TieredSocialProvider(ResearchProvider):
                     ep = normalize_platform(err.get("platform"))
                     cov = PLATFORM_TIER_COVERAGE.get(ep)
                     et = err.get("target")
-                    if (et and sba_ready and act not in {"collection", "collections"}
-                            and et not in no_charge_targets and err.get("code") not in {"empty_result", "unsupported_filter"}
+                    if et in official_first:
+                        fallback_free_t.append(et)
+                    elif (et and sba_ready and act not in {"collection", "collections"}
+                            and et not in no_charge_targets and err.get("code") not in {"empty_result", "unsupported_filter", "official_quota_unavailable"}
                             and (cov is None or cov.tier3_sba_live)
                             and not (ep == "douyin" and options.get("include_transcript"))):
                         sba_t.append(str(et))

@@ -275,7 +275,7 @@ class SocialBatchProvider(ResearchProvider):
                 original = [options.get("platform"), targets]
         identity = store.fingerprint(action, original, self._submission_params(action, options))
         active = store.lookup(identity)
-        if not active:
+        if not active or options.get("_identity_only"):
             return identity, None
         if not active[1]:
             return identity, self._unconfirmed(action)
@@ -296,7 +296,7 @@ class SocialBatchProvider(ResearchProvider):
         store = self._receipts()
         operation = None
         if store:
-            operation, known, created = store.reserve(action, targets, params, original=options.get("_auto_receipt"))
+            operation, known, created = store.reserve(action, targets, params, original=options.get("_auto_receipt"), gap=options.get("_gap"))
             if known:
                 return self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"))
             if not created:
@@ -341,12 +341,12 @@ class SocialBatchProvider(ResearchProvider):
         saved = True
         if store and bid:
             try:
-                store.acknowledge(operation, bid)
+                store.acknowledge(operation, bid, options.get("_gap"))
             except (OSError, sqlite3.Error):
                 saved = False
         if not isinstance(payload.get("batch", {}), dict) or not isinstance(payload.get("items", []), list):
             payload = {"batch_id": bid, "_poll_interrupted": "Invalid response after submission."}
-        result = self._read_result(action, payload, status_code, poll, options, store, operation)
+        result = self._read_result(action, payload, status_code, poll, options, store if saved else None, operation)
         # Keep the server's batch totals intact. Only a settled fresh POST can add charges.
         billing = result.billing
         if replayed:
@@ -427,9 +427,24 @@ class SocialBatchProvider(ResearchProvider):
                     errors=[{"code": "batch_unavailable", "message": "Cannot read this batch. Check its ID and account."}],
                 )
             payload = {"_poll_interrupted": redact_secrets(exc)}
+        store = self._receipts()
+        saved = store.gap(batch=batch_id) if store else None
+        if saved:
+            from ...gap_quote import _match_batch
+            info = saved[1]
+            action_hint = info["action"]
+            original = match
+
+            def match(data, bid):
+                return (not offset and (not original or original(data, bid))
+                        and _match_batch(action_hint, len(info["inputs"]), info["expected"], data, bid))
+        if match and _extract_batch_id(payload) not in (None, "", batch_id):
+            raise SocialBatchError("Batch ID mismatch.", code="supplement_target_mismatch")
         payload["batch_id"] = batch_id
         result = self._read_result(action_hint, payload, 200, wait, {"_match_batch": match},
                                    self._receipts(), offset=offset)
+        if saved and not any(e.get("code") == "supplement_target_mismatch" for e in result.errors):
+            result.coverage.update(supplement_plan=info["plan"], supplement_inputs=info["inputs"])
         result.billing.update(batch_lookup=True, new_charged_credits=0, new_charged_usd=0)
         return result
 

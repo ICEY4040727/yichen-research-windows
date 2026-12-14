@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from yichen_research.cli import main
 from yichen_research.providers.social_sba.client import SocialBatchClient
-from yichen_research.providers.social_sba.mcp_quote import approval
+from yichen_research.providers.social_sba.comment_quote import approval, checked_cost
 
 LINKS = [f"https://www.tiktok.com/@fixture/video/{7106594312292453670 + n}" for n in range(4)]
 GROUP = ["--part", "remaining", *LINKS]
@@ -134,47 +134,22 @@ class MCPTests(unittest.TestCase):
         self.wire.calls.clear()
         return ["--confirm", response["confirmation_code"], "--max-credits", "3"]
 
-    def test_mcp_handshake_and_only_batch_quote(self):
-        rc, result = self.call("quote", "--mcp", *GROUP)
-        self.assertEqual((rc, result["source"], result["reserved_total_credits"]), (0, "batch_quote", 3))
-        self.assertFalse(result["submitted"])
-        self.assertFalse(result["server_enforced_per_call_cap"])
-        self.assertEqual([c[1]["method"] for c in self.wire.calls], [
-            "initialize", "notifications/initialized", "tools/list", "tools/call"])
-        self.assertEqual(self.wire.calls[-1][1]["params"], {"name": "batch_quote",
-                         "arguments": {"action": "comments", "limit": 20, "urls": LINKS[3:]}})
-        self.assertFalse(list(self.state.iterdir()))
-
-    def test_missing_tool_and_auth_required_fall_back_to_anonymous_rest(self):
-        for denied in (False, True):
-            self.wire.calls.clear()
-            self.wire.denied = denied
-            self.wire.tools = ["batch_quote"] if denied else ["batch_comments"]
-            rc, result = self.call("quote", "--mcp", *GROUP)
-            self.assertEqual((rc, result["source"]), (0, "POST /v1/quote"))
-            self.assertEqual(self.wire.paths[-1], "/v1/quote")
-            self.assertNotIn("/v1/comments", self.wire.paths)
-        self.wire.calls.clear()
-        self.assertEqual(self.call("quote", "--rest", *GROUP)[0], 0)
+    def test_rest_only_even_with_credentials(self):
+        rc, result = self.call("quote", *GROUP)
+        self.assertEqual(rc, 0)
         self.assertEqual(self.wire.paths, ["/v1/quote"])
+        self.assertEqual(result["source"], "POST /v1/quote")
 
-    def test_malformed_listing_cannot_invoke_or_expose_other_tools(self):
-        self.wire.tools = None
-        rc, result = self.call("quote", "--mcp", *GROUP)
-        self.assertEqual((rc, result["source"]), (0, "POST /v1/quote"))
-        self.assertFalse(any(call[1].get("method") == "tools/call" for call in self.wire.calls))
-
-    def test_native_import_rejects_mismatched_unbounded_and_missing_quotes_offline(self):
+    def test_rejects_mismatched_unbounded_and_missing_quotes_offline(self):
         data = quote(LINKS[3:])
-        native = {"jsonrpc": "2.0", "result": {"structuredContent": data, "isError": False}}
-        args = ("quote", "--mcp-result", "-", *GROUP)
-        self.assertEqual(self.call(*args, data=native)[0], 0)
+        self.assertEqual(checked_cost(data, LINKS[3:], 20), 3)
         for bad in [{"content": [{"text": "finished"}]}, {"isError": True, "structuredContent": data},
                     quote(LINKS[:1]), quote(LINKS[3:], 1), dict(data, reserved_total_credits=1),
                     dict(data, estimated_total_credits=True), dict(data, invalid_items=1),
                     dict(data, estimate_is_minimum=True), dict(data, unexpanded_links=1),
                     dict(data, items=[]), dict(data, duplicate_items=1)]:
-            self.assertEqual(self.call(*args, data=bad)[0], 2)
+            with self.assertRaises(ValueError):
+                checked_cost(bad, LINKS[3:], 20)
         self.assertFalse(self.wire.calls)
 
     def test_no_confirmation_no_limit_no_funds_no_submit(self):

@@ -247,13 +247,16 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
             "native": PLATFORM_FUNCTION_MATRIX[p]["native"],
             "limited": PLATFORM_FUNCTION_MATRIX[p]["limited"],
             "example": "yichen-research --tier free " + example,
-            "supplement": _SUPPLEMENT[p][0],
+            "supplement": _SUPPLEMENT[p][0] + (
+                " 可选 Monid CLI，登录后用 --free-source monid 查询，或用 --allow-monid 在公开搜索不足时补查。仅限标价为零的 sft 接口。"
+                if p in {"youtube", "tiktok", "reddit"} else ""),
             "supplement_example": "yichen-research --tier free " + _SUPPLEMENT[p][1] if _SUPPLEMENT[p][1] else "",
             "official": _OFFICIAL.get(p, []),
         }
     return {
         "platforms": data,
         "instructions": [
+            "付费查询限公开作品、主页、评论、搜索及支持的字幕选项。星图、巨量算数和蒲公英后台不在范围内。用 matrix --live 和 pricing 查看状态与现价。",
             "本页离线生成，只列配置条件。需要 Python 3.9 或更新版本。公开层默认无需账号或 API 密钥。"
             "使用 --tier free 限定公开来源。搜索词可能发给第三方索引，请勿输入私密内容。",
             "加 --explain 查看 attempts 中各条路径的结果。index_a 为 Exa，index_b 为 You.com，anonymous_index 为免密钥 AnySearch。"

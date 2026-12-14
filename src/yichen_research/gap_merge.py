@@ -36,10 +36,13 @@ def merge_gaps(free, supplement):
             raise ValueError("Supply the original JSON results, without aggregating or editing them.")
     follow = free.get("follow_up")
     plan = follow.get("plan") if isinstance(follow, dict) else None
+    selected = supplement.get("supplement_inputs")
     if (not isinstance(plan, str) or not re.fullmatch(r"g1\.[1-9]\d*(?:-[1-9]\d*)*\.[0-9a-f]{32}", plan, re.ASCII)
             or supplement.get("supplement_plan") != plan or free.get("billing") or free.get("batch_id")
             or free.get("action") != supplement.get("action")
-            or supplement.get("supplement_inputs") != [int(n) for n in plan.split(".")[1].split("-")]):
+            or not isinstance(selected, list) or not selected or not all(type(n) is int for n in selected)
+            or selected != sorted(set(selected))
+            or not set(selected) <= set(map(int, plan.split(".")[1].split("-")))):
         raise ValueError("The supplement and the public review must refer to the same plan.")
     bill = supplement.get("billing")
     charged = bill.get("charged_credits") if isinstance(bill, dict) else None

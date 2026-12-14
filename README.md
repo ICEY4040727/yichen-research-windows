@@ -6,9 +6,21 @@ Research public social content across 16 platforms. The core runs on Python 3.9+
 
 `bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu` (including RedNote), `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`.
 
+## Optional Monid free sources
+
+Use your own signed-in Monid CLI. With permission to share public terms, add `--allow-monid` to a free content search on Reddit, TikTok or YouTube to supplement short results. Use `--free-source monid` instead for a direct read. Neither mode is on by default. Only allowlisted SFT routes with a verified zero price are requested. Pricing can change between inspection and execution. Quotas are shared. Missing credentials or failed supplements never trigger paid requests.
+
+```sh
+yichen-research --tier free search --query "youtube:pour over coffee" --limit 25 --allow-monid --explain
+yichen-research --tier free collection reddit:r/coffee --limit 5 --free-source monid
+yichen-research --tier free profiles tiktok:@nasa --no-posts --free-source monid
+```
+
+All three support search, posts, first-page comments and profiles. Reddit also supports subreddit listings. YouTube and TikTok can fetch recent videos and available transcripts. These extra reads each consume another call. See [examples](README.zh-CN.md).
+
 ## Free results and optional supplements
 
-The 0.6.2 Skill bundles a CLI. Public reads work without a SocialBatchAPI account or MCP. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.6.2 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -29,14 +41,14 @@ python3 -IB work/build-1/yichen-research/scripts/run.py --version
 
 ## Batch research recipes
 
-SocialBatchAPI is the MCP data service for yichen-research. Start with the [TikTok comments recipe](skills/yichen-research/recipes/tiktok-comments.md). Put one full public video URL per line. The offline plan separates the first three distinct videos from the remaining links. Already have a detailed CSV? Analyze it directly. Neither command needs a key or network access.
+SocialBatchAPI is an optional REST data service for yichen-research. Start with the [TikTok comments recipe](skills/yichen-research/recipes/tiktok-comments.md). Put one full public video URL per line. The offline plan separates the first three distinct videos from the remaining links. Already have a detailed CSV? Analyze it directly. Neither command needs a key or network access.
 
 ```sh
 yichen-research tiktok-comments plan --links videos.txt
 yichen-research tiktok-comments analyze comments.items.csv --evidence-csv evidence.csv
 ```
 
-With permission for public reads, use `trial --confirm-public` to sample the first three. Once the user approves sharing links, prefer the host's authorized SocialBatchAPI MCP tool `batch_quote`. Check the remaining group's result offline with `quote --part remaining --mcp-result quote.json`. Without a host quote, `quote --part remaining` goes directly to keyless `POST /v1/quote`. Add `--mcp` only with permission to use the runtime `SOCIALBATCH_API_KEY`.
+With permission for public reads, use `trial --confirm-public` to sample the first three. Once the user approves sharing links, use `quote --part remaining` for keyless `POST /v1/quote`.
 
 Prefer having the user review costs, run the batch and export detailed CSV in the console. Never merge rows on blank `comment_id` values. A unique `reference` suffices for anonymous evidence. Otherwise use the source file and row or the video URL, date and full text to deduplicate. Local analysis returns sample counts, gaps, citations and an AI prompt. It calls no model.
 
