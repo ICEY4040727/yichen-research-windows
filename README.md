@@ -2,13 +2,29 @@
 
 [中文文档](README.zh-CN.md) · [Skill guide](skills/yichen-research/SKILL.md) · [Output fields](skills/yichen-research/references/agent-data-spec.md)
 
-Research public social content across 16 platforms. The core runs on Python 3.9+ with the standard library. Some adapters use an existing `yt-dlp` installation, authorized platform APIs or local tools.
+Research public content across 16 platforms. Ask your agent to analyze TikTok comments in bulk, compare Xiaohongshu posts or review WeChat articles. Installation and local analysis are free. For paid data from SocialBatchAPI, review a quote and approve a budget before starting a job.
 
-`bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu` (including RedNote), `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`.
+## Install the Skill
 
-## Install
+You need Python 3.9 or later. If you have Node.js and `npx`, run this command in a terminal and choose your agent and installation scope.
 
-Requires Python 3.9 or later. The core has no third-party dependencies.
+```sh
+npx skills add mcncarl/yichen-research-skill
+```
+
+**Open a new chat and send your agent this message.**
+
+> Use yichen-research. Run the bundled scripts/run.py once with --version and once with matrix. Show me the installed version and the supported TikTok operations. Stay offline.
+
+If you see the version and platform capabilities, the Skill is ready. The core uses only the Python standard library. Some sources also need `yt-dlp`, a platform API or an authorized local tool.
+
+**No npx?** Send this to an agent that can run local commands.
+
+> Install yichen-research from https://github.com/mcncarl/yichen-research-skill. Copy the entire skills/yichen-research folder into this agent’s skills directory, keeping the folder name. Stop and tell me if it already exists. Verify the installation by running the bundled scripts/run.py with --version.
+
+Supported platforms include `bilibili`, `weibo`, `wechat`, `zhihu`, `douyin`, `xiaohongshu` (including RedNote), `wechat_channels`, `kuaishou`, `youtube`, `reddit`, `x`, `tiktok`, `linkedin`, `instagram`, `facebook`, `threads`.
+
+## Use the standalone CLI
 
 ```sh
 git clone https://github.com/mcncarl/yichen-research-skill
@@ -16,11 +32,9 @@ cd yichen-research-skill
 python3 -IB skills/yichen-research/scripts/run.py --version
 ```
 
-- **Use it as a CLI.** Run any command as `python3 -IB skills/yichen-research/scripts/run.py …`. For the short `yichen-research` command used in the examples below, run `python3 -m pip install .`.
-- **Install it as an agent Skill.** Run `python3 -IB scripts/package_skill.py ~/.agents/skills/yichen-research`, replacing the path with your client's personal skills directory. The script builds a complete Skill folder with its runtime code and never overwrites an existing folder. Do not copy only `skills/yichen-research`. It does not include the runtime code.
-- **Let your agent install it.** Send it this: "Install the yichen-research Skill from https://github.com/mcncarl/yichen-research-skill. Clone it and build it into my personal skills directory with scripts/package_skill.py. Stop and tell me if that folder already exists."
+Replace `yichen-research` in the examples below with `python3 -IB skills/yichen-research/scripts/run.py`, or run `python3 -m pip install .` in a virtual environment to use the short command.
 
-See the step-by-step [Skill setup](https://socialbatchapi.com/docs/skill) and [CLI quickstart](https://socialbatchapi.com/docs/cli).
+[Skill guide](https://socialbatchapi.com/docs/skill) · [CLI quickstart](https://socialbatchapi.com/docs/cli)
 
 ## Optional Monid free sources
 
@@ -46,9 +60,10 @@ The CLI adds `follow_up` only on request. Review happens locally. Share the miss
 
 ## Build and test
 
-Run from the checkout. The packager creates a new self-contained directory for your Skill manager and refuses to overwrite an existing one. The runner works in the checkout and in the bundle. A standalone CLI is also available via `python3 -m pip install -e .`.
+The Skill ships ready to use. After editing the top-level `src/` or `LICENSE`, run `python3 -IB scripts/package_skill.py --sync-skill` and commit the updated bundle with your changes. Use `--check` for a read-only comparison. To build a separate copy, choose a new destination directory.
 
 ```sh
+python3 -IB scripts/package_skill.py --check
 python3 -IB skills/yichen-research/scripts/run.py matrix
 python3 -IB scripts/test_offline.py
 python3 -IB scripts/package_skill.py work/build-1/yichen-research

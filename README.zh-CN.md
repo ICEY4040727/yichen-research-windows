@@ -2,11 +2,29 @@
 
 [English](README.md) · [Skill 使用说明](skills/yichen-research/SKILL.md) · [输出字段](skills/yichen-research/references/agent-data-spec.md)
 
-面向社媒调研的 Python 3.9+ 命令行工具。核心只使用标准库。部分采集方式需要本地 `yt-dlp`、平台 API 或已授权的官方 CLI。平台包括 `bilibili`、`weibo`、`wechat`、`zhihu`、`douyin`、`xiaohongshu`（含 RedNote）、`wechat_channels`、`kuaishou`、`youtube`、`reddit`、`x`、`tiktok`、`linkedin`、`instagram`、`facebook`、`threads`。
+让 Agent 批量分析 TikTok 评论、对比小红书笔记、整理公众号文章。支持 16 个平台。安装和本地分析免费。需要通过 SocialBatchAPI 批量取数时，先看报价，确认预算后再执行。
 
-## 安装
+## 安装 Skill
 
-需要 Python 3.9 或更高版本，核心不依赖第三方包。
+准备好 Python 3.9 或更高版本。如果电脑上有 Node.js 和 `npx`，在终端运行下面这条命令，按提示选择 Agent 和安装范围。
+
+```sh
+npx skills add mcncarl/yichen-research-skill
+```
+
+**装好后，新开一个会话，把这句话发给 Agent。**
+
+> 请使用 yichen-research，用自带的 scripts/run.py 分别运行 --version 和 matrix。告诉我安装的版本和 TikTok 支持的操作，全程离线。
+
+看到版本号和平台能力就说明安装成功。运行时只需要 Python 标准库。部分数据来源另需 `yt-dlp`、平台 API 或已授权的本地工具。
+
+**没有 npx？** 可以直接把这段话发给能运行本地命令的 Agent。
+
+> 请从 https://github.com/mcncarl/yichen-research-skill 安装 yichen-research。将仓库里的 skills/yichen-research 整个文件夹复制到当前 Agent 的 Skill 目录，保留文件夹名。已有同名目录时先停下来告诉我。安装后用包内的 scripts/run.py 运行 --version 验证。
+
+支持的平台包括 `bilibili`、`weibo`、`wechat`、`zhihu`、`douyin`、`xiaohongshu`（含 RedNote）、`wechat_channels`、`kuaishou`、`youtube`、`reddit`、`x`、`tiktok`、`linkedin`、`instagram`、`facebook`、`threads`。
+
+## 单独使用命令行
 
 ```sh
 git clone https://github.com/mcncarl/yichen-research-skill
@@ -14,11 +32,9 @@ cd yichen-research-skill
 python3 -IB skills/yichen-research/scripts/run.py --version
 ```
 
-- **当命令行用**。所有命令都可以写成 `python3 -IB skills/yichen-research/scripts/run.py …`。想用下文示例里的短命令 `yichen-research`，运行 `python3 -m pip install .`。
-- **装成智能体的 Skill**。运行 `python3 -IB scripts/package_skill.py ~/.agents/skills/yichen-research`，把路径换成你的客户端的个人 Skill 目录。脚本会生成自带运行代码的完整 Skill 文件夹，不会覆盖已有文件夹。不要只复制 `skills/yichen-research`，它不含运行代码。
-- **让智能体代装**。把这段话发给它：“请从 https://github.com/mcncarl/yichen-research-skill 安装 yichen-research Skill。克隆后用仓库里的 scripts/package_skill.py 构建到我的个人 Skill 目录，已有同名文件夹先停下告诉我。”
+下文的 `yichen-research` 可以换成 `python3 -IB skills/yichen-research/scripts/run.py`。想用短命令，在 Python 虚拟环境里运行 `python3 -m pip install .`。
 
-图文步骤见 [Skill 安装指南](https://socialbatchapi.com/zh/docs/skill)和 [CLI 快速入门](https://socialbatchapi.com/zh/docs/cli)。
+[Skill 使用指南](https://socialbatchapi.com/zh/docs/skill) · [CLI 快速入门](https://socialbatchapi.com/zh/docs/cli)
 
 ## Monid 免费补查
 
@@ -49,9 +65,10 @@ CLI 只在加上 `--review-gaps` 时输出 `follow_up`。它在本机列出能�
 
 ## 构建和验证
 
-在仓库根目录运行。构建脚本要求使用一个尚不存在的输出目录，打包范围只含运行代码、Skill、参考文档和许可。可把构建目录交给统一的 Skill 同步工具。单独使用命令行时，可用 `python3 -m pip install -e .`，也可以始终通过 `scripts/run.py` 启动。
+日常安装无需构建。开发时修改仓库根目录的 `src/` 或 `LICENSE` 后，运行 `python3 -IB scripts/package_skill.py --sync-skill`，将更新后的文件一并提交。`--check` 只检查差异。要为其他工具单独构建一份，请使用尚不存在的输出目录。
 
 ```sh
+python3 -IB scripts/package_skill.py --check
 python3 -IB skills/yichen-research/scripts/run.py matrix
 python3 -IB scripts/test_offline.py
 python3 -IB scripts/package_skill.py work/build-1/yichen-research
