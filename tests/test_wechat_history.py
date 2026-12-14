@@ -44,12 +44,12 @@ class WechatHistory(unittest.TestCase):
         elif path == "/v1/quote":
             self.assertNotIn("Authorization", headers)
             data = {"action": "profile", "total_items": 1, "valid_items": 1, "invalid_items": 0,
-                    "reserved_total_credits": 840, "estimated_total_credits": 840,
+                    "reserved_total_credits": 260, "estimated_total_credits": 260,
                     "items": [{"valid": True, "platform": "wechat_mp"}]}
         elif path in ("/v1/profiles", "/v1/batches/bat_test"):
             row = self.row("end") if params.get("cursor") else self.row("more", CURSOR)
             data = {"batch": {"action": "profile", "id": "bat_test", "status": "completed",
-                              "total": 1, "charged_credits": 840}, "items": [row]}
+                              "total": 1, "charged_credits": 260}, "items": [row]}
         else:
             self.fail(path)
         return 200, {}, json.dumps(data).encode()
@@ -106,7 +106,7 @@ class WechatHistory(unittest.TestCase):
         self.assertFalse(any(path=="/v1/profiles" for path, _ in self.calls))
 
     def test_continuation_and_recovery(self):
-        base = ["--tier", "sba", "profiles", "wechat:" + GH, "--history-only", "--max-credits", "840"]
+        base = ["--tier", "sba", "profiles", "wechat:" + GH, "--history-only", "--max-credits", "260"]
         first = self.invoke(*base)
         self.assertEqual((first["article_count"], first["next_cursor"], first["has_more"]), (1, CURSOR, True))
         self.assertEqual(first["items"][-1]["canonical_url"], "https://mp.weixin.qq.com/s/test")
@@ -132,10 +132,10 @@ class WechatHistory(unittest.TestCase):
                      ["quote", "--action", "profile", "--target", TARGET, "--cursor", CURSOR, "--target", TARGET],
                      ["--tier", "free", "profiles", TARGET, "--history-only"],
                      ["--tier", "sba", "profiles", TARGET, "--history-only", "--no-posts"],
-                     ["--tier", "sba", "profiles", TARGET, "--history-only", "--limit", "51"]):
+                     ["--tier", "sba", "profiles", TARGET, "--history-only", "--limit", "31"]):
             self.invoke(*args, code=2)
         self.assertFalse(self.calls)
-        self.invoke("--tier", "sba", "profiles", TARGET, "--history-only", "--max-credits", "839", code=2)
+        self.invoke("--tier", "sba", "profiles", TARGET, "--history-only", "--max-credits", "259", code=2)
         self.assertNotIn("/v1/profiles", [p for p, _ in self.calls])
 
     def test_multiple_accounts_and_stalled_page(self):

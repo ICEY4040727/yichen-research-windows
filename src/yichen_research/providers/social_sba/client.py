@@ -103,6 +103,8 @@ def _set_page_options(payload: Dict[str, Any], history_only: bool, cursor: Optio
             or any(not isinstance(t, str) or not t.startswith("wechat_mp:") for t in targets)):
         raise ValueError("Use WeChat Official Account targets with posts and a limit from 1 to 50.")
     if history_only:
+        if payload.get("limit", 20) > 30:
+            raise ValueError("Use at most 30 directory entries, then continue with --cursor.")
         if not all(re.fullmatch(r"wechat_mp:gh_[a-zA-Z0-9_-]{3,64}", t) for t in targets):
             raise ValueError("--history-only requires wechat_mp:gh_... account IDs.")
         payload["history_only"] = True
@@ -219,6 +221,15 @@ class SocialBatchClient:
         return status, parsed
 
     # ---- Public zero-cost endpoints (no API key required) ----
+
+    def plan(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return self._request("POST", "/v1/plan", json_body=body)[1]
+
+    def run_plan(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return self._request("POST", "/v1/plan/run", json_body=body, require_auth=True)[1]
+
+    def plan_status(self, run_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/v1/plan/runs/{run_id}", require_auth=True)[1]
 
     def pricing(self) -> Dict[str, Any]:
         _, data = self._request("GET", "/v1/pricing", require_auth=False)

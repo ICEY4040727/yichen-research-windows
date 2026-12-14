@@ -247,6 +247,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", parents=[shared_opts], help="Fetch platform availability status (no key required)")
     sub.add_parser("balance", parents=[shared_opts], help="Check credit balance and rate limits")
 
+    from . import task_plan
+    task_plan.register(sub, shared_opts)
     p_quote = sub.add_parser("quote", parents=[shared_opts], help="Zero-cost preflight validation and credit estimate")
     p_quote.add_argument("--action", required=True, choices=["post", "profile", "comments", "search"])
     p_quote.add_argument("--target", action="append", required=True, help="URL, profile target, or platform:query")
@@ -410,6 +412,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 raise ValueError("Use --tier sba profiles for WeChat history, after approving the quote and --max-credits.")
             if args.no_posts or not 1 <= args.limit <= (100 if "products" in page_options else 50) or getattr(args, "feed_kind", "all") != "all":
                 raise ValueError("WeChat history requires posts, default filters and --limit from 1 to 50.")
+            if args.history_only and args.limit > 30:
+                raise ValueError("Use at most 30 directory entries, then continue with --cursor.")
             if args.history_only:
                 page_options["history_only"] = True
             if args.cursor is not None:
@@ -497,7 +501,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
             candidates = load_candidates(supplied, schema["input"])
         if not 0 <= getattr(args, "read_limit", 0) <= 10:
             raise ValueError("read-limit must be between 0 and 10.")
-        if getattr(args, "limit", 1) < 1 or getattr(args, "offset", 0) < 0:
+        limit = getattr(args, "limit", None)
+        if (limit is not None and limit < 1) or getattr(args, "offset", 0) < 0:
             raise ValueError("Limit must be positive and offset non-negative.")
         if getattr(args, "max_credits", None) is not None and args.max_credits < 0:
             raise ValueError("Credit ceiling must be non-negative.")
@@ -634,13 +639,17 @@ def _run(argv: Optional[List[str]] = None) -> int:
 
         provider = reg.get("social_tiered" if args.provider == "social_local" else args.provider)
         eff_tier = args.tier
-        if args.command in {"pricing", "status", "balance", "quote", "batch"} and eff_tier in {"free", "official", "local"}:
+        if args.command in {"pricing", "status", "balance", "quote", "batch", "plan", "run-plan", "plan-status"} and eff_tier in {"free", "official", "local"}:
             raise SocialBatchError(
                 f"Conflicting options: '{args.command}' queries paid batch service and cannot be used with --tier {eff_tier}.",
                 status_code=400,
                 code="tier_conflict",
             )
 
+        if args.command in {"plan", "run-plan", "plan-status"}:
+            from . import task_plan
+            _emit(task_plan.execute(_require_client(provider, args.command), args))
+            return 0
         if args.command == "pricing":
             data = _require_client(provider, "pricing").pricing()
             slim = {

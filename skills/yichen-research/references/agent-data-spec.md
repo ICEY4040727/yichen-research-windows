@@ -205,7 +205,7 @@ yichen-research quote --action post --target "$ARTICLE_URL" --products metrics
 yichen-research quote --action profile --target wechat_mp:gh_example --history-only --limit 20
 ```
 
-历史目录包含标题、日期和链接。用户已同意支付本页费用且报价在上限内时，运行 `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 840`。每次下单前核对当前报价和剩余预算。多账号请按 `history_pages` 分开处理。
+历史目录包含标题、日期和链接。用户已同意支付本页费用且报价在上限内时，运行 `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 260`。每次下单前核对当前报价和剩余预算。多账号请按 `history_pages` 分开处理。
 
 下一页沿用同一账号、模式和条数，在估价和读取命令中都追加 `--cursor "$NEXT_CURSOR"`，变量填入上次返回的 `next_cursor`。缺少游标时停止，仅 `history_status=end` 表示上游已确认末页。批次恢复用已有批次 ID，避免重复下单。
 
@@ -215,7 +215,7 @@ yichen-research quote --action profile --target wechat_mp:gh_example --history-o
 
 2026-12-14 的 [REST 价格快照](https://socialbatchapi.com/v1/pricing)。单位为积分。16 个平台各有作品、主页、评论、搜索四类操作。下表拆开主页选项、字幕与音频费用。价格字段数不能当成接口数。先用 `matrix --live` 看状态，用 `pricing` 看现价，以实际询价为准。
 
-| 平台 | 单作品 | 现成字幕加收 | 仅主页 | 主页带作品/页 | 评论/页 | 搜索/页 | 音频取回/视频 |
+| 平台 | 单作品 | 现成字幕加收 | 仅主页 | 主页带作品/计费单位 | 评论/计费单位 | 搜索/计费单位 | 音频取回/视频 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | TikTok | 30 | 10 | 30 | 60 | 35 | 70 | 0 |
 | Instagram | 25 | 90 | 50 | 55 | 90 | 70 | 0 |
@@ -234,4 +234,4 @@ yichen-research quote --action profile --target wechat_mp:gh_example --history-o
 | Weibo | 40 | 50 | 30 | 65 | 55 | 85 | 0 |
 | Zhihu | 60 | 50 | 50 | 110 | 50 | 60 | 0 |
 
-按页计价的结果每页最多 20 条，成功目标至少按一页结算。音频转写按每开始一分钟 50 积分计，替代固定字幕费。小红书还可能收取视频取回费。最低估价不能当成总额上限。星图、巨量算数和蒲公英后台权限不包含在表内。
+各平台、操作的计费单位和上限不同，按实时 quote 的 billing_unit_items 和有效数量核算，公众号纯目录按每次最多 30 篇 260 积分预留，成功目标至少按一页结算。音频转写按每开始一分钟 50 积分计，替代固定字幕费。小红书还可能收取视频取回费。最低估价不能当成总额上限。星图、巨量算数和蒲公英后台权限不包含在表内。

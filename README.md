@@ -50,13 +50,19 @@ All three support search, posts, first-page comments and profiles. Reddit also s
 
 ## Free results and optional supplements
 
-The 0.6.4 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.7.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
 ```
 
 The CLI adds `follow_up` only on request. Review happens locally. Share the missing public inputs for a free quote only with permission. Execution requires a separate approved credit ceiling, even for trial credits. Use `merge-gaps` to combine settled results offline. See the [workflow and billing rules](skills/yichen-research/references/agent-data-spec.md#gap-review).
+
+## Plan a batch
+
+Deliver free results first. With permission to share the public task, use `yichen-research plan --target wechat_mp:gh_example --intent "fetch articles" --limit 20` for a keyless estimate. For `needs_choice`, compare outputs and prices once, then repeat with `--choice titles` or `--choice content`. Directory requests cover up to 30 articles. Use `--fresh` for new data and `--fit-budget` only if reduced coverage is acceptable.
+
+Only after a ready estimate and separate spending approval, replace `plan` with `--tier sba run-plan`, keep all inputs and append `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`. Use a unique request ID per task and reuse it for retries. Read actual charges with `yichen-research plan-status "$RUN_ID"`. Total savings already include reuse.
 
 ## Build and test
 
@@ -195,7 +201,7 @@ Replace the example with the account's original `gh_` ID. This quote requires no
 yichen-research quote --action profile --target wechat_mp:gh_example --history-only --limit 20
 ```
 
-After approval, use `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 840` for titles, dates and links. Check the current quote and remaining budget before each order. For multiple accounts, read `history_pages` separately.
+After approval, use `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 260` for titles, dates and links. Check the current quote and remaining budget before each order. For multiple accounts, read `history_pages` separately.
 
 To continue one account, pass the last `next_cursor` as `--cursor "$NEXT_CURSOR"` to both commands, keeping the same account, mode and limit. Stop when the cursor is absent. Only `history_status=end` confirms the last page. Recover an existing batch by its ID to avoid a new order.
 

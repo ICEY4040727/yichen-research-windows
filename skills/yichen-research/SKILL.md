@@ -15,6 +15,12 @@ Use the included CLI. Replace `yichen-research` in the examples with `python3 -I
 
 公众号可用 `--products content,metrics,comments` 任选正文、互动统计和一级留言。按链接用 posts，按 gh_ 原始 ID 用 profiles，4–100 篇，目录和翻页已含。只查目录另用 `--history-only`。先 quote，取得明确授权和上限后才用 `--tier sba` 提交。同一账号和选项传 `--cursor` 续页。参见[公众号历史文章](references/agent-data-spec.md#公众号历史文章)。
 
+## 按需求规划批量任务
+
+优先交付免费结果。仅在用户同意分享公开目标和需求后，用 `yichen-research plan --target wechat_mp:gh_example --intent "批量取公众号文章" --limit 20` 免费询价。仅取标题用 `--choice titles`，全文用 `--choice content`。按用户语义选择，遇到 `needs_choice` 时列出交付差异和积分，只问一次，选定后重新询价。明确要求最新时加 `--fresh`。预算用 `--budget-credits`，只在用户接受缩小范围时加 `--fit-budget`。核对实际覆盖量和预留。
+
+仅在 `ready` 且用户另行批准额度后，将原命令的 `plan` 换成 `--tier sba run-plan`，保留全部输入并追加 `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`。上限必须等于本次报价。新任务用唯一请求 ID，重试沿用原 ID。用 `yichen-research plan-status "$RUN_ID"` 查进度和实扣。仅同账号同密钥可复用合格结果，复用节省已包含在总节省中，节省为空时不推算。
+
 ## Monid 免费补查
 
 默认不调用 Monid。用户已授权向 Monid 分享公开搜索词时，使用本机已登录的 Monid CLI，在普通免费内容搜索中加 `--allow-monid`。只在返回条数不足或全为待核线索时补查 Reddit、YouTube 和 TikTok，按编号和网址去重，保留原结果。遇到访问限制或来源冷却时跳过。不要把私密内容、登录链接或密钥放进命令。未安装、未登录或额度耗尽时继续使用原来源。不要因此自动转付费。

@@ -55,13 +55,19 @@ Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。Y
 
 ## 免费结果与按需补查
 
-0.6.4 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.7.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
 ```
 
 CLI 只在加上 `--review-gaps` 时输出 `follow_up`。它在本机列出能询价的缺口和需要人工核对的限制。获准分享后才把缺口交给官网免费询价。用户确认范围和最高积分后才可执行，试用同样消耗积分。已结算的结果可用 `merge-gaps` 在本地合并。详见[用法和费用边界](skills/yichen-research/references/agent-data-spec.md#gap-review)。
+
+## 按需求规划批量任务
+
+优先交付免费结果。仅在用户同意分享公开目标和需求后，用 `yichen-research plan --target wechat_mp:gh_example --intent "批量取公众号文章" --limit 20` 免费询价。仅取标题用 `--choice titles`，全文用 `--choice content`。按用户语义选择，遇到 `needs_choice` 时列出交付差异和积分，只问一次，选定后重新询价。明确要求最新时加 `--fresh`。预算用 `--budget-credits`，只在用户接受缩小范围时加 `--fit-budget`。核对实际覆盖量和预留。
+
+仅在 `ready` 且用户另行批准额度后，将原命令的 `plan` 换成 `--tier sba run-plan`，保留全部输入并追加 `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`。上限必须等于本次报价。新任务用唯一请求 ID，重试沿用原 ID。用 `yichen-research plan-status "$RUN_ID"` 查进度和实扣。仅同账号同密钥可复用合格结果，复用节省已包含在总节省中，节省为空时不推算。
 
 ## 构建和验证
 
@@ -212,7 +218,7 @@ API 要求核实身份和所在地。2026 年 12 月 12 日实测的一个注册
 yichen-research quote --action profile --target wechat_mp:gh_example --history-only --limit 20
 ```
 
-历史目录包含标题、日期和链接。用户已同意支付本页费用且报价在上限内时，运行 `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 840`。每次下单前核对当前报价和剩余预算。多账号请按 `history_pages` 分开处理。
+历史目录包含标题、日期和链接。用户已同意支付本页费用且报价在上限内时，运行 `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 260`。每次下单前核对当前报价和剩余预算。多账号请按 `history_pages` 分开处理。
 
 下一页沿用同一账号、模式和条数，在估价和读取命令中都追加 `--cursor "$NEXT_CURSOR"`，变量填入上次返回的 `next_cursor`。缺少游标时停止，仅 `history_status=end` 表示上游已确认末页。批次恢复用已有批次 ID，避免重复下单。
 
