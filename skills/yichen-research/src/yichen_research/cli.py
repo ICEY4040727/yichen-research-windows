@@ -75,11 +75,12 @@ def _emit(payload: Any, as_markdown: bool = False, *, full_markdown: bool = Fals
     sys.stdout.write(text)
 
 
-def _render_matrix_markdown(matrix: Dict[str, Any]) -> str:
+def _render_matrix_markdown(matrix: Dict[str, Any], *, live: bool = False) -> str:
+    paid_header = "Paid (live)" if live else "Paid (catalog only)"
     lines = [
         "# 16 Social Platforms — Capability Matrix",
         "",
-        "| Platform | Public | Limited | Official (authorization) | Paid | Paused |",
+        f"| Platform | Public | Limited | Official (authorization) | {paid_header} | Paused |",
         "|---|---|---|---|---|---|",
     ]
     for slug, row in matrix.items():
@@ -93,6 +94,8 @@ def _render_matrix_markdown(matrix: Dict[str, Any]) -> str:
                   "", "Limited results can be excerpts, indexed links or previews. "
                   "Meta ad search requires explicit ads mode and authorized access. "
                   "Use doctor --live for per-platform samples.", ""])
+    if not live:
+        lines.extend(["Catalog only. Run `matrix --live` to check current paid availability.", ""])
     return "\n".join(lines)
 
 
@@ -613,7 +616,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 client = default_registry(base_url=args.base_url, include_local=False).get("social_sba").client
                 matrix = paid_availability(client.status())
             if as_md:
-                sys.stdout.write(_render_matrix_markdown(matrix))
+                sys.stdout.write(_render_matrix_markdown(matrix, live=args.live))
             else:
                 _emit({"platforms": matrix})
             return 0

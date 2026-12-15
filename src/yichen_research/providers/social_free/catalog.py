@@ -317,7 +317,7 @@ PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, Any]] = {
         "limited": list(cov.tier1_limited),
         "free": list(dict.fromkeys(cov.tier1_native + cov.tier1_limited)),
         "official": list(cov.tier2_official),
-        "paid_products": _product_states(PAID_PRODUCTS.values() if cov.tier3_sba_live else None),
+        "paid_products": _product_states(None),
         "paid": ["post", "profile", "comments", "search"] if cov.tier3_sba_live else [],
     }
     for plat, cov in PLATFORM_TIER_COVERAGE.items()

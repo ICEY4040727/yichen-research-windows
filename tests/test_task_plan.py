@@ -96,3 +96,26 @@ class TaskPlan(unittest.TestCase):
         self.assertEqual(products["search_posts"], "unknown")
         self.assertEqual(products["search_accounts"], "unavailable")
         self.assertEqual(matrix["x"]["paid_products"]["profile"], "unknown")
+
+    def test_offline_product_states_and_markdown(self):
+        import json
+        with patch.object(SocialBatchClient, "status") as status:
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(main(["matrix"]), 0)
+            rows = json.loads(out.getvalue())["platforms"]
+            self.assertEqual(len(rows), 16)
+            for row in rows.values():
+                for key, state in row["paid_products"].items():
+                    unsupported = key in {"trending", "search_accounts", "collection"}
+                    self.assertEqual(state, "unavailable" if unsupported else "unknown")
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(main(["matrix", "--format", "markdown"]), 0)
+            self.assertIn("Paid (catalog only)", out.getvalue().splitlines()[2])
+            self.assertIn("Catalog only", out.getvalue().splitlines()[-1])
+            self.assertIn("matrix --live", out.getvalue().splitlines()[-1])
+            status.assert_not_called()
+            status.return_value = {"platforms": [{"platform": "youtube", "actions": ["profile"]}]}
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(main(["matrix", "--live", "--format", "markdown"]), 0)
+            self.assertIn("Paid (live)", out.getvalue())
+            self.assertNotIn("catalog only", out.getvalue().lower())
