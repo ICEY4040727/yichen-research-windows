@@ -2,7 +2,7 @@
 
 Every information source (social media today; web, ecommerce, SEO, ad libraries,
 academic papers, financial filings in the future) implements ``ResearchProvider``
-and emits ``ResearchEnvelope`` so the orchestration layer and Agent recipes stay
+and emits ``ResearchEnvelope`` so the orchestration layer and clients stay
 completely source-agnostic.
 """
 

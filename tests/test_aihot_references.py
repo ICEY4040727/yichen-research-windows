@@ -161,104 +161,87 @@ class AIHOTPointers(TestCase):
             setattr(bad, key, value)
             self.assertNotIn("reference_source", bad.to_public_dict()["extra"])
 
-    @staticmethod
-    def auto(wire, budget=3, allow=True):
+    def index_case(self, wire, *, budget, allow=False, keys=(ONE, TWO), author="writer"):
         from yichen_research.providers.social_free.discovery import PublicSourceError
         error = PublicSourceError("empty_result", "No links")
-        refs = ["https://x.com/OpenAI/status/" + ONE, "https://x.com/OpenAI/status/" + TWO]
-        base = "yichen_research.providers.social_free.adapter."
-        with patch(base + "x_search_nitter_rss", side_effect=error), \
-                patch(base + "discover_platform_links", side_effect=error), \
-                patch(base + "x_sources.status_references", return_value=(refs, {}, {})):
-            return SocialFreeProvider(wire).search(["x:OpenAI"], read_limit=budget, allow_aihot=allow)
+        rows = [{"url": cite(key, author)["links"]["original"], "snippet": "OpenAI in the index"}
+                for key in keys]
+        index = Mock(return_value=response({"code": 0, "data": {"results": rows}}))
+
+        def transport(method, url, *args):
+            if url == "https://api.anysearch.com/v1/search":
+                return index(method, url, *args)
+            return wire(method, url, *args)
+
+        with patch("yichen_research.providers.social_free.adapter.x_search_nitter_rss", side_effect=error):
+            result = SocialFreeProvider(transport).search(
+                ["x:OpenAI"], read_limit=budget, allow_aihot=allow, explain=True)
+        index.assert_called_once()
+        self.assertEqual(json.loads(index.call_args.args[3])["query"], "site:x.com OpenAI")
+        return result
 
     def test_media_and_post_stop_on_access_and_mismatch(self):
         for allow in (False, True):
             for gate in [response({}, 403), response({}, 302, {"location": "/login"})]:
                 for before in ([], [response(dict(code=200, results=[]))]):
                     wire = Mock(side_effect=before + [gate, response(post())])
-                    self.assertFalse(self.auto(wire, budget=4, allow=allow).items)
+                    out = self.index_case(wire, budget=4, allow=allow)
+                    self.assertEqual([r.extra["content_scope"] for r in out.items], ["snippet", "snippet"])
                     self.assertEqual(wire.call_count, len(before)+1)
             wire = Mock(side_effect=[response(dict(code=200, results=[])), response(post()), response(post(TWO))])
-            self.assertFalse(self.auto(wire, budget=4, allow=allow).items)
+            out = self.index_case(wire, budget=4, allow=allow, author="OpenAI")
+            self.assertFalse(any(r.extra.get("content_scope") == "body" for r in out.items))
             self.assertEqual(wire.call_count, 2)
 
     def test_cited_post_previously_attempted_is_not_read_twice(self):
         for budget in (3, 4):
-            for missing in (response({}, 404), response(json.loads(json.dumps(
-                    post(text="Unrelated story")).replace("writer", "OpenAI")))):
+            for missing in (response({}, 404), response(post(text="Unrelated story"))):
                 wire = Mock(side_effect=[response(dict(code=200, results=[])), missing,
-                                         response(page(cite(author="OpenAI"), cite(TWO))), response(post(TWO))])
-                base = "yichen_research.providers.social_free.adapter."
-                from yichen_research.providers.social_free.discovery import PublicSourceError
-                error = PublicSourceError("empty_result", "No links")
-                with patch(base + "x_search_nitter_rss", side_effect=error), \
-                        patch(base + "discover_platform_links", side_effect=error), \
-                        patch(base + "x_sources.status_references",
-                              return_value=(["https://x.com/OpenAI/status/" + ONE], {}, {})):
-                    out = SocialFreeProvider(wire).search(["x:OpenAI"], allow_aihot=True, read_limit=budget)
+                                         response(page(cite(), cite(TWO))), response(post(TWO))])
+                out = self.index_case(wire, budget=budget, allow=True, keys=(ONE,))
                 self.assertEqual([r.item_id for r in out.items], [TWO])
                 self.assertEqual(wire.call_count, 4)
                 self.assertTrue(wire.call_args_list[-1].args[1].endswith("/" + TWO))
 
-    def index_case(self, wire, *, budget, spare, allow=False, with_ref=False):
-        from yichen_research.providers.social_free.discovery import PublicSourceError
-        from yichen_research.providers.social_free.platforms_global import _fx_tweet_to_item
-        error = PublicSourceError("empty_result", "No links")
-
-        def discovery(*a, **kwargs):
-            if bool(kwargs.get("spare")) != spare:
-                raise error
-            rows = [_fx_tweet_to_item(post(key)["tweet"]) for key in (ONE, TWO)]
-            for row in rows:
-                row.item_type, row.text = "search_hit", "OpenAI in the index"
-                row.extra.update(content_scope="snippet", query_match="literal")
-            return rows, {}, {"backend": "public_discovery"}
-
-        base = "yichen_research.providers.social_free.adapter."
-        refs = ["https://x.com/OpenAI/status/" + ONE] if with_ref else []
-        with patch(base + "x_search_nitter_rss", side_effect=error), \
-                patch(base + "discover_platform_links", side_effect=discovery), \
-                patch(base + "x_sources.status_references", return_value=(refs, {}, {})):
-            return SocialFreeProvider(wire).search(["x:OpenAI"], read_limit=budget, allow_aihot=allow, explain=True)
-
-    def test_generic_and_spare_consume_the_same_read_budget(self):
+    def test_media_and_index_consume_the_same_read_budget(self):
         for allow in (False, True):
             for budget in (1, 2):
                 wire = Mock(side_effect=[response(dict(code=200, results=[])), response(post()), response(post(TWO))])
-                out = self.index_case(wire, budget=budget, spare=True, allow=allow)
+                out = self.index_case(wire, budget=budget, allow=allow)
                 self.assertEqual(wire.call_count, budget)
                 self.assertEqual(sum(i.extra.get("content_scope") == "body" for i in out.items), budget-1)
                 wire = Mock(side_effect=[response(dict(code=200, results=[])), response({}, 404),
                                          response(post(TWO)), response(post())])
-                self.index_case(wire, budget=budget+1, spare=True, allow=allow, with_ref=True)
+                self.index_case(wire, budget=budget+1, allow=allow, keys=(ONE, ONE, TWO))
                 self.assertEqual(wire.call_count, budget+1)
                 if budget == 2:
                     self.assertTrue(wire.call_args_list[-1].args[1].endswith("/" + TWO))
             for gate in (response({}, 403), response({"code": 401}), response({}, 302, {"location": "/login"})):
                 wire = Mock(side_effect=[gate, response(post()), response(post(TWO))])
-                out = self.index_case(wire, budget=3, spare=True, allow=allow)
+                out = self.index_case(wire, budget=3, allow=allow)
                 self.assertEqual(wire.call_count, 1)
                 self.assertTrue(all(i.extra.get("content_scope") == "snippet" for i in out.items))
 
     def test_indexed_posts_require_owner_link_and_success_code(self):
+        empty_media = response(dict(code=200, results=[]))
         for bad in [json.loads(json.dumps(post()).replace("writer", "wrong")), post(TWO),
                     dict(post(), code=403), dict(post(), code=429),
                     dict(tweet={**post()["tweet"], "url": cite(TWO)["links"]["original"]})]:
-            trial = Mock(side_effect=[response(bad), response(post(TWO))])
-            out = self.index_case(trial, budget=3, spare=False, allow=True)
-            self.assertEqual(trial.call_count, 1)
+            trial = Mock(side_effect=[empty_media, response(bad), response(post(TWO))])
+            out = self.index_case(trial, budget=4, allow=True)
+            self.assertEqual(trial.call_count, 2)
             self.assertFalse(any(i.extra.get("content_scope") == "body" for i in out.items))
-        missing = Mock(side_effect=[response({}, 404), response({}, 404), response(post(TWO))])
-        self.index_case(missing, budget=1, spare=False)
-        self.assertEqual(missing.call_count, 1)
+        missing = Mock(side_effect=[empty_media, response({}, 404), response({}, 404), response(post(TWO))])
+        self.index_case(missing, budget=2)
+        self.assertEqual(missing.call_count, 2)
 
     def test_new_citations_after_misleading_index_snippets(self):
         key = "1676543210987654321"
-        wire = Mock(side_effect=[response(post(text="Unrelated")), response(post(TWO, text="Unrelated")),
-                                 response(page(cite(), cite(key))), response(post(key))])
-        out = self.index_case(wire, budget=3, spare=False, allow=True)
-        self.assertEqual(wire.call_count, 4)
+        wire = Mock(side_effect=[response(dict(code=200, results=[])), response(post(text="Unrelated")),
+                                 response(post(TWO, text="Unrelated")), response(page(cite(), cite(key))),
+                                 response(post(key))])
+        out = self.index_case(wire, budget=4, allow=True)
+        self.assertEqual(wire.call_count, 5)
         self.assertEqual([(i.item_id, i.extra.get("reference_source")) for i in out.items], [(key, "aihot")])
 
     def test_direct_status_reply_and_embed_must_bind_identity(self):
@@ -283,8 +266,8 @@ class AIHOTPointers(TestCase):
     def test_author_mentions_urls_and_substrings_cannot_end_discovery(self):
         for body in ("Thanks @OpenAI", "https://example.invalid/OpenAI", "OpenAIResearch",
                      "x.com/OpenAI/status/123", "See openai@example.invalid"):
-            wire = Mock(side_effect=[response(post(text=body))])
-            out = self.index_case(wire, budget=1, spare=False)
+            wire = Mock(side_effect=[response(dict(code=200, results=[])), response(post(text=body))])
+            out = self.index_case(wire, budget=2)
             read = out.items[-1]
             self.assertEqual(read.extra["content_scope"], "body")
             self.assertEqual(read.extra["query_match"], "unverified", body)

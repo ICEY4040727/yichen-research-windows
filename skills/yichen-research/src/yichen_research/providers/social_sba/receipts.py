@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 import uuid
 
 
@@ -137,9 +137,25 @@ class ReceiptStore:
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     @classmethod
-    def request(cls, action: str, targets: list, params: Dict[str, Any]) -> str:
-        """What is being bought, whatever key it is ordered under."""
-        return cls.fingerprint(action, targets, dict(params, idempotency_key=None))
+    def names(cls, action: str, targets: list, params: Dict[str, Any], expected: Optional[str] = None) -> List[str]:
+        """Every name one purchase goes by, whatever key it is ordered under.
+
+        First its targets in any order: two reviews can list the same ones differently. Then the targets as
+        they were sent, which is how an earlier release wrote it down. Last what the service resolved them
+        to when it quoted them: two spellings of one target are one purchase. The options that change the
+        delivery are part of every name.
+        """
+        plain = dict(params, idempotency_key=None)
+        ordered = sorted(targets, key=lambda target: json.dumps(target, sort_keys=True))
+        found = [cls.fingerprint(action, ordered, plain), cls.fingerprint(action, targets, plain)]
+        if expected:
+            found.append("quoted:" + cls.fingerprint(action, [expected], plain))
+        return list(dict.fromkeys(found))
+
+    @staticmethod
+    def _recorded(names: List[str]) -> List[str]:
+        """What a purchase is written under: the order-free name and the resolved one. The name as sent is only read."""
+        return list(dict.fromkeys((names[0], names[-1] if names[-1].startswith("quoted:") else names[0])))
 
     def _find(self, db: sqlite3.Connection, fingerprint: str):
         return db.execute("SELECT operation, batch_id FROM pending WHERE account=? AND fingerprint=?",
@@ -186,18 +202,28 @@ class ReceiptStore:
                 or (any_row("SELECT 1 FROM gap_history WHERE account=? AND batch=?")
                     and not any_row("SELECT 1 FROM purchases WHERE account=? AND batch=? AND origin='named'")))
 
+    def serving(self, names: List[str], issued: float) -> bool:
+        """Whether a purchase on record serves an approval issued at that time. Only a hint: reserve decides."""
+        if not (self.directory / "paid-batches.sqlite3").exists():
+            return False
+        with self._transaction() as db:
+            return bool(db.execute(
+                f"SELECT 1 FROM purchases WHERE account=? AND fingerprint IN ({','.join('?' * len(names))}) "
+                "AND batch IS NOT NULL AND (delivered IS NULL OR delivered>=?)", (self.account, *names, issued)).fetchone())
+
     def reserve(self, action: str, targets: list, params: Dict[str, Any], *, original: Optional[str] = None, gap=None,
-                since: Optional[float] = None, approval: Optional[str] = None) -> Tuple[str, Optional[str], bool]:
+                issued: Optional[float] = None, approval: Optional[str] = None) -> Tuple[str, Optional[str], bool]:
         """Atomically bind the original auto request and the actual paid subset to one operation.
 
-        ``since`` is when the approval behind this request was issued, in whole seconds. A purchase
+        ``issued`` is when the approval behind this request was issued, in whole seconds. A purchase
         of the same request that is still undelivered, or was delivered at or after that second,
         already serves it: the approval existed while that purchase was under way. A submission of
         the same request whose batch is not written down yet stops it as unconfirmed.
         The check shares this transaction with the reservation.
         """
         fingerprint = self.fingerprint(action, targets, params)
-        request = self.request(action, targets, params)
+        names = self.names(action, targets, params, (gap or {}).get("expected"))
+        marks = ",".join("?" * len(names))
         now = time.time()
         with self._transaction() as db:
             if gap:
@@ -214,14 +240,14 @@ class ReceiptStore:
                 if original and original != fingerprint:
                     db.execute("INSERT INTO pending VALUES (?,?,?,?)", (self.account, original, *old))
                 return old[0], old[1], False
-            if since is not None:
+            if issued is not None:
                 under_way = db.execute(
-                    "SELECT operation, batch, delivered FROM purchases WHERE account=? AND fingerprint=? "
-                    "AND (delivered IS NULL OR delivered>=?)", (self.account, request, since)).fetchall()
+                    f"SELECT operation, batch, delivered FROM purchases WHERE account=? AND fingerprint IN ({marks}) "
+                    "AND (delivered IS NULL OR delivered>=?)", (self.account, *names, issued)).fetchall()
                 # Still undelivered first, then the latest delivery.
                 served = sorted((row for row in under_way if row[1]), key=lambda row: (row[2] is not None, -(row[2] or 0)))
                 if served:
-                    return "", served[0][1], False
+                    return served[0][0], served[0][1], False
                 if under_way:  # accepted under another key, its batch not written down yet
                     return under_way[0][0], None, False
                 # A receipt of an earlier release names its request only if it was a supplement: those are bound
@@ -242,16 +268,17 @@ class ReceiptStore:
                     raise Unrecorded("An order placed with an earlier release has not been answered yet. Check the account, "
                                      "wait a quarter of an hour, then obtain a fresh quote.", code="reconcile_required")
                 began = db.execute("SELECT value FROM journal WHERE name='recording_since'").fetchone()
-                if ((began and since < began[0]) or db.execute(single + "delivered>=?", (self.account, since)).fetchone()
-                        or db.execute(earlier + "batch IS NULL AND created>?", (self.account, since - IN_FLIGHT)).fetchone()):
+                if ((began and issued < began[0]) or db.execute(single + "delivered>=?", (self.account, issued)).fetchone()
+                        or db.execute(earlier + "batch IS NULL AND created>?", (self.account, issued - IN_FLIGHT)).fetchone()):
                     # Nothing on record serves this approval, and it is older than what the records can tell.
                     raise Unrecorded("This journal cannot tell what was delivered before the quote was issued. "
                                      "Obtain a fresh quote before approval.")
             operation = "yrs-" + uuid.uuid4().hex
             for identity in {fingerprint, original or fingerprint}:
                 db.execute("INSERT INTO pending VALUES (?,?,?,NULL)", (self.account, identity, operation))
-            db.execute("INSERT INTO purchases VALUES (?,?,?,NULL,NULL,'order',?,?)",
-                       (self.account, operation, request, approval, now))
+            for written in self._recorded(names):
+                db.execute("INSERT INTO purchases VALUES (?,?,?,NULL,NULL,'order',?,?)",
+                           (self.account, operation, written, approval, now))
             return operation, None, True
 
     def acknowledge(self, operation: str, batch_id: str, gap=None) -> None:
@@ -268,28 +295,30 @@ class ReceiptStore:
                 db.execute(f"INSERT INTO {'gap_alias' if taken else 'gap_history'} VALUES (?,?,?,?)",
                            (self.account, gap["key"], batch_id, json.dumps(gap, sort_keys=True)))
 
-    def name(self, batch_id: str, request: str) -> None:
+    def name(self, batch_id: str, names: List[str]) -> None:
         """A caller points at a batch for a request. Put it on record before it is read, so nobody buys it meanwhile."""
         with self._transaction() as db:
             rows = db.execute("SELECT fingerprint, origin FROM purchases WHERE account=? AND batch=?",
                               (self.account, batch_id)).fetchall()
             bought = {fingerprint for fingerprint, origin in rows if origin != "named"}
-            if bought and request not in bought:
+            if bought and not bought.intersection(names):
                 # The journal remembers what this batch was bought for. It was not this request.
                 # What another caller only claimed about it settles nothing either way.
                 raise sqlite3.IntegrityError("Conflicting supplement receipt")
-            if request not in {fingerprint for fingerprint, _ in rows}:
+            if not {fingerprint for fingerprint, _ in rows}.intersection(names):
                 # A batch some plan is bound to was a real supplement, whatever release bought it. Only one that
                 # nothing here knows is a mere claim, to be dropped if it does not hold.
                 bound = db.execute("SELECT 1 FROM gap_history WHERE account=? AND batch=?", (self.account, batch_id)).fetchone()
-                db.execute("INSERT OR REPLACE INTO purchases VALUES (?,?,?,?,NULL,?,NULL,?)",
-                           (self.account, batch_id, request, batch_id, "legacy" if bound else "named", time.time()))
+                # Under the same names as an order, so another spelling of the same target finds it too.
+                for claimed in self._recorded(names):
+                    db.execute("INSERT OR REPLACE INTO purchases VALUES (?,?,?,?,NULL,?,NULL,?)",
+                               (self.account, batch_id, claimed, batch_id, "legacy" if bound else "named", time.time()))
 
-    def forget(self, batch_id: str, request: str) -> None:
+    def forget(self, batch_id: str, names: List[str]) -> None:
         """Drop a batch that a caller only named for this request and that did not hold. A delivered one is evidence."""
         with self._transaction() as db:
-            db.execute("DELETE FROM purchases WHERE account=? AND batch=? AND fingerprint=? AND origin='named' "
-                       "AND delivered IS NULL", (self.account, batch_id, request))
+            db.execute(f"DELETE FROM purchases WHERE account=? AND batch=? AND fingerprint IN ({','.join('?' * len(names))}) "
+                       "AND origin='named' AND delivered IS NULL", (self.account, batch_id, *names))
 
     def on_delivery(self, *, operation: Optional[str] = None, batch_id: Optional[str] = None) -> None:
         pending = _delivery.get()

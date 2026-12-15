@@ -63,7 +63,7 @@ _ALLOWED_OUTBOUND_HOST_RE = re.compile(
     r"instagram\.com|cdninstagram\.com|"
     r"facebook\.com|fb\.com|fb\.watch|fbcdn\.net|"
     r"threads\.com|threads\.net|mastodon\.social|"
-    r"exa\.ai|you\.com|busiyi\.world|tophub\.today|qnmlgb\.tech|socialbatchapi\.com"
+    r"busiyi\.world|tophub\.today|qnmlgb\.tech|socialbatchapi\.com"
     r")$",
     re.IGNORECASE,
 )

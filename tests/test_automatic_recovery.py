@@ -16,9 +16,9 @@ def html(url, payload, *, ld=True, og=""):
     return HttpResponse(200, url, {}, text.encode())
 
 
-def rpc(text):
-    return HttpResponse(200, d.EXA_FREE_MCP_URL, {}, json.dumps({
-        "jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}
+def index(*rows):
+    return HttpResponse(200, d.ANYSEARCH_PUBLIC_URL, {}, json.dumps({
+        "code": 0, "data": {"results": rows},
     }).encode())
 
 
@@ -169,176 +169,114 @@ class MediaTests(unittest.TestCase):
             wire.assert_not_called()
 
 
+def empty_feed():
+    # Isolate discovery after platform search has already returned no matches.
+    return patch("yichen_research.providers.social_free.adapter.scoped_posts", return_value=[])
+
+
 class PageTests(unittest.TestCase):
     note = "https://www.rednote.com/discovery/item/" + "abcdef123456" * 2
     zh = "https://zhuanlan.zhihu.com/p/12345678"
-    term = "Keyword"
     title = "Keyword note"
     paragraph = "Real Keyword body. This paragraph is distinct from the heading and the discovery record."
 
-    def page(self, url=None, body=None):
-        url = url or self.note
-        zh = url.startswith("https://zhuanlan.")
-        title = self.title + (" - 知乎" if zh else " - rednote")
-        data = "# " + self.title if zh else "© 2026 rednote"
-        return (f"# {title}\nURL: {url}\nPublished: 2025-12-02\n\n{title}\n\n{data}\n\n" +
-                (self.paragraph if body is None else body))
-
-    def run_page(self, url, reply, **options):
+    def run_page(self, url, *, reply=None, supplied=False, **options):
         def http(method, dst, headers, data, *_):
             self.assertFalse({k.lower() for k in headers} & {"authorization", "cookie", "x-api-key"})
-            if dst != d.EXA_FREE_MCP_URL:
-                self.assertIn("zhihu.com", dst)
+            if dst != d.ANYSEARCH_PUBLIC_URL:
+                self.assertEqual(dst, self.zh)
                 return HttpResponse(403, dst, {}, b"")
-            params = json.loads(data)["params"]
-            if params["name"] == "web_search_exa":
-                return rpc(f"Title: {self.title}\nURL: {url}\nHighlights:\nKeyword snippet")
-            self.assertEqual(params["name"], "web_fetch_exa")
-            self.assertEqual(params["arguments"]["urls"], [url])
-            return reply if isinstance(reply, HttpResponse) else rpc(reply)
+            self.assertEqual(method, "POST")
+            self.assertEqual(set(json.loads(data)), {"query", "max_results"})
+            self.assertNotIn(url, json.loads(data)["query"])
+            return reply or index(dict(title=self.title, url=url, snippet=self.paragraph))
         wire = Mock(side_effect=http)
         free = SocialFreeProvider(wire)
         name = "zhihu" if "zhihu" in url else "xiaohongshu"
-        if options.pop("supplied", False):
+        if supplied:
             free.candidates = [{"title": self.title, "url": url}]
-        env = free.search([name + ":" + self.term], limit=1, explain=True, **options)
+        with empty_feed():
+            env = free.search([name + ":Keyword"], limit=1, explain=True, **options)
         return free, env, wire
 
-    def test_comment_headings_and_urls_are_never_a_body_keyword(self):
-        self.title = "网络安全基础知识讲解"
-        body = "这是一篇讨论日常账号管理的小文章，主要介绍如何正确地存放密码。"
+    def test_index_text_alone_is_never_a_page_read(self):
         for url in (self.zh, self.note):
-            for tail in ("## 评论\nKeyword", "## 12条评论\nKeyword", "## 热门评论\nKeyword",
-                         "## Comments\nKeyword", "[其他文章](https://example.net/Keyword)",
-                         "更多信息见 example.net/Keyword", "参考资料：https://example.net/Keyword"):
-                _, env, _ = self.run_page(url, self.page(url, body + "\n" + tail), read_limit=1)
-                hit = env.items[0]
-                self.assertEqual(hit.extra["query_match"], "unverified", tail)
-                self.assertIn(body, hit.text)
-            _, env, _ = self.run_page(url, self.page(url, body + "\n## 评论分析技术\nKeyword"), read_limit=1)
-            self.assertEqual(env.items[0].extra["query_match"], "literal")
+            for body in (self.paragraph, self.title, "登录后查看更多内容" * 6, "## 评论\nKeyword"):
+                with self.subTest(url=url, body=body):
+                    reply = index(dict(title=self.title, url=url, snippet=body))
+                    _, env, wire = self.run_page(url, reply=reply, read_limit=3)
+                    hit, = env.items
+                    self.assertEqual(hit.extra["content_scope"], "snippet")
+                    self.assertNotIn("third_party_text", env.coverage["warnings"])
+                    self.assertEqual(sum(c.args[1] == d.ANYSEARCH_PUBLIC_URL for c in wire.call_args_list), 1)
 
-    def test_articles_and_notes_only_gain_text_on_a_separate_read(self):
-        for url in (self.zh, self.note):
-            _, env, wire = self.run_page(url, self.page(url), read_limit=1)
-            hit, = env.items
-            self.assertEqual(hit.item_id, url.rsplit("/", 1)[1])
-            self.assertEqual(hit.text, self.paragraph)
-            self.assertEqual(hit.title, self.title)
-            self.assertEqual(hit.extra["content_scope"], "extracted_text")
-            self.assertIn("third_party_text", env.coverage["warnings"])
-            self.assertEqual(env.status, "partial")
-            self.assertEqual(sum(1 for c in wire.call_args_list if c.args[1] == d.EXA_FREE_MCP_URL), 2)
-
-    def test_do_not_upgrade_echoes_wrong_targets_or_gates(self):
-        for response in (self.page(body=self.title), self.page(body="登录后查看更多内容" * 6),
-                         self.page(body="即将进入小红书" * 8), self.page(body=""),
-                         self.page(self.note[:-1] + "b"), self.page(self.zh), self.page() + "\n" + self.page(),
-                         "Title: Keyword\nURL: " + self.note + "\nHighlights:\n" + self.paragraph):
-            _, env, _ = self.run_page(self.note, response, read_limit=1)
-            self.assertEqual(env.items[0].extra["content_scope"], "snippet")
-
-    def test_no_material_from_navigation_comments_or_other_sites(self):
-        for url, suffix in ((self.zh, "知乎"), (self.note, "rednote")):
-            for body in ("共 5 条评论\nUser\n" + self.paragraph,
-                         "## 你可能还喜欢\n" + self.paragraph, self.title * 6, "[" + self.title + "](" + url + ")",
-                         "#Keyword #景点推荐 #上海旅行攻略 #亲子周末打卡地", "验证后继续访问，为保障您的账户安全，请点击下方按钮完成验证。",
-                         "Log in to continue reading this post. Sign up with Google.", self.paragraph * 20 + "\n请先登录后继续访问"):
-                with self.subTest(url=url, body=body[:12]):
-                    _, env, _ = self.run_page(url, self.page(url, body=body), read_limit=1)
-                    self.assertEqual(env.items[0].extra["content_scope"], "snippet")
-            for other in (self.page(url).replace(" - " + suffix, " - 抖音"),
-                          self.page(url).replace(self.title, "Unrelated title")):
-                _, env, _ = self.run_page(url, other, read_limit=1)
-                self.assertEqual(env.items[0].extra["content_scope"], "snippet")
+    def test_foreign_or_invalid_links_never_trigger_body_reads(self):
+        for url in ("https://example.org/discovery/item/1", self.note.replace("rednote.com", "rednote.com.evil.test"),
+                    "https://user@www.rednote.com/discovery/item/" + "abcdef123456" * 2):
+            _, env, wire = self.run_page(url, read_limit=2)
+            self.assertFalse(env.items)
+            self.assertEqual(wire.call_count, 1)
 
     def test_read_boundaries(self):
         for options, expected_calls in (({"read_limit": 0}, 1), ({"supplied": True}, 0),
                                         ({"no_index": True, "supplied": True}, 0),
                                         ({"no_primary_index": True, "supplied": True}, 0)):
-            _, env, wire = self.run_page(self.note, self.page(), **options)
+            _, env, wire = self.run_page(self.note, **options)
             self.assertEqual(wire.call_count, expected_calls)
             self.assertEqual(env.items[0].extra["content_scope"], "snippet")
 
     def test_secret_query_is_never_passed_to_a_reader(self):
         for suffix in ("?xsec_token=pretend", "#secret", "?next=https://example.net"):
-            _, _, wire = self.run_page(self.note + suffix, self.page(), read_limit=1)
-            self.assertFalse(any(c.args[3] and b"web_fetch_exa" in c.args[3] for c in wire.call_args_list))
+            _, env, wire = self.run_page(self.note + suffix, read_limit=1)
+            self.assertEqual(wire.call_count, 1)
+            self.assertNotIn(suffix, str(env.to_public_dict()))
 
-    def test_page_rate_limit_suppresses_search_and_respects_retry_after(self):
-        for reply in (HttpResponse(429, "", {"Retry-After": "940"}, b""),
-                      HttpResponse(200, "", {"Retry-After": "940"}, b'{"id":1,"error":{"message":"rate limit"}}')):
-            free, env, _ = self.run_page(self.note, reply, read_limit=1)
-            self.assertGreaterEqual(free.discovery_pool.remaining("exa_free_mcp"), 939)
-            self.assertEqual(env.items[0].extra["content_scope"], "snippet")
+    def test_index_rate_limit_suppresses_search_and_respects_retry_after(self):
+        for reply in (HttpResponse(429, d.ANYSEARCH_PUBLIC_URL, {"Retry-After": "940"}, b""),
+                      HttpResponse(200, d.ANYSEARCH_PUBLIC_URL, {"Retry-After": "940"},
+                                   b'{"code":429,"message":"rate limit"}')):
+            free, env, wire = self.run_page(self.note, reply=reply, read_limit=1)
+            self.assertFalse(env.items)
+            self.assertGreaterEqual(free.discovery_pool.remaining("anysearch_anonymous"), 939)
+            with empty_feed():
+                self.assertFalse(free.search(["xiaohongshu:Second"], read_limit=1).items)
+            self.assertEqual(wire.call_count, 1)
 
 
 class NoteRecoveryTests(unittest.TestCase):
-    v = "https://www.douyin.com/video/12345678909876543"
-    u = "https://www.douyin.com/note/12345678909876544"
-    head = "科普测试和日常生活的关系"
-    long = head + "。动手观察折射现象需要准备一根筷子、一个透明水杯，然后对比杯子里有水和没有水时的差异。"
-    when = "发布时间：2026-05-01 10:17"
+    video = "https://www.douyin.com/video/12345678909876543"
 
-    def page(self, url=None, caption=None):
-        return (f"# {self.head} - 抖音\nURL: {url or self.u}\nPublished: 2026-05-01\n\n"
-                f"{self.head} - 抖音\n{self.when}\n# {caption or self.long}")
-
-    def run_query(self, page, *, budget=2, supplied=False, **opts):
-        def http(method, dst, headers, payload, *_):
-            self.assertEqual(dst, d.EXA_FREE_MCP_URL)
-            params = json.loads(payload)["params"]
-            if params["name"] == "web_fetch_exa":
-                self.assertEqual(params["arguments"]["urls"], [self.u])
-                return rpc(page)
-            urls = params["arguments"]["query"]
-            if "/note" in urls:
-                self.assertEqual(urls, "site:douyin.com/note 科普")
-                return rpc(f"Title: {self.head} - 抖音\nURL: {self.u}\nHighlights:\n{self.head} - 抖音\n"
-                           f"{self.when}\n# {self.long}")
-            return rpc(f"Title: 科普原视频\nURL: {self.v}\nHighlights:\n科普原视频")
+    def run_query(self, *, budget=2, supplied=False, **opts):
         from yichen_research.core.interface import NormalizedItem
-        title = NormalizedItem("social", "social_free", "douyin", "post", self.v,
-                               item_id=self.v.split("/")[-1], title="科普原视频", extra={"content_scope": "title"})
-        wire = Mock(side_effect=http)
-        p = SocialFreeProvider(wire)
+        title = NormalizedItem("social", "social_free", "douyin", "post", self.video,
+                               item_id=self.video.split("/")[-1], title="科普原视频", extra={"content_scope": "title"})
+        row = {"url": self.video, "title": "科普原视频"}
+        wire = Mock(return_value=index(row))
+        provider = SocialFreeProvider(wire)
         if supplied:
-            p.candidates = [{"url": self.v, "title": "科普原视频"}]
-        with patch.object(p, "_fetch_one", return_value=([title], {}, {})) as native:
-            env = p.search(["douyin:科普"], limit=1, read_limit=budget, **opts)
-        self.assertLessEqual(native.call_count + sum(b"web_fetch_exa" in c.args[3] for c in wire.call_args_list), budget)
+            provider.candidates = [row]
+        with empty_feed(), patch.object(provider, "_fetch_one", return_value=([title], {}, {})) as native:
+            env = provider.search(["douyin:科普"], limit=1, read_limit=budget, **opts)
+        self.assertLessEqual(native.call_count, budget)
+        for call in wire.call_args_list:
+            self.assertEqual(call.args[1], d.ANYSEARCH_PUBLIC_URL)
+            self.assertNotIn("/note", json.loads(call.args[3])["query"])
         return env, wire
 
-    def test_original_query_requires_an_independent_note_permanent_link_and_body(self):
-        env, wire = self.run_query(self.page())
-        item, = env.items
-        self.assertEqual(wire.call_count, 3)
-        self.assertEqual(item.canonical_url, self.u)
-        self.assertEqual(item.text, self.long)
-        self.assertEqual(item.extra["query_match"], "literal")
-        self.assertEqual(item.extra["content_scope"], "extracted_text")
-        self.assertEqual(item.extra["work_type"], "note")
-        self.assertNotIn("title_only", env.coverage["warnings"])
-        self.assertEqual(env.status, "partial")
-
-    def test_do_not_upgrade_a_different_note_tag_list_or_recommendation(self):
-        for page in (self.page(self.v), self.page(self.u + "0"), self.page(caption=self.head),
-                     self.page(caption=self.head + " #科普 #科学实验 " * 7),
-                     self.page(caption="另一条完全不同的内容" * 7), self.page(caption=self.head * 5),
-                     self.page(caption=self.head + " ＃长标签一二三四五六七八九十" * 3),
-                     self.page(caption=self.head + "。内容已下架，建议去看其他作品，精彩短视频尽在抖音，快来看看吧。"),
-                     self.page(caption=self.head + "。大家都在搜 相关推荐 你可能还喜欢 更多作品 一起来分享精彩生活"),
-                     self.page().replace(self.when, self.when + "\n相关推荐"),
-                     self.page().replace(self.head, "不同的标题内容")):
-            env, wire = self.run_query(page)
-            self.assertEqual(wire.call_count, 3)
-            self.assertEqual(env.items[0].canonical_url, self.v)
-            self.assertEqual(env.items[0].extra["content_scope"], "title")
+    def test_no_other_work_substituted_for_a_title_only_video(self):
+        for budget in (1, 2, 5):
+            env, wire = self.run_query(budget=budget)
+            item, = env.items
+            self.assertEqual(wire.call_count, 1)
+            self.assertEqual(item.canonical_url, self.video)
+            self.assertEqual(item.extra["content_scope"], "title")
+            self.assertNotIn("work_type", item.extra)
+            self.assertIn("title_only", env.coverage["warnings"])
 
     def test_no_secondary_query_for_supplied_links_and_small_budgets(self):
         for opts, count in (({"budget": 0}, 1), ({"budget": 1}, 1), ({"supplied": True}, 0),
-                            ({"supplied": True, "no_index": True}, 0)):
-            _, wire = self.run_query(self.page(), **opts)
+                            ({"supplied": True, "no_index": True}, 0), ({"no_index": True}, 0)):
+            _, wire = self.run_query(**opts)
             self.assertEqual(wire.call_count, count)
 
 
@@ -442,32 +380,27 @@ class SearchPriorityTests(unittest.TestCase):
         urls = [base + "test-user-01", base + "test-user-02", base.replace("www.", "") + "testquser"]
         page = html(base + "testquser", {"@type": "Person", "url": base + "testquser", "name": "Test User",
                                           "description": "Independent profile"})
-        wire = Mock(side_effect=[rpc("\n---\n".join(f"Title: {n}\nURL: {u}\nHighlights:\n{n}" for n, u in zip(names, urls))),
-                                 page])
+        wire = Mock(side_effect=[index(*(dict(title=n, url=u, snippet=n) for n, u in zip(names, urls))), page])
         env = SocialFreeProvider(wire).search(["linkedin:Test User"], search_type="user", limit=2, read_limit=1)
         self.assertEqual(env.items[0].canonical_url, base + "testquser")
         self.assertEqual(env.items[0].extra["content_scope"], "verified_profile")
         self.assertEqual(wire.call_count, 2)
 
-    def test_page_references_are_hints_only_and_never_requested(self):
-        name, key = "Subject", "1234567890123456789"
-        link = "https://x.com/" + name + "/status/" + key
-        reference = "https://nitter.net/Subject/status/" + key
+    def test_no_secondary_index_request_for_x_references(self):
+        reference = "https://nitter.net/Subject/status/1234567890123456789"
+
         def http(method, url, headers, data, *_):
-            if url == d.EXA_FREE_MCP_URL:
-                return rpc("Title: Info\nURL: https://nitter.net/Subject\nHighlights:\n" + reference)
             if "/media" in url:
                 return HttpResponse(200, url, {}, b'{"code":200,"results":[]}')
-            self.assertEqual(url, "https://api.fxtwitter.com/Subject/status/" + key)
-            tweet = dict(id=key, author={"screen_name": name}, url=link, text="Here is the Subject")
-            return HttpResponse(200, url, {}, json.dumps({"code": 200, "tweet": tweet}).encode())
+            self.assertEqual(url, d.ANYSEARCH_PUBLIC_URL)
+            return index(dict(title="Info", url="https://nitter.net/Subject", snippet=reference))
         p = SocialFreeProvider(Mock(side_effect=http))
         with patch("yichen_research.providers.social_free.adapter.x_search_nitter_rss",
-                   side_effect=d.PublicSourceError("empty_result", "none")), patch.object(
-                       p, "_discover", side_effect=d.PublicSourceError("empty_result", "no links")):
-            env = p.search(["x:" + name], read_limit=2)
-        self.assertEqual([v.canonical_url for v in env.items], [link])
-        self.assertEqual(p.transport.call_count, 3)
+                   side_effect=d.PublicSourceError("empty_result", "none")):
+            env = p.search(["x:Subject"], read_limit=2)
+        self.assertFalse(env.items)
+        self.assertEqual(p.transport.call_count, 2)
+        self.assertEqual(p.transport.call_args_list[-1].args[1], d.ANYSEARCH_PUBLIC_URL)
 
 
 class PublicAuthorRecovery(unittest.TestCase):

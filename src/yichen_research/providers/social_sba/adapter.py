@@ -285,6 +285,21 @@ class SocialBatchProvider(ResearchProvider):
                 original = [options.get("platform"), targets]
         return ReceiptStore.fingerprint(action, original, self._submission_params(action, options))
 
+    def purchase_names(self, action: str, targets: List[Any], options: Dict[str, Any], expected: Optional[str] = None) -> List[str]:
+        """Every name the journal knows this purchase by. Empty when the paid service cannot take the request."""
+        action = {"posts": "post", "profiles": "profile", "comment": "comments"}.get(action, action)
+        if not self.request_identity(action, targets, options):
+            return []
+        sent = targets
+        if action == "profile":
+            sent = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
+        elif action == "search":
+            try:
+                sent = _coerce_search_queries(targets, default_platform=options.get("platform"))
+            except ValueError:
+                sent = [options.get("platform"), targets]
+        return ReceiptStore.names(action, sent, self._submission_params(action, options), expected)
+
     def auto_receipt(
         self, action: str, targets: List[Any], options: Dict[str, Any],
     ) -> Tuple[Optional[str], Optional[ResearchEnvelope]]:
@@ -319,14 +334,14 @@ class SocialBatchProvider(ResearchProvider):
             try:
                 operation, known, created = store.reserve(
                     action, targets, params, original=options.get("_auto_receipt"), gap=options.get("_gap"),
-                    since=options.get("_issued"), approval=options.get("_approval"))
+                    issued=options.get("_issued"), approval=options.get("_approval"))
             except Unrecorded as exc:
                 raise SocialBatchError(str(exc), code=exc.code) from None
             if known:
                 found = self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"))
                 if any(e.get("code") == "supplement_target_mismatch" for e in found.errors):
                     try:  # a batch someone only named for this request, and its rows say otherwise
-                        store.forget(known, store.request(action, targets, params))
+                        store.forget(known, store.names(action, targets, params, (options.get("_gap") or {}).get("expected")))
                     except (OSError, sqlite3.Error):
                         pass
                 return found

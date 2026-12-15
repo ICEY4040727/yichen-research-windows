@@ -89,10 +89,12 @@ class PublicDepth(unittest.TestCase):
         self.assertEqual(build_site_discovery_query("reddit","r/AI","collection"),"site:reddit.com/r/AI/comments/")
 
     def test_threads_posts_only(self):
-        def wire(method,url,*_):
-            return reply({"result":{"content":[{"type":"text","text":
-                "Title: Person\nURL: https://www.threads.com/@a\nHighlights:\nProfile\n"
-                "Title: Update\nURL: https://www.threads.com/@a/post/123\nHighlights:\nPost"}]}})
+        wire = Mock(return_value=reply({"code": 0, "data": {"results": [
+            {"title": "Person", "url": "https://www.threads.com/@a", "snippet": "Profile"},
+            {"title": "Update", "url": "https://www.threads.com/@a/post/123", "snippet": "Post"},
+        ]}}))
         p = SocialFreeProvider(transport=wire)
         self.assertEqual(build_site_discovery_query("threads","topic"), "site:threads.com topic")
-        self.assertEqual([i.title for i in p.search(["threads:topic"],limit=1).items],["Update"])
+        self.assertEqual([i.title for i in p.search(["threads:topic"], limit=1, read_limit=0).items], ["Update"])
+        wire.assert_called_once()
+        self.assertEqual(wire.call_args.args[1], "https://api.anysearch.com/v1/search")

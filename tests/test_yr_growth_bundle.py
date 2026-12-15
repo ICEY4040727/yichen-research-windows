@@ -1,4 +1,4 @@
-"""A single portable skill must expose the recipes and their runnable commands."""
+"""The portable Skill contains general data operations without business templates."""
 import io
 from contextlib import redirect_stdout
 import json
@@ -14,32 +14,39 @@ import unittest
 from yichen_research.cli import build_parser
 
 
-class RecipeBundleTests(unittest.TestCase):
-    def test_bundle_has_one_entry_five_bilingual_recipes_and_runnable_examples(self):
+class DataBundleTests(unittest.TestCase):
+    def test_bundle_has_one_entry_no_business_recipes_and_runnable_examples(self):
         root = Path(__file__).resolve().parents[1]
         package = runpy.run_path(str(root / "scripts/package_skill.py"))
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "yichen-research"
             package["build"](target)
             self.assertEqual(list(target.rglob("SKILL.md")), [target / "SKILL.md"])
-            docs = sorted((target / "recipes").glob("*.md"))
-            self.assertEqual([p.stem for p in docs], ["agency-weekly", "brand-feedback", "creator-review",
-                                                       "tiktok-comments", "xiaohongshu"])
+            self.assertFalse((target / "recipes").exists())
+            for source in target.rglob("*.py"):
+                self.assertNotRegex(source.read_text(encoding="utf-8"),
+                                    r"(?i)mcp[.]exa[.]ai|api[.]you[.]com|tools/call|web_(fetch|search)_exa|free_mcp",
+                                    str(source))
             guide = (target / "SKILL.md").read_text(encoding="utf-8")
             parser = build_parser()
+            docs = [*target.rglob("*.md"), root / "README.md", root / "README.zh-CN.md"]
             for doc in docs:
-                self.assertIn("recipes/" + doc.name, guide)
-                for readme in ("README.zh-CN.md", "README.md"):
-                    self.assertIn("skills/yichen-research/recipes/" + doc.name, (root / readme).read_text())
                 content = doc.read_text(encoding="utf-8")
-                self.assertIn("## 中文", content)
-                self.assertIn("## English", content)
+                self.assertNotRegex(content, r"recipes/|调研模板|机构周报|达人筛选|品牌反馈|Batch research recipes")
+                for link in re.findall(r"\]\(([^)]+\.md)(?:#[^)]+)?\)", content):
+                    if "://" not in link:
+                        self.assertTrue((doc.parent / link).is_file(), link)
                 for line in re.findall(r"^yichen-research (.+)$", content, re.M):
-                    args = shlex.split(line.replace('"$CREDITS"', "1"))
+                    if line.endswith(chr(92)):
+                        continue
+                    args = shlex.split(line.replace("$APPROVED_CREDITS", "1"))
                     with redirect_stdout(io.StringIO()):
-                        parser.parse_args(args)
-                for link in re.findall(r"\]\(([^)]+\.md)\)", content):
-                    self.assertTrue((doc.parent / link).is_file(), link)
+                        if args == ["--version"]:
+                            with self.assertRaises(SystemExit) as exit_status:
+                                parser.parse_args(args)
+                            self.assertEqual(exit_status.exception.code, 0)
+                        else:
+                            parser.parse_args(args)
             self.assertNotIn("batch_quote", guide)
             self.assertNotIn("--mcp", guide)
             # Comment research uses the general commands. No platform has a private purchase path.

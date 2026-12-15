@@ -2,7 +2,7 @@
 
 [English](README.md) · [Skill 使用说明](skills/yichen-research/SKILL.md) · [输出字段](skills/yichen-research/references/agent-data-spec.md)
 
-让 Agent 批量分析 TikTok 评论、对比小红书笔记、整理公众号文章。支持 16 个平台。安装和本地分析免费。需要通过 SocialBatchAPI 批量取数时，先看报价，确认预算后再执行。
+查询 16 个平台的公开帖子、作者资料、评论、搜索结果和热榜。安装和本地分析免费。需要通过 SocialBatchAPI 批量取数时，先看报价，确认预算后再执行。
 
 ## 安装 Skill
 
@@ -55,19 +55,19 @@ Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。Y
 
 ## 免费结果与按需补查
 
-0.8.1 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.9.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
 ```
 
-CLI 只在加上 `--review-gaps` 时输出 `follow_up`。它在本机列出能询价的缺口和需要人工核对的限制。获准分享后才把缺口交给官网免费询价。用户确认范围和最高积分后才可执行，试用同样消耗积分。已结算的结果可用 `merge-gaps` 在本地合并。详见[用法和费用边界](skills/yichen-research/references/agent-data-spec.md#gap-review)。
+CLI 只在加上 `--review-gaps` 时输出 `follow_up`。它在本机逐项列出返回条数不足、需人工核对的限制和能询价的缺口。条数不足不会自动触发付费。获准分享后才把缺口交给官网免费询价。用户确认范围和最高积分后才可执行，试用同样消耗积分。同一密钥和本地记录下，两份清单实际购买的目标及选项相同时，交付前签发的另一份确认会回查原单。已结算的结果可用 `merge-gaps` 在本地合并。详见[用法和费用边界](skills/yichen-research/references/agent-data-spec.md#gap-review)。
 
 ## 按需求规划批量任务
 
-所有平台都先按用户原意规划。获准分享后用 `plan` 或 `quote --action profile --target wechat_mp:gh_example --intent "只拿标题"` 免费询价。仅在明确指定原始操作时使用普通报价。付费 profiles 必须明确范围，纯资料用 `--no-posts`，资料和作品都需要才用 `--with-posts`。公众号纯目录用 `--history-only`。遇到不支持、超预算或范围不清，停止并说明，不能自动改走更贵的命令。
+所有平台都先按用户原意规划。获准分享后用 `plan` 或带 `--intent` 的 `quote` 免费询价。仅在明确指定原始操作时使用普通报价。付费 profiles 必须明确范围，纯资料用 `--no-posts`，资料和作品都需要才用 `--with-posts`。公众号纯目录用 `--history-only`。遇到不支持、超预算或范围不清，停止并说明，不能自动改走更贵的命令。
 
-优先交付免费结果。仅在用户同意分享公开目标和需求后，用 `yichen-research plan --target wechat_mp:gh_example --intent "批量取公众号文章" --limit 20` 免费询价。仅取标题用 `--choice titles`，全文用 `--choice content`。按用户语义选择，遇到 `needs_choice` 时列出交付差异和积分，只问一次，选定后重新询价。明确要求最新时加 `--fresh`。预算用 `--budget-credits`，只在用户接受缩小范围时加 `--fit-budget`。核对实际覆盖量和预留。
+优先交付免费结果。仅在用户同意分享公开目标和需求后，用 `plan` 按目标、范围和数量免费询价。按用户语义选择，遇到 `needs_choice` 时列出交付差异和积分，只问一次，选定后重新询价。明确要求最新时加 `--fresh`。预算用 `--budget-credits`，只在用户接受缩小范围时加 `--fit-budget`。核对实际覆盖量和预留。
 
 仅在 `ready` 且用户另行批准额度后，将原命令的 `plan` 换成 `--tier sba run-plan`，保留全部输入并追加 `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`。上限必须等于本次报价。新任务用唯一请求 ID，重试沿用原 ID。用 `yichen-research plan-status "$RUN_ID"` 查进度和实扣。仅同账号同密钥可复用合格结果，复用节省已包含在总节省中，节省为空时不推算。
 
@@ -82,22 +82,6 @@ python3 -IB scripts/test_offline.py
 python3 -IB scripts/package_skill.py work/build-1/yichen-research
 python3 -IB work/build-1/yichen-research/scripts/run.py --version
 ```
-
-## 批量调研模板
-
-SocialBatchAPI 是 yichen-research 的可选 REST 数据服务。[TikTok 评论批量调研](skills/yichen-research/recipes/tiktok-comments.md)用的都是通用命令，换成其他平台的作品链接同样适用。先免费试读，需要批量时免费询价，拿到明细后离线分析。
-
-```sh
-yichen-research --tier free comments "https://www.tiktok.com/@creator/video/7106594312292453670" --limit 20
-yichen-research plan --target "https://www.tiktok.com/@creator/video/7106594312292453670" --intent "每个视频取 20 条热门评论"
-yichen-research analyze-comments comments.items.csv --evidence-csv evidence.csv
-```
-
-`plan` 只询价，不建单。用户确认范围和积分上限后才用 `run-plan` 执行，上限由服务端核对。也可以由用户在控制台提交并导出逐条 CSV。
-
-`analyze-comments` 不联网，不读密钥，16 个平台的评论明细都能读，也能读保存下来的 `plan-status` 结果。空 `comment_id` 不合并，匿名样本按唯一 `reference` 对照即可。缺少编号时按来源文件和行号，或作品链接、日期和完整正文去重。它列出样本、缺口、引文出处和 AI 提示，不自动调用模型。
-
-另有[机构周报](skills/yichen-research/recipes/agency-weekly.md)、[小红书笔记](skills/yichen-research/recipes/xiaohongshu.md)、[达人筛选](skills/yichen-research/recipes/creator-review.md)和[品牌反馈](skills/yichen-research/recipes/brand-feedback.md)。五份模板都有中英文。
 
 ## 先查所需配置
 
@@ -157,7 +141,7 @@ yichen-research --tier free collection reddit:r/python/rules --explain
 
 ### 哪些内容会自动补读
 
-普通关键词搜索可向 Exa 提交公开查询词与无参数的知乎专栏、小红书笔记、抖音图文链接。结果中的 `exa-page` 标记第三方提取的文字。抖音在读取预算至少为 2 时可另找同词图文，直接查一条视频始终保留原目标。用 `--read-limit 0` 跳过补读，用 `--no-primary-index` 关闭这条索引路径。
+公开搜索只把已核对的原文作为正文。只找到链接、标题或摘要时会保留相应标记。指定视频只查原作品。用 `--read-limit 0` 跳过补读。
 
 单个 X 公开关键词可选用 [AIHOT](https://aihot.news/) 发现近 7 天 AI 新闻引用的帖子。默认关闭。仅个人非商业、公益非商业和组织内部使用免费。对外商业产品、客户交付及公开再分发等须先获[书面授权](https://aihot.news/terms)。
 
@@ -192,14 +176,14 @@ yichen-research --tier free profiles zhihu:zhihu --no-posts --browser-read --exp
 显式指定 `--tier free`。加 `--explain` 可见本次尝试、结果条数和剩余等待时间。公开搜索先尝试适用的原生来源和索引。Reddit 可用社区或关键词 RSS，微博可核对照片墙原帖，快手可筛选精选和发现页，TikTok 可匹配完整标签。查看每条 `extra.content_scope`，区分局部样本、标题、正文和作者资料。趋势、建议和视频号内嵌卡片只列在 `leads`，不计入结果条数。
 
 ```sh
-yichen-research --tier free search --query 'tiktok:OpenAI' --no-primary-index --explain
+yichen-research --tier free search --query 'tiktok:OpenAI' --explain
 yichen-research --tier free collection reddit:r/MachineLearning --no-index --explain
 yichen-research --tier free search --query 'zhihu:人工智能' --within collection:zhihu:daily
 yichen-research --tier free search --query 'weibo:央视新闻' --search-type user --plan
 printf '%s\n' '{"platform":"weibo","mode":"user","query":"央视新闻","results":[{"url":"https://weibo.com/cctvxinwen","title":"央视新闻"}]}' | yichen-research --tier free search --query 'weibo:央视新闻' --search-type user --candidates - --read-limit 0
 ```
 
-- `--no-primary-index` 停用 Exa 和 You.com，保留 [AnySearch 免密钥入口](https://www.anysearch.com/docs/usage-and-rate-limits)。仅用匿名额度，不发送账户密钥。遇到 402 等待每日重置。要关闭三家索引、Wikidata 和 Hacker News 的 Algolia 搜索，用 `--no-index`。该开关也与 AIHOT 互斥。平台和公开 RSS 仍可能接收关键词。需要限定检索词只在本地匹配时，提供一至三个 `--within` 目标。支持 `post:`、`profile:`、`collection:`。视频号用 `article:` 加公开文章链接。
+- 通用网页检索直连 [AnySearch 免密钥入口](https://www.anysearch.com/docs/usage-and-rate-limits)。仅用匿名额度，不发送账户密钥。遇到 402 等待每日重置。要关闭 AnySearch、Wikidata 和 Hacker News 的 Algolia 搜索，用 `--no-index`。该开关也与 AIHOT 互斥。平台和公开 RSS 仍可能接收关键词。需要限定检索词只在本地匹配时，提供一至三个 `--within` 目标。支持 `post:`、`profile:`、`collection:`。视频号用 `article:` 加公开文章链接。
 - LinkedIn 默认检索职位。查公开动态和文章用 `yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --read-limit 1 --explain`。生成检索计划和导入候选时都要保留 `--search-type posts`。只有职位能限定工作地点。
 - B 站和 YouTube 从候选链接补读视频简介时校验视频编号。结果中的 `video_description` 是简介。需要字幕时直接查作品并加 `--include-transcript`。X 的转发若只读到原帖，互动指标归原帖，另保留 `source_post_url`。
 - `--plan` 离线生成检索式。可把独立工具查到的公开网址、标题和摘要填进 `input.results`。仅传 `input` 对象，用 `--candidates 文件名` 或 `--candidates -` 导入，保持平台、模式和关键词一致。上例只在本地筛选。把补读上限改为 1 即可尝试核对主页。工具不会自动调用需要密钥的导出服务。

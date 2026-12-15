@@ -15,8 +15,7 @@ def reply(data, status=200, headers=None, url="https://example.org/"):
     return HttpResponse(status, url, headers or {}, body.encode())
 
 
-def mcp(text, error=False):
-    return reply({"result": {"isError": error, "content": [{"type": "text", "text": text}]}})
+INDEX_URL = "https://api.anysearch.com/v1/search"
 
 
 class Recovery(unittest.TestCase):
@@ -42,36 +41,43 @@ class Recovery(unittest.TestCase):
             self.assertIn(env.errors[0]["code"], ("public_parse_failed", "public_identity_mismatch"))
 
     def test_weibo_login_gate_and_index_failures_stay_visible(self):
-        def wire(method, url, *_):
-            if "getIndex" in url:
-                return reply("<title>登录 - 微博</title>", url="https://passport.weibo.com/signin/")
-            return reply({}, 429) if "exa" in url else mcp("private payload", True)
-        p = SocialFreeProvider(transport=wire)
-        with patch.object(cn, "_weibo_visitor_cookie", return_value=""):
-            env = p.search(["weibo:OpenAI"], explain=True).to_public_dict()
-        self.assertEqual(env["status"], "failed")
-        self.assertNotIn("private payload", str(env))
-        self.assertEqual([a["outcome"] for a in env["attempts"]][:3],
-                         ["public_login_required", "public_search_limited", "public_search_unavailable"])
+        for status, failure in ((429, "public_search_limited"), (503, "public_search_unavailable")):
+            with self.subTest(status=status):
+                def wire(method, url, *_):
+                    if "getIndex" in url:
+                        return reply("<title>登录 - 微博</title>", url="https://passport.weibo.com/signin/")
+                    if url == INDEX_URL:
+                        return reply({"message": "private payload"}, status)
+                    return reply({}, 503)
+                p = SocialFreeProvider(transport=Mock(side_effect=wire))
+                with patch.object(cn, "_weibo_visitor_cookie", return_value=""):
+                    env = p.search(["weibo:OpenAI"], explain=True).to_public_dict()
+                self.assertEqual(env["status"], "failed")
+                self.assertNotIn("private payload", str(env))
+                self.assertEqual(env["errors"][0]["code"], "public_login_required")
+                self.assertEqual([(a["route"], a["outcome"]) for a in env["attempts"]], [
+                    ("native", "public_login_required"), ("hot", "public_search_unavailable"),
+                    ("anonymous_index", failure)])
+                self.assertEqual(sum(c.args[1] == INDEX_URL for c in p.transport.call_args_list), 1)
 
     def test_retry_after_across_process_boundaries(self):
         now = [101.0]
         with tempfile.TemporaryDirectory() as root:
             def pool():
                 return d.MirrorHealthPool(clock=lambda: now[0], state_dir=Path(root))
-            wire = Mock(side_effect=lambda method, url, *_: reply({}, 429, {"Retry-After": "38923"})
-                        if "exa" in url else mcp("No results found."))
+            wire = Mock(return_value=reply({}, 429, {"Retry-After": "38923"}))
             def check():
-                with self.assertRaises(d.PublicSourceError):
+                with self.assertRaises(d.PublicSourceError) as exc:
                     d.discover_platform_links("facebook", "test", transport=wire, mirror_pool=pool())
+                self.assertEqual(exc.exception.code, "public_search_limited")
             check()
-            self.assertEqual(pool().remaining("exa_free_mcp"), 38923)
+            self.assertEqual(pool().remaining("anysearch_anonymous"), 38923)
             now[0] += 1200
             check()
-            self.assertEqual(wire.call_count, 3)
+            self.assertEqual(wire.call_count, 1)
             now[0] += 38923 - 1200
             check()
-            self.assertEqual(wire.call_count, 5)
+            self.assertEqual([c.args[1] for c in wire.call_args_list], [INDEX_URL, INDEX_URL])
 
     def test_reddit_community_archive_timeout_and_xml_is_scoped(self):
         def wire(method, url, headers, data, timeout, redirect):
@@ -158,12 +164,13 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(result.status, "failed")
             read.assert_not_called()
 
-    def test_spare_is_anonymous_selective_and_skips_unneeded_calls(self):
+    def test_only_public_index_is_anonymous_selective_and_skips_unneeded_calls(self):
         def wire(method, url, headers, body, _, redirects):
             self.assertEqual(method, "POST")
             self.assertFalse(redirects)
             self.assertEqual(set(headers), {"Content-Type", "Accept"})
-            self.assertEqual(url, "https://api.anysearch.com/v1/search")
+            self.assertEqual(url, INDEX_URL)
+            self.assertEqual(set(json.loads(body)), {"query", "max_results"})
             self.assertEqual(json.loads(body)["query"], "site:facebook.com OpenAI")
             return reply({"code": 0, "data": {"results": [
                 {"url": "https://developers.facebook.com/docs", "title": "OpenAI"},
@@ -171,32 +178,30 @@ class Recovery(unittest.TestCase):
                 {"url": "https://www.facebook.com/lab/posts/1234567?via=feed", "title": "OpenAI"}]}})
         with patch.dict("os.environ", {"ANYSEARCH_API_KEY": "never-used", "SOCIALBATCH_API_KEY": "never-used"}):
             p = SocialFreeProvider(transport=Mock(side_effect=wire))
-            env = p.search(["facebook:OpenAI"], no_primary_index=True, explain=True, read_limit=0)
-            self.assertEqual(len(env.items), 1)
-            self.assertEqual(env.coverage["attempts"][-1]["route"], "anonymous_index")
-            self.assertEqual(env.items[0].extra["query_match"], "literal")
+            for options in ({}, {"no_primary_index": True}):
+                env = p.search(["facebook:OpenAI"], explain=True, read_limit=0, **options)
+                self.assertEqual([i.canonical_url for i in env.items], ["https://www.facebook.com/lab/posts/1234567"])
+                self.assertEqual([a["route"] for a in env.coverage["attempts"]], ["anonymous_index"])
+                self.assertEqual(env.items[0].extra["query_match"], "literal")
             self.assertFalse(p.search(["facebook:OpenAI"], no_index=True).items)
-            self.assertEqual(p.transport.call_count, 1)
-        def native(method, url, *_):
-            self.assertNotIn("anysearch", url)
-            return mcp("Title: OpenAI\nURL: https://www.facebook.com/test/posts/123\nHighlights:\nOpenAI")
-        self.assertEqual(len(SocialFreeProvider(transport=native).search(["facebook:OpenAI"], limit=1).items), 1)
+            self.assertEqual(p.transport.call_count, 2)
+            self.assertNotIn("never-used", str(p.transport.call_args_list))
 
-    def test_spare_daily_limit_defers_and_preserves_original_reason(self):
-        def wire(method, url, *_):
-            if "anysearch" in url:
-                return reply({"message": "private payload"}, 402)
-            return reply({}, 429)
-        p = SocialFreeProvider(transport=Mock(side_effect=wire))
-        for n in range(2):
-            env = p.search(["instagram:OpenAI"], explain=True).to_public_dict()
-            self.assertEqual(env["errors"][0]["code"], "public_search_limited")
-            last = env["attempts"][-1]
-            self.assertEqual(last["route"], "anonymous_index")
-            self.assertEqual(last["outcome"], "cooldown" if n else "public_quota_exhausted")
-            self.assertGreater(last["retry_after_seconds"], 0)
-            self.assertNotIn("private payload", str(env))
-        self.assertEqual(p.transport.call_count, 3)
+    def test_daily_limit_defers_until_reset_without_switching_accounts(self):
+        p = SocialFreeProvider(transport=Mock(return_value=reply({"message": "private payload"}, 402)))
+        p.discovery_pool = d.MirrorHealthPool(clock=lambda: 100.0)
+        with patch.object(d.time, "time", return_value=86400 + 3600):
+            for n in range(2):
+                env = p.search(["facebook:OpenAI"], explain=True, read_limit=0).to_public_dict()
+                code = "public_search_limited" if n else "public_quota_exhausted"
+                self.assertEqual(env["errors"][0]["code"], code)
+                self.assertEqual(len(env["attempts"]), 1)
+                last = env["attempts"][0]
+                self.assertEqual(last["route"], "anonymous_index")
+                self.assertEqual(last["outcome"], "cooldown" if n else "public_quota_exhausted")
+                self.assertEqual(last["retry_after_seconds"], 23 * 3600)
+                self.assertNotIn("private payload", str(env))
+        self.assertEqual([c.args[1] for c in p.transport.call_args_list], [INDEX_URL])
 
     def test_reddit_double_timeout_falls_back_only_to_exact_user(self):
         for name in ("sample", "sampleOther"):
@@ -237,17 +242,16 @@ class Recovery(unittest.TestCase):
             d.public_transport("GET", target, {}, None, 15.0, False)
             self.assertEqual(wire.call_count, 3)
 
-    def test_retry_after_date_invalid_zero_and_sse_rate_limits(self):
+    def test_retry_after_date_invalid_zero_and_json_rate_limits(self):
         from yichen_research.providers.social_free.free_state import retry_after
         self.assertEqual(retry_after({"Retry-After": "Thu, 01 Jan 1970 00:02:10 GMT"}, now=100), 30)
         self.assertEqual(retry_after({"retry-after": "0"}), 0)
         self.assertIsNone(retry_after({"retry-after": "invalid"}))
-        signal = reply('data: {"id":1,"result":{"isError":true,"content":[{"type":"text","text":"Rate limited"}]}}\n',
-                       headers={"retry-after": "72"})
+        signal = reply({"code": 1, "message": "Rate limited"}, headers={"retry-after": "72"})
         pool = d.MirrorHealthPool(clock=lambda: 5.0)
         with self.assertRaises(d.PublicSourceError):
             d.discover_platform_links("facebook", "hello", transport=lambda *_: signal, mirror_pool=pool)
-        self.assertEqual(pool.remaining("you_free_mcp"), 72)
+        self.assertEqual(pool.remaining("anysearch_anonymous"), 72)
 
     def test_timeout_wrapped_in_public_http_adapter(self):
         try:
@@ -401,31 +405,38 @@ class Recovery(unittest.TestCase):
             self.assertEqual(result.items[0].metrics.get("followers"), 20)
             self.assertIn("supplied_links_only", result.coverage["warnings"])
 
-    def test_index_body_lookup_is_bounded_and_rejects_mismatched_tiktok(self):
-        def wire(method, url, *_):
-            if "exa" in url:
-                return mcp("Title: computing\nURL: https://www.tiktok.com/@u/video/123456789123\n"
-                           "Highlights:\npublic computing\n---\nTitle: computing\n"
-                           "URL: https://www.tiktok.com/@u/video/999999999999\nHighlights:\nother")
-            self.assertIn("tiktok.com", url)
-            vid = "123456789124" if bad else "123456789123"
-            data = {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"itemInfo": {"itemStruct": {
-                "id": vid, "desc": "expanded computing", "author": {"uniqueId": "u"}}}}}}
-            return reply('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">' + json.dumps(data) + '</script>')
-        for bad in [True, False]:
-            w = Mock(side_effect=wire)
-            p = SocialFreeProvider(transport=w)
-            env = p.search(["tiktok:computing"], limit=2, read_limit=1, explain=True)
-            self.assertEqual(len(env.items), 2)
-            self.assertEqual(w.call_count, 2)
-            self.assertEqual(env.items[1].extra["content_scope"], "snippet")
-            if bad:
-                self.assertEqual(env.items[0].extra["content_scope"], "snippet")
-                self.assertIn("public_identity_mismatch", env.coverage["warnings"])
-                self.assertNotIn("expanded", str(env.to_public_dict()))
-            else:
-                self.assertEqual(env.items[0].extra["content_scope"], "body")
-                self.assertEqual(env.items[0].text, "expanded computing")
+    def test_index_and_supplied_links_bound_body_reads_and_reject_mismatched_tiktok(self):
+        links = ["https://www.tiktok.com/@u/video/123456789123", "https://www.tiktok.com/@u/video/999999999999"]
+        tag_search = "https://www.tikwm.com/api/challenge/search?keywords=computing&count=10"
+        candidates = [{"url": url, "title": "computing", "description": text}
+                      for url, text in zip(links, ("public computing", "other"))]
+        indexed = reply({"code": 0, "data": {"results": [
+            {"url": row["url"], "title": row["title"], "snippet": row["description"]} for row in candidates]}})
+        for supplied in (False, True):
+            for bad in (True, False):
+                with self.subTest(supplied=supplied, mismatched_id=bad):
+                    vid = "123456789124" if bad else "123456789123"
+                    data = {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"itemInfo": {"itemStruct": {
+                        "id": vid, "desc": "expanded computing", "author": {"uniqueId": "u"}}}}}}
+                    body = reply('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">' + json.dumps(data) + '</script>')
+                    wire = Mock(side_effect=[body] if supplied else [reply({}, 503), indexed, body])
+                    p = SocialFreeProvider(transport=wire)
+                    if supplied:
+                        p.candidates = candidates
+                    env = p.search(["tiktok:computing"], limit=2, read_limit=1, explain=True)
+                    expected = [links[0]] if supplied else [tag_search, INDEX_URL, links[0]]
+                    self.assertEqual([c.args[1] for c in wire.call_args_list], expected)
+                    self.assertEqual([item.canonical_url for item in env.items], links)
+                    self.assertEqual("supplied_links_only" in env.coverage["warnings"], supplied)
+                    self.assertEqual(env.items[1].extra["content_scope"], "snippet")
+                    if bad:
+                        self.assertEqual(env.items[0].extra["content_scope"], "snippet")
+                        self.assertEqual(env.items[0].text, "public computing")
+                        self.assertIn("public_identity_mismatch", env.coverage["warnings"])
+                        self.assertNotIn("expanded", str(env.to_public_dict()))
+                    else:
+                        self.assertEqual(env.items[0].extra["content_scope"], "body")
+                        self.assertEqual(env.items[0].text, "expanded computing")
 
     def test_free_search_rejects_private_parameters_before_any_request(self):
         p = SocialFreeProvider(transport=Mock(side_effect=AssertionError))
@@ -450,14 +461,10 @@ class Recovery(unittest.TestCase):
         self.assertNotIn("private payload", str(env))
         self.assertNotIn("attempts", p.fetch("hot", ["douyin"]).to_public_dict())
 
-    def test_exact_feed_can_improve_an_entirely_unconfirmed_index(self):
+    def test_exact_feed_precedes_public_index_and_avoids_unneeded_requests(self):
         urls = []
         def wire(method, url, *_):
             urls.append(url)
-            if "exa" in url:
-                return mcp("Title: unrelated\nURL: https://www.tiktok.com/@x/video/111111111111\nHighlights:\nother")
-            if "api.you.com" in url:
-                return reply({}, 503)
             if "challenge/search?" in url:
                 return reply({"code": 0, "data": {"challenge_list": [{"cha_name": "AI", "cid": "11"}]}})
             if "challenge/posts?" in url:
@@ -467,7 +474,9 @@ class Recovery(unittest.TestCase):
         p = SocialFreeProvider(transport=wire)
         result = p.search(["tiktok:AI"], limit=1, read_limit=0)
         self.assertEqual([i.item_id for i in result.items], ["222222222222"])
-        self.assertFalse(any("anysearch" in url for url in urls))
+        self.assertEqual(len(urls), 2)
+        self.assertIn("challenge/search?", urls[0])
+        self.assertIn("challenge/posts?", urls[1])
         self.assertEqual(result.status, "partial")
 
 

@@ -149,10 +149,10 @@ class PublicHandoffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             first = d.MirrorHealthPool(state_dir=Path(root),clock=lambda:1.0)
             second = d.MirrorHealthPool(state_dir=Path(root),clock=lambda:1.0)
-            first.mark_limited("exa_free_mcp",12345)
-            second.mark_limited("exa_free_mcp",5)
-            self.assertEqual(second.remaining("exa_free_mcp"),12345)
-            self.assertEqual(first.remaining("exa_free_mcp"),12345)
+            first.mark_limited("anysearch_anonymous",12345)
+            second.mark_limited("anysearch_anonymous",5)
+            self.assertEqual(second.remaining("anysearch_anonymous"),12345)
+            self.assertEqual(first.remaining("anysearch_anonymous"),12345)
 
     def test_history_validates_the_same_urls_on_write_and_retrieval(self):
         import sqlite3

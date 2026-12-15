@@ -1,8 +1,6 @@
-"""Public platform search, anonymous reserve index and cross-process rate-limit handling.
+"""Anonymous platform discovery with server-directed backoff.
 
-The two primary indexes are tried before a keyless reserve. External candidates
-do not call any index. Transient transport failures affect in-process ordering,
-while a server rate limit suppresses requests until its retry time.
+Supplied links bypass the index and its rate-limit state.
 """
 
 from __future__ import annotations
@@ -26,8 +24,6 @@ from .http_utils import HttpResponse, HttpTransport, default_http_transport
 
 T = TypeVar("T")
 
-YOU_FREE_MCP_URL = "https://api.you.com/mcp/free"
-EXA_FREE_MCP_URL = "https://mcp.exa.ai/mcp"
 ANYSEARCH_PUBLIC_URL = "https://api.anysearch.com/v1/search"
 
 
@@ -189,7 +185,7 @@ def public_transport(method: str, url: str, headers: Dict[str, str], body: Optio
     p = urllib.parse.urlsplit(url)
     host = (p.hostname or "").lower().rstrip(".")
     # Discovery understands HTTP-200 rate errors as well as HTTP status and resets.
-    if host in {"mcp.exa.ai", "api.you.com", "api.anysearch.com"}:
+    if host == "api.anysearch.com":
         return default_http_transport(method, url, headers, body, timeout, follow_redirects)
     if host == "www.linkedin.com" and p.path.startswith("/jobs-guest/"):
         key = "linkedin_public"
@@ -372,38 +368,10 @@ def build_site_discovery_query(platform: str, query: str, search_type: str = "co
     return f"{prefix} {query}".strip()
 
 
-def _extract_mcp_json_objects(raw_text: str) -> List[Dict[str, Any]]:
-    """Parse either plain JSON or SSE `data: {...}` frames returned by Streamable HTTP MCP servers."""
-    stripped = raw_text.strip()
-    if not stripped:
-        return []
-    if stripped.startswith("{"):
-        try:
-            obj = json.loads(stripped)
-            return [obj] if isinstance(obj, dict) else []
-        except ValueError:
-            pass
-    objs: List[Dict[str, Any]] = []
-    for line in stripped.splitlines():
-        line = line.strip()
-        if line.startswith("data:"):
-            chunk = line[5:].strip()
-            if not chunk or not chunk.startswith("{"):
-                continue
-            try:
-                obj = json.loads(chunk)
-                if isinstance(obj, dict):
-                    objs.append(obj)
-            except ValueError:
-                continue
-    return objs
-
-
 _RATE_MESSAGE = re.compile(
     r"(?:rate[ _-]?limit|quota|too many requests|usage limit|limit (?:reached|exceeded)|resource.exhausted|\b429\b|限额|频率过高)",
     re.I,
 )
-_EMPTY_MESSAGE = re.compile(r"(?:no (?:search |relevant )?results?(?: (?:were )?found)?|0 results?)[.!\s]*", re.I)
 _PARSE_ERROR = "The public search response could not be parsed. Try again after checking the service."
 _UNAVAILABLE = "Public search is unavailable. Check access or use a public link directly."
 _LIMITED = "The public search service is rate limited. Wait for its limit to reset or use a public link directly."
@@ -413,184 +381,6 @@ def _service_failure(detail: Any) -> PublicSourceError:
     if _RATE_MESSAGE.search(str(detail)[:3000]):
         return PublicSourceError("public_search_limited", _LIMITED)
     return PublicSourceError("public_search_unavailable", _UNAVAILABLE)
-
-
-def _rpc_texts(status: int, text: str) -> List[str]:
-    """SSE notifications are not results. Discard provider errors after classifying them."""
-    if status != 200:
-        raise _service_failure(status)
-    chunks: List[str] = []
-    for frame in _extract_mcp_json_objects(text):
-        if frame.get("id") not in (None, 1, "1"):
-            continue
-        if frame.get("error") is not None:
-            raise _service_failure(frame["error"])
-        result = frame.get("result")
-        if not isinstance(result, dict) or frame.get("method") or ("id" in frame and frame["id"] is None):
-            continue
-        if result.get("isError") or result.get("error"):
-            raise _service_failure(result)
-        content = result.get("content")
-        if not isinstance(content, list):
-            continue
-        for item in content:
-            if not isinstance(item, dict) or item.get("type") != "text":
-                continue
-            raw = item.get("text")
-            if not isinstance(raw, str) or not raw.strip():
-                continue
-            raw = raw.strip()
-            if not raw.startswith(("Title:", "{")) and _RATE_MESSAGE.search(raw[:300]):
-                raise _service_failure(raw)
-            chunks.append(raw)
-    if not chunks:
-        raise PublicSourceError("public_parse_failed", _PARSE_ERROR)
-    return chunks
-
-
-def _structured_results(text: str) -> List[Dict[str, Any]]:
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        raise PublicSourceError("public_parse_failed", _PARSE_ERROR) from None
-    if not isinstance(parsed, dict):
-        raise PublicSourceError("public_parse_failed", _PARSE_ERROR)
-    if parsed.get("error") or parsed.get("errors") or parsed.get("isError"):
-        raise _service_failure(parsed)
-    results = parsed.get("results", parsed)
-    web = results.get("web") if isinstance(results, dict) else results
-    if not isinstance(web, list) or any(not isinstance(w, dict) or not w.get("url") for w in web):
-        if _RATE_MESSAGE.search(str(parsed.get("message", ""))):
-            raise _service_failure(parsed["message"])
-        raise PublicSourceError("public_parse_failed", _PARSE_ERROR)
-    rows = []
-    for entry in web:
-        snippets = entry.get("snippets")
-        desc = entry.get("description") or entry.get("text") or (
-            " ".join(str(s) for s in snippets if s) if isinstance(snippets, list) else "")
-        rows.append({
-            "url": str(entry["url"]).strip(),
-            "title": str(entry.get("title") or "").strip(),
-            "description": str(desc).strip(),
-            "published": entry.get("page_age") or entry.get("published_date") or entry.get("publishedDate"),
-            "author": None,
-        })
-    return rows
-
-
-_EXA_HEADER_RE = re.compile(
-    r"(?m)^Title:\s*(?P<title>[^\n]*)\n"
-    r"URL:\s*(?P<url>[^\n]*)\n"
-    r"(?:Published:\s*(?P<published>[^\n]*)\n)?"
-    r"(?:Author:\s*(?P<author>[^\n]*)\n)?"
-    r"Highlights:\n"
-)
-
-
-def _query_exa_free_mcp(
-    full_query: str,
-    *,
-    limit: int,
-    transport: HttpTransport,
-) -> List[Dict[str, Any]]:
-    body = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "web_search_exa",
-                "arguments": {
-                    "query": full_query,
-                    "numResults": min(max(limit * 2, 6), 15),
-                },
-            },
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    resp = transport(
-        "POST",
-        EXA_FREE_MCP_URL,
-        {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-        body,
-        18.0,
-        True,
-    )
-    chunks = _rpc_texts(resp.status, resp.text())
-    if all(c.startswith("{") for c in chunks):
-        return [item for c in chunks for item in _structured_results(c)]
-    joined = "\n".join(chunks).replace("\r\n", "\n")
-    if _EMPTY_MESSAGE.fullmatch(joined):
-        return []
-    matches = list(_EXA_HEADER_RE.finditer(joined))
-    if not matches:
-        raise PublicSourceError("public_parse_failed", _PARSE_ERROR)
-    rows: List[Dict[str, Any]] = []
-    for idx, m in enumerate(matches):
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(joined)
-        snippet = re.sub(r"\n\s*---\s*$", "", joined[m.end() : end].strip()).strip()
-        pub = (m.group("published") or "").strip()
-        auth = (m.group("author") or "").strip()
-        rows.append(
-            {
-                "url": m.group("url").strip(),
-                "title": m.group("title").strip(),
-                "description": snippet,
-                "published": None if pub in {"", "N/A"} else pub,
-                "author": None if auth in {"", "N/A"} else auth,
-            }
-        )
-    return rows
-
-
-def _query_you_free_mcp(
-    full_query: str,
-    *,
-    limit: int,
-    transport: HttpTransport,
-) -> List[Dict[str, Any]]:
-    body = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "you-search",
-                "arguments": {
-                    "query": full_query,
-                    "count": min(max(limit * 2, 6), 15),
-                    "extraction": "none",
-                },
-            },
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    resp = transport(
-        "POST",
-        YOU_FREE_MCP_URL,
-        {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-        body,
-        18.0,
-        False,
-    )
-    if resp.status in {301, 302, 307, 308} and resp.headers.get("location"):
-        next_url = urllib.parse.urljoin(YOU_FREE_MCP_URL, resp.headers["location"])
-        location = urllib.parse.urlsplit(next_url)
-        if location.scheme != "https" or location.netloc != "api.you.com":
-            raise PublicSourceError("public_search_unavailable", _UNAVAILABLE)
-        resp = transport(
-            "POST",
-            next_url,
-            {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-            body,
-            18.0,
-            False,
-        )
-    rows = []
-    for chunk in _rpc_texts(resp.status, resp.text()):
-        if not _EMPTY_MESSAGE.fullmatch(chunk):
-            rows.extend(_structured_results(chunk))
-    return rows
 
 
 def _query_anonymous(full_query: str, *, limit: int, transport: HttpTransport) -> List[Dict[str, Any]]:
@@ -682,40 +472,25 @@ def discover_platform_links(
     attempts: Optional[List[dict]] = None,
     candidates: Optional[List[Dict[str, Any]]] = None,
     disabled: bool = False,
-    spare: bool = False,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    """Zero-key public search fallback that discovers real deep URLs for any of the 16 platforms."""
+    """Filter supplied links locally or query the anonymous public index once."""
+    from .handoff import _clean_url, bare_link_supported
+
     plat = normalize_platform(platform)
-    scoped_query = build_site_discovery_query(plat, query, search_type=search_type)
-    engines = [
-        ("exa_free_mcp", _query_exa_free_mcp),
-        ("you_free_mcp", _query_you_free_mcp),
-    ]
-    roles = {"exa_free_mcp": "index_a", "you_free_mcp": "index_b", "external": "supplied_links",
-             "anysearch_anonymous": "anonymous_index"}
     if candidates is not None:
-        engines = [("external", lambda *_args, **_kwargs: candidates)]
+        role = "supplied_links"
+        rows = candidates
     elif disabled:
         record(attempts, "public_index", "public_index_disabled")
         raise PublicSourceError("public_index_disabled", "Public indexes disabled for this run.")
-    elif spare:
-        engines = [("anysearch_anonymous", _query_anonymous)]
-    ordered_names = mirror_pool.ordered([name for name, _ in engines])
-    engine_map = dict(engines)
-
-    term = query_term(plat, query, search_type)
-    by_identity: Dict[tuple, NormalizedItem] = {}
-    raw_batches: List[Any] = []
-    errors: List[PublicSourceError] = []
-
-    subreddit = re.match(r"^(r/[A-Za-z0-9_]+)(?:\s|$)", query, re.I) if plat == "reddit" else None
-    for eng_name in ordered_names:
-        wait = mirror_pool.remaining(eng_name)
+    else:
+        role = "anonymous_index"
+        key = "anysearch_anonymous"
+        wait = mirror_pool.remaining(key)
         if wait:
-            record(attempts, roles[eng_name], "cooldown", wait=wait)
-            errors.append(PublicSourceError("public_search_limited", _LIMITED, delay=wait))
-            continue
-        fn = engine_map[eng_name]
+            record(attempts, role, "cooldown", wait=wait)
+            raise PublicSourceError("public_search_limited", _LIMITED, delay=wait)
+        scoped_query = build_site_discovery_query(plat, query, search_type=search_type)
         response_delay = None
 
         def probe(*args: Any, **kwargs: Any) -> Any:
@@ -725,62 +500,56 @@ def discover_platform_links(
             return resp
 
         try:
-            rows = fn(scoped_query, limit=limit, transport=probe)
-            mirror_pool.mark_ok(eng_name)
-            raw_batches.append({"engine": eng_name, "raw_count": len(rows)})
+            rows = _query_anonymous(scoped_query, limit=limit, transport=probe)
+            mirror_pool.mark_ok(key)
         except Exception as exc:
             failure = classify(exc)
             if failure.code in {"public_search_limited", "public_quota_exhausted"} or response_delay is not None:
                 delay = response_delay
                 if failure.delay is not None:
                     delay = max(delay or 0, failure.delay)
-                mirror_pool.mark_limited(eng_name, delay)
+                mirror_pool.mark_limited(key, delay)
             else:
-                mirror_pool.mark_failed(eng_name)
-            record(attempts, roles[eng_name], failure.code, wait=mirror_pool.remaining(eng_name))
-            errors.append(failure)
-            continue
+                mirror_pool.mark_failed(key)
+            record(attempts, role, failure.code, wait=mirror_pool.remaining(key))
+            raise failure from None
 
-        added = 0
-        for row in rows:
-            url = str(row.get("url") or "").strip()
-            if spare:
-                from .handoff import _clean_url
-                url = _clean_url(url, plat, search_type)
-            if not is_deep_platform_content_url(url, plat, search_type):
+    term = query_term(plat, query, search_type)
+    by_identity: Dict[tuple, NormalizedItem] = {}
+    subreddit = re.match(r"^(r/[A-Za-z0-9_]+)(?:\s|$)", query, re.I) if plat == "reddit" else None
+    for row in rows:
+        url = str(row.get("url") or "").strip()
+        if candidates is None:
+            url = _clean_url(url, plat, search_type)
+        if not is_deep_platform_content_url(url, plat, search_type):
+            continue
+        identity = _content_identity(url, plat)
+        if identity in by_identity and by_identity[identity].extra.get("query_match") != "unverified":
+            continue
+        path = urllib.parse.urlsplit(url).path
+        if plat == "weibo" and search_type == "collection" and not path.startswith(f"/{query}/"):
+            continue
+        if subreddit and not path.lower().startswith(f"/{subreddit.group(1).lower()}/comments/"):
+            continue
+        metrics, approx, missing = extract_metrics({})
+        item = NormalizedItem(
+            source_domain="social", provider_id="social_free", platform=plat, item_type="search_hit",
+            canonical_url=url, title=clean_text(row.get("title")), text=_snippet(row.get("description"), term),
+            extra={"content_scope": "snippet"}, author_name=clean_text(row.get("author")),
+            published_at=normalize_timestamp(row.get("published")),
+            metrics=metrics, approx_metrics=approx, missing_fields=missing,
+        )
+        if not (item.title or item.text or item.author_name):
+            # A URL-only import is a pending read. No titles or text are inferred from its path.
+            if candidates is None or set(row) != {"url"}:
                 continue
-            identity = _content_identity(url, plat)
-            if identity in by_identity and by_identity[identity].extra.get("query_match") != "unverified":
+            if not bare_link_supported(plat, search_type) or _clean_url(url, plat, search_type) != url:
                 continue
-            path = urllib.parse.urlsplit(url).path
-            if plat == "weibo" and search_type == "collection" and not path.startswith(f"/{query}/"):
-                continue
-            if subreddit and not path.lower().startswith(f"/{subreddit.group(1).lower()}/comments/"):
-                continue
-            metrics, approx, missing = extract_metrics({})
-            item = NormalizedItem(
-                source_domain="social", provider_id="social_free", platform=plat, item_type="search_hit",
-                canonical_url=url, title=clean_text(row.get("title")), text=_snippet(row.get("description"), term),
-                extra={"content_scope": "snippet"}, author_name=clean_text(row.get("author")),
-                published_at=normalize_timestamp(row.get("published")),
-                metrics=metrics, approx_metrics=approx, missing_fields=missing,
-            )
-            if not (item.title or item.text or item.author_name):
-                # A URL-only import is a pending read. No titles or text are inferred from its path.
-                if eng_name != "external" or set(row) != {"url"}:
-                    continue
-                from .handoff import _clean_url, bare_link_supported
-                if not bare_link_supported(plat, search_type) or _clean_url(url, plat, search_type) != url:
-                    continue
-                item.extra["_pending_read"] = True
-            label_query_match(item, term)
-            if identity not in by_identity or item.extra.get("query_match") == "literal":
-                by_identity[identity] = item
-                added += 1
-        record(attempts, roles[eng_name], "ok" if added else "empty_result", added)
-        if len(by_identity) >= limit and (not term or any(
-                it.extra.get("query_match") == "literal" for it in by_identity.values())):
-            break
+            item.extra["_pending_read"] = True
+        label_query_match(item, term)
+        if identity not in by_identity or item.extra.get("query_match") == "literal":
+            by_identity[identity] = item
+    record(attempts, role, "ok" if by_identity else "empty_result", len(by_identity))
 
     def rank(item: NormalizedItem) -> tuple:
         unmatched = item.extra.get("query_match") == "unverified"
@@ -793,10 +562,4 @@ def discover_platform_links(
         return (unmatched, bool(item.extra.get("_pending_read")))
 
     matched_items = sorted(by_identity.values(), key=rank)
-    if not matched_items and errors:
-        raise next((e for e in errors if e.code == "public_search_limited"), errors[0])
-    return (
-        matched_items[:limit],
-        {"batches": len(raw_batches)},
-        {"backend": "public_discovery", "warnings": list(dict.fromkeys(e.code for e in errors))},
-    )
+    return matched_items[:limit], {"batches": 1}, {"backend": "public_discovery", "warnings": []}

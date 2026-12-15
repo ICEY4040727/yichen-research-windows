@@ -75,9 +75,11 @@ def merge_gaps(free, supplement):
             if key is not None:
                 seen[key] = row
     # A paid result is not proof of complete coverage. Keep both source reports available.
+    sources = {k: {name: doc[name] for name in ("count", "status", "errors", "warnings") if name in doc}
+               for k, doc in (("free", free), ("supplement", supplement))}
+    if follow.get("shortfalls"):
+        sources["free"]["shortfalls"] = follow["shortfalls"]
     return dict(status="merged", action=free["action"], items=combined, count=len(combined),
                 duplicates=repeats, billing=bill, batch_id=supplement["batch_id"],
                 supplement_inputs=supplement["supplement_inputs"], review_required=True,
-                manual=follow.get("manual", []),
-                sources={k: {name: doc[name] for name in ("count", "status", "errors", "warnings") if name in doc}
-                         for k, doc in (("free", free), ("supplement", supplement))})
+                manual=follow.get("manual", []), sources=sources)

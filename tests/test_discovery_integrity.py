@@ -18,16 +18,18 @@ def reply(body, status=200):
     return HttpResponse(status, "", {}, raw.encode())
 
 
-def text_result(text, error=False):
-    return reply({"jsonrpc":"2.0","id":1,"result":{"isError":error,"content":[{"type":"text","text":text}]}})
+INDEX_URL = "https://api.anysearch.com/v1/search"
 
 
-def exa(*urls):
-    return text_result("\n---\n".join(f"Title: Entry\nURL: {url}\nHighlights:\nSample" for url in urls))
+def results(*rows):
+    return reply({"code": 0, "data": {"results": [
+        {"url": row, "title": "Entry", "snippet": "Sample"} if isinstance(row, str) else row
+        for row in rows]}})
 
 
-def you(*urls):
-    return text_result(json.dumps({"results":{"web":[{"title":"Found","url":u} for u in urls]}}))
+def index_only(batch):
+    """Leave native and chart lookups unavailable so only the direct index can supply results."""
+    return lambda method, url, *_: batch if url == INDEX_URL else reply({}, 503)
 
 
 class XiaohongshuShareTests(unittest.TestCase):
@@ -118,8 +120,8 @@ class ContentIdentityTests(unittest.TestCase):
     def test_wechat_distinct_share_ids_and_query_variants(self):
         a="https://channels.weixin.qq.com/finder-preview/pages/sph?id=A"
         b="https://weixin.qq.com/sph/B"
-        results=exa(a,a+"&utm_source=test","https://weixin.qq.com/sph/A","https://channels.weixin.qq.com/mobile/mobile.html",b)
-        items,_,_=d.discover_platform_links("wechat_channels","demo",transport=lambda *_:results,limit=2,
+        batch=results(a,a+"&utm_source=test","https://weixin.qq.com/sph/A","https://channels.weixin.qq.com/mobile/mobile.html",b)
+        items,_,_=d.discover_platform_links("wechat_channels","demo",transport=lambda *_:batch,limit=2,
                                             mirror_pool=d.MirrorHealthPool())
         self.assertEqual([i.canonical_url for i in items],[a,b])
 
@@ -130,7 +132,7 @@ class ContentIdentityTests(unittest.TestCase):
                        "https://www.youtube.com/watch?v=3JZ_D3ELwOQ"),
                       ("facebook","https://www.facebook.com/watch/?v=111","https://www.facebook.com/watch/?v=222")]:
             with self.subTest(platform=p):
-                items,_,_=d.discover_platform_links(p,"q",transport=lambda *_:exa(a,a+"&utm_source=other",b),
+                items,_,_=d.discover_platform_links(p,"q",transport=lambda *_:results(a,a+"&utm_source=other",b),
                                                     limit=2,mirror_pool=d.MirrorHealthPool())
                 self.assertEqual([i.canonical_url for i in items],[a,b])
 
@@ -141,7 +143,7 @@ class ContentIdentityTests(unittest.TestCase):
             ("linkedin","jobs","www.linkedin.com/jobs/view/example-12345678","www.linkedin.com/jobs/view/"),
             ("weibo","user","weibo.com/u/1234567","weibo.com/u/1234567/status/12345")]:
             with self.subTest(kind=kind):
-                raw=exa("https://"+no,"https://"+yes)
+                raw=results("https://"+no,"https://"+yes)
                 items,_,_=d.discover_platform_links(p,"test",search_type=kind,transport=lambda *_:raw,limit=1,
                                                     mirror_pool=d.MirrorHealthPool())
                 self.assertEqual([i.canonical_url for i in items],["https://"+yes])
@@ -182,10 +184,18 @@ class DiscoveryStateTests(unittest.TestCase):
         def serve(method, url, *_):
             if "nitter." in url:
                 return reply({}, 429)
-            return exa() if "exa" in url else you()
-        free = SocialFreeProvider(transport=serve)
-        result = free.search(["x:demo"], limit=1)
+            if url == "https://api.fxtwitter.com/2/profile/demo/media":
+                return reply({}, 503)
+            self.assertEqual(url, INDEX_URL)
+            return results()
+        wire = Mock(side_effect=serve)
+        free = SocialFreeProvider(transport=wire)
+        result = free.search(["x:demo"], limit=1, explain=True)
         self.assertEqual(result.errors[0]["code"], "public_search_limited")
+        self.assertEqual([(step["route"], step["outcome"]) for step in result.coverage["attempts"]], [
+            ("rss", "public_search_limited"), ("fx-media", "public_search_unavailable"),
+            ("anonymous_index", "empty_result")])
+        self.assertEqual(wire.call_count, 4)
 
     def test_linkedin_search_limit_pauses_native_and_detail_reads_but_not_the_index(self):
         now = [0.0]
@@ -194,7 +204,7 @@ class DiscoveryStateTests(unittest.TestCase):
                 def serve(method, url, *_):
                     if "www.linkedin.com" in url:
                         return reply({}, 429)
-                    return exa("https://www.linkedin.com/" + route)
+                    return results("https://www.linkedin.com/" + route)
                 wire = Mock(side_effect=serve)
                 free = SocialFreeProvider(transport=wire)
                 free.discovery_pool = d.MirrorHealthPool(cooldown_sec=60, clock=lambda: now[0])
@@ -215,10 +225,11 @@ class DiscoveryStateTests(unittest.TestCase):
         self.assertEqual(wire.call_count, 1)
 
     def test_index_relevance_is_checked_before_limiting_and_snippet_keeps_evidence(self):
-        rows=text_result("Title: Other\nURL: https://www.kuaishou.com/short-video/aaa\nHighlights:\nViews"
-                         "\n---\nTitle: Camera\nURL: https://www.kuaishou.com/short-video/bbb\nHighlights:\n"
-                         + "intro "*120+"自然摄影教学")
-        p=SocialFreeProvider(transport=lambda *_:rows)
+        rows = results(
+            {"title": "Other", "url": "https://www.kuaishou.com/short-video/aaa", "snippet": "Views"},
+            {"title": "Camera", "url": "https://www.kuaishou.com/short-video/bbb",
+             "snippet": "intro " * 120 + "自然摄影教学"})
+        p = SocialFreeProvider(transport=index_only(rows))
         out=p.search(["kuaishou:摄影"],limit=1)
         self.assertEqual(len(out.items),1)
         item=out.items[0]
@@ -229,8 +240,8 @@ class DiscoveryStateTests(unittest.TestCase):
 
     def test_unrelated_lead_is_not_confirmed_and_never_charged(self):
         # A short word inside an unrelated English word is a false literal hit.
-        weak=text_result("Title: chairs\nURL: https://www.kuaishou.com/short-video/abc\nHighlights:\nDemo")
-        free=SocialFreeProvider(transport=lambda *_:weak)
+        weak = results({"title": "chairs", "url": "https://www.kuaishou.com/short-video/abc", "snippet": "Demo"})
+        free = SocialFreeProvider(transport=index_only(weak))
         router=TieredSocialProvider(free_provider=free,api_key="fixture")
         with patch.object(router,"_safe_sba_call",side_effect=AssertionError("no paid request")):
             out=router.search(["kuaishou:AI"],limit=1)
@@ -244,63 +255,83 @@ class DiscoveryStateTests(unittest.TestCase):
         def wire(_method,url,*_):
             if "mp.weixin.qq.com" in url:
                 return reply('<div id="js_content"><p>Useful data on the subject</p></div><script></script>')
-            return exa("https://mp.weixin.qq.com/s/Example")
+            if url == INDEX_URL:
+                return results("https://mp.weixin.qq.com/s/Example")
+            return reply({}, 503)
         result=SocialFreeProvider(transport=wire).search(["wechat:useful"],read_limit=1,limit=1)
         self.assertEqual(result.status,"completed")
         self.assertEqual(result.items[0].extra["query_match"],"literal")
         self.assertEqual(result.items[0].extra["content_scope"],"body")
         self.assertNotIn("query_match_unconfirmed",result.coverage["warnings"])
 
-    def test_matching_backup_outranks_unverified_lead(self):
-        def wire(_method,url,*_):
-            if "exa" in url:
-                return exa("https://www.kuaishou.com/short-video/aaa")
-            return text_result(json.dumps({"results":{"web":[
-                {"title":"Learn Photography today","url":"https://www.kuaishou.com/short-video/bbb"}]}}))
-        out=SocialFreeProvider(transport=wire).search(["kuaishou:photography"],limit=1)
-        self.assertEqual(out.status,"completed")
-        self.assertTrue(out.items[0].canonical_url.endswith("/bbb"))
-        self.assertEqual(out.items[0].extra["query_match"],"literal")
+    def test_matching_duplicate_replaces_unverified_lead_before_limiting(self):
+        post = "https://www.facebook.com/demo/posts/123"
+        wire = Mock(return_value=results(
+            post, {"title": "Learn Photography today", "url": post + "?utm_source=feed"}))
+        out = SocialFreeProvider(transport=wire).search(["facebook:photography"], limit=1, read_limit=0, explain=True)
+        self.assertEqual(out.status, "completed")
+        self.assertEqual(out.coverage["attempts"][0]["count"], 1)
+        self.assertEqual([item.canonical_url for item in out.items], [post])
+        self.assertEqual(out.items[0].extra["query_match"], "literal")
+        self.assertEqual(out.items[0].title, "Learn Photography today")
+        self.assertEqual([c.args[1] for c in wire.call_args_list], [INDEX_URL])
 
-    def check_error(self,responses,code,plat="facebook",official=None):
-        def wire(method,url,*_):
-            return responses[0] if "exa" in url else responses[-1]
-        router=TieredSocialProvider(api_key="fixture",free_provider=SocialFreeProvider(transport=wire),
-                                    official_provider=official or SocialOfficialProvider())
-        with patch.object(router,"_safe_sba_call",side_effect=AssertionError("unexpected paid request")) as paid:
-            result=router.search([plat+":example"])
+    def check_error(self, response, code):
+        wire = Mock(return_value=response)
+        router = TieredSocialProvider(api_key="fixture", free_provider=SocialFreeProvider(transport=wire),
+                                     official_provider=SocialOfficialProvider())
+        with patch.object(router, "_safe_sba_call", side_effect=AssertionError("unexpected paid request")) as paid:
+            result = router.search(["facebook:example"])
         paid.assert_not_called()
-        self.assertEqual(result.status,"failed")
-        self.assertEqual(result.errors[0]["code"],code)
-        self.assertNotIn("private payload",str(result.to_public_dict()))
+        self.assertEqual([c.args[1] for c in wire.call_args_list], [INDEX_URL])
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.errors[0]["code"], code)
+        self.assertNotIn("private payload", str(result.to_public_dict()))
 
-    def test_limit_and_rpc_error_are_not_empty_results(self):
-        for response in (text_result("rate limit, private payload",True),reply({},429),
-                         reply({"id":1,"error":{"code":-32000,"message":"quota exhausted"}}),
-                         text_result('{"error":"too many requests"}')):
-            self.check_error([response,you()],"public_search_limited")
-        self.check_error([reply({"id":1,"error":{"message":"private payload"}})],"public_search_unavailable")
+    def test_limit_and_service_error_are_not_empty_results(self):
+        for response in (reply({}, 429), reply({"code": 429}),
+                         reply({"code": 1, "message": "rate limit, private payload"}),
+                         reply({"code": 1, "message": "quota exhausted"})):
+            self.check_error(response, "public_search_limited")
+        self.check_error(reply({"code": 1, "message": "private payload"}), "public_search_unavailable")
+        self.check_error(reply({"message": "private payload"}, 503), "public_search_unavailable")
+        self.check_error(reply({"message": "private payload"}, 402), "public_quota_exhausted")
 
     def test_bad_response_shapes_distinct_from_no_match(self):
-        for response in (reply("<html>"),reply({}),text_result("invalid format"),text_result("{bad json"),
-                         reply({"id":2,"result":{"content":[]}})):
-            self.check_error([response],"public_parse_failed")
-        self.check_error([text_result("No results found."),you()],"empty_result")
+        for response in (reply("<html>"), reply({}), reply({"code": 0}), reply({"code": 0, "data": []}),
+                         reply({"code": 0, "data": {"results": {}}}), results({"title": "No URL"})):
+            self.check_error(response, "public_parse_failed")
+        self.check_error(results(), "empty_result")
 
-    def test_usable_backup_makes_limit_visible(self):
-        def wire(method,url,*_):
-            return text_result("Too many requests",True) if "exa" in url else you("https://www.facebook.com/example/posts/123")
-        pool=d.MirrorHealthPool()
-        items,_,meta=d.discover_platform_links("facebook","test",transport=wire,limit=1,mirror_pool=pool)
-        self.assertEqual(len(items),1)
-        self.assertFalse(pool.is_healthy("exa_free_mcp"))
-        self.assertIn("public_search_limited",meta["warnings"])
-        self.assertTrue(items[0].extra["content_scope"]=="snippet")
+    def test_legacy_rpc_body_is_not_used_as_search_evidence(self):
+        link = "https://www.facebook.com/demo/posts/123"
+        for text in (f"Title: example\nURL: {link}\nHighlights:\nprivate payload",
+                     json.dumps({"results": {"web": [{"title": "example", "url": link}]}})):
+            body = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}}
+            for raw in (body, "data: " + json.dumps(body) + "\n"):
+                self.check_error(reply(raw), "public_parse_failed")
+
+    def test_index_redirect_is_never_followed_or_retried(self):
+        for location in ("/alternate", "https://other.example/search"):
+            self.check_error(HttpResponse(307, INDEX_URL, {"location": location}, b""),
+                             "public_search_unavailable")
+
+    def test_usable_index_keeps_native_limit_visible(self):
+        post = "https://www.linkedin.com/jobs/view/demo-12345678"
+        wire = Mock(side_effect=[reply({}, 429), results(post)])
+        provider = SocialFreeProvider(transport=wire)
+        result = provider.search(["linkedin:Entry"], limit=1, read_limit=0, explain=True)
+        self.assertEqual([item.canonical_url for item in result.items], [post])
+        self.assertTrue(provider.discovery_pool.limited("linkedin_public"))
+        self.assertIn("public_read_limited", result.coverage["warnings"])
+        self.assertEqual(result.items[0].extra["content_scope"], "snippet")
+        self.assertEqual(wire.call_args_list[-1].args[1], INDEX_URL)
+        self.assertEqual(wire.call_count, 2)
 
     def test_official_retry_after_public_limit_still_cannot_charge(self):
         official=SocialOfficialProvider(threads_token="fixture",transport=Mock(side_effect=TimeoutError()))
         router=TieredSocialProvider(api_key="fixture",official_provider=official,
-                                    free_provider=SocialFreeProvider(transport=lambda *_:text_result("quota exceeded",True)))
+                                    free_provider=SocialFreeProvider(transport=lambda *_:reply({}, 429)))
         with patch.object(router,"_safe_sba_call",side_effect=AssertionError("unexpected paid search")) as paid:
             result=router.search(["threads:test"])
         self.assertEqual(result.status,"failed")
@@ -323,32 +354,40 @@ class DiscoveryStateTests(unittest.TestCase):
     def test_rate_limited_engine_is_not_retried_during_cooldown(self):
         now=[12.0]
         pool=d.MirrorHealthPool(cooldown_sec=60,clock=lambda:now[0])
-        wire=Mock(side_effect=lambda method,url,*_:text_result("Rate limit exceeded",True)
-                  if "exa" in url else you("https://www.facebook.com/example/posts/345"))
-        for step,expected in ((0,2),(15,3),(61,5)):
-            now[0]=12.0+step
-            items,_,meta=d.discover_platform_links("facebook","query",limit=3,transport=wire,mirror_pool=pool)
-            self.assertEqual(len(items),1)
-            self.assertEqual(wire.call_count,expected)
-            self.assertIn("public_search_limited",meta["warnings"])
+        post = "https://www.facebook.com/example/posts/345"
+        wire = Mock(side_effect=[reply({}, 429), results(post)])
+        for step, outcome in ((0, "public_search_limited"), (15, "cooldown")):
+            now[0] = 12.0 + step
+            attempts = []
+            with self.assertRaises(d.PublicSourceError) as exc:
+                d.discover_platform_links("facebook", "query", limit=3, transport=wire,
+                                          mirror_pool=pool, attempts=attempts)
+            self.assertEqual(exc.exception.code, "public_search_limited")
+            self.assertEqual([a["outcome"] for a in attempts], [outcome])
+            self.assertEqual(wire.call_count, 1)
+        now[0] = 12.0 + 61
+        items, _, meta = d.discover_platform_links("facebook", "query", limit=3, transport=wire, mirror_pool=pool)
+        self.assertEqual([i.canonical_url for i in items], [post])
+        self.assertNotIn("public_search_limited", meta["warnings"])
+        self.assertEqual([c.args[1] for c in wire.call_args_list], [INDEX_URL, INDEX_URL])
 
     def test_rate_state_does_not_leak_between_offline_fixtures(self):
-        free=SocialFreeProvider(transport=lambda *_:text_result("Rate limit",True))
+        free=SocialFreeProvider(transport=lambda *_:reply({}, 429))
         free.search(["facebook:one"])
-        other=SocialFreeProvider(transport=lambda *_:exa("https://www.facebook.com/test/posts/123"))
+        other=SocialFreeProvider(transport=lambda *_:results("https://www.facebook.com/test/posts/123"))
         self.assertEqual(len(other.search(["facebook:two"],limit=1).items),1)
 
     def test_subreddit_search_never_includes_other_communities(self):
-        rows=exa("https://www.reddit.com/r/music/comments/abc/title/",
+        rows=results("https://www.reddit.com/r/music/comments/abc/title/",
                  "https://www.reddit.com/r/AI/comments/xyz/title/")
-        free=SocialFreeProvider(transport=lambda method,url,*_:reply({},422) if "arctic" in url else rows)
+        free = SocialFreeProvider(transport=index_only(rows))
         result=free.search(["reddit:r/AI AI"],limit=1)
         self.assertEqual([it.canonical_url for it in result.items],["https://www.reddit.com/r/AI/comments/xyz/title/"])
 
     def test_channels_search_enrichment_keeps_share_scope(self):
         def wire(method,url,*_):
-            if "exa" in url:
-                return exa("https://weixin.qq.com/sph/validA","https://weixin.qq.com/sph/validB")
+            if url == INDEX_URL:
+                return results("https://weixin.qq.com/sph/validA","https://weixin.qq.com/sph/validB")
             self.assertIn("get_feed_info",url)
             return reply({"errCode":0,"data":{"feedInfo":{"description":"real description","likeCountFmt":"0"},
                                                "authorInfo":{"nickname":"demo"}}},201)
@@ -374,7 +413,7 @@ class DiscoveryStateTests(unittest.TestCase):
 
     def test_malformed_source_no_overwrite_when_body_unavailable(self):
         link="https://www.xiaohongshu.com/explore/0123456789abcdef12345678"
-        free=SocialFreeProvider(transport=lambda *_:exa(link))
+        free = SocialFreeProvider(transport=index_only(results(link)))
         result=free.search(["xiaohongshu:demo"],limit=1)
         self.assertEqual(result.items[0].extra["content_scope"],"snippet")
         self.assertIn("fresh_share_required",result.coverage["warnings"])

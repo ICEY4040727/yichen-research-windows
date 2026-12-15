@@ -29,6 +29,8 @@ def validate_flags(args):
         raise ValueError("Request a separate SocialBatchAPI quote or supplement outside the free or private tier.")
     if args.command == "profiles":
         _account_scope(args, lookup=getattr(args, "recover_batch", None) is not None)
+    else:
+        _default_delivery(args)
     if args.quote_gaps is not None and args.max_credits is not None:
         raise ValueError("Use a separate, unbudgeted gap quote before an approved supplement.")
     if args.fill_gaps is not None and (args.max_credits is None or args.max_credits <= 0):
@@ -45,6 +47,14 @@ def _account_scope(args, *, lookup: bool) -> None:
     if not (getattr(args, "no_posts", False) or getattr(args, "with_posts", False)) and not lookup:
         raise ValueError("Choose --no-posts for account details only or --with-posts for details plus posts, "
                          "then review again. For titles only, plan the task.")
+
+
+def _default_delivery(args) -> None:
+    """A supplement buys what the reviewed command reads by default. Checked like the account scope."""
+    # The review and its plan know nothing of an option that selects another paid product. Dropped
+    # without a word, the default content would be quoted and bought in its place.
+    if any(getattr(args, k, None) is not None for k in ("products", "cursor")) or getattr(args, "history_only", False):
+        raise ValueError("A supplement covers the default content of each input. Plan article products instead.")
 
 
 def _terms(review, positions, targets, quote, ceiling):
@@ -132,6 +142,8 @@ def quote_gaps(args):
     review = Review(args)
     if review.action == "profile":
         _account_scope(args, lookup=False)
+    else:
+        _default_delivery(args)
     plan = args.quote_gaps
     if "~" in plan:
         raise ValueError("Use the original plan with --inputs.")
@@ -179,6 +191,8 @@ def fill_gaps(args, provider):
     recovery = getattr(args, "recover_batch", None)
     if review.action == "profile":
         _account_scope(args, lookup=recovery is not None)
+    else:
+        _default_delivery(args)
     positions, targets = review.selected(plan, lookup=recovery is not None)
     if not provider.client.has_api_key:
         raise SocialBatchError("Configure the authorized SocialBatchAPI account to submit.",
@@ -206,6 +220,7 @@ def fill_gaps(args, provider):
     store = provider._receipts()
     saved = store.gap(replay=replay) if store else None
     identity = provider.request_identity(action, targets, review.params)
+    names = provider.purchase_names(action, targets, review.params, expected)
     approval = digest([args.fill_gaps])
     if recovery is not None:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", recovery) or (saved and recovery != saved[0]):
@@ -223,16 +238,16 @@ def fill_gaps(args, provider):
                 raise ValueError("Conflicting pending batch.")  # that batch is the outcome of another submission
             if elsewhere or not store.may_settle(active[0], approval, earlier or ""):
                 active = None
-        if store and identity:
-            store.name(recovery, identity)  # on record before it is read: whoever comes meanwhile reads it too
+        if store and names:
+            store.name(recovery, names)  # on record before it is read: whoever comes meanwhile reads it too
         result = provider.fetch_batch(recovery, action_hint=action, wait=not args.no_wait, match=match)
         if (result.items and result.status in ("completed", "partial") and store
                 and not result.billing.get("settlement_unknown") and not result.billing.get("settlement_pending")):
             store.acknowledge(active[0] if active else "", recovery, info)
             store.on_delivery(batch_id=recovery)
-        elif store and identity and any(
+        elif store and names and any(
                 e.get("code") in ("supplement_target_mismatch", "batch_unavailable") for e in result.errors):
-            store.forget(recovery, identity)  # it is not this request's batch after all
+            store.forget(recovery, names)  # it is not this request's batch after all
     elif saved:
         result = provider.fetch_batch(saved[0], action_hint=action, wait=not args.no_wait, match=match)
     else:
@@ -242,7 +257,9 @@ def fill_gaps(args, provider):
     if known is not None:
         result = known
     else:
-        _check_time(issued)
+        # An expired quote buys nothing. It may still read the purchase that served it: nothing is ordered for that.
+        if not (store and names and store.serving(names, issued)):
+            _check_time(issued)
         # The service keeps one order per key and answers the same key with it only when the body is the same.
         # So the body must not depend on how the caller waits: the wait is done here by polling.
         options = dict(review.params, wait=False, poll=not args.no_wait, preflight=True, tier="sba",

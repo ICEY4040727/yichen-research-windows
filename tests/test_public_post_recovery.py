@@ -14,7 +14,7 @@ CODE = "DXExample_1"
 TH = "https://www.threads.com/@other/post/" + CODE
 HN = "hn.algolia.com"
 CAP = "New Sample article in this independently tested project."
-INDEXES = {"mcp.exa.ai", "api.you.com", "api.anysearch.com"}
+INDEXES = {"api.anysearch.com"}
 
 
 def page(url, blocks, *, og=None, head=""):
@@ -115,7 +115,7 @@ class CitedLinks(unittest.TestCase):
     def test_only_verified_first_party_body(self):
         row = card(user=dict(username="other"))
         e, urls = self.run_case([row], links=hints()+hints())
-        self.assertEqual(urls, ["mcp.exa.ai", "api.you.com", "api.anysearch.com", HN, "www.threads.com"])
+        self.assertEqual(urls, ["api.anysearch.com", HN, "www.threads.com"])
         self.assertEqual(e.status, "partial")
         self.assertEqual([(v.canonical_url, v.text) for v in e.items], [(TH, CAP)])
         self.assertEqual(e.items[0].extra["content_scope"], "body")

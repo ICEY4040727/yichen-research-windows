@@ -219,6 +219,68 @@ class TestFreeReview(unittest.TestCase):
         r = Review(cli.build_parser().parse_args(["posts", "youtube:M7lc1UVf-VE"]))
         self.assertEqual(r.selected(r.selector([1]))[1], ["https://www.youtube.com/watch?v=M7lc1UVf-VE"])
 
+    def test_short_search_survives_unverified_and_restricted_neighbors(self):
+        review = Review(cli.build_parser().parse_args(
+            ["search", "--query", "reddit:coffee", "--query", "threads:coffee", "--query", "x:coffee",
+             "--limit", "20"]))
+        found = [item("reddit", "search_hit", text=str(i)) for i in range(2)]
+        leads = [item("threads", "search_hit", extra={"query_match": "unverified"})]
+        error = dict(platform="x", query="coffee", code="public_login_required")
+        review.observe(*review.keys[0], found, [], [], [])
+        review.observe(*review.keys[1], leads, [], ["query_match_unconfirmed"], [])
+        review.observe(*review.keys[2], [], [error], [], [])
+        env = ResearchEnvelope("social_free", "social", "search", "partial", items=found + leads, errors=[error])
+        review.finish(env)
+        out = env.coverage["follow_up"]
+        self.assertIn("reddit 2/20", out["notice"])
+        self.assertIn("threads 1/20", out["notice"])
+        self.assertIn("待核", out["notice"])
+        self.assertEqual([r["input"] for r in out["shortfalls"]], [1, 2])
+        self.assertEqual(out["manual"][0]["blocked_by"], "public_login_required")
+        self.assertEqual(review.selected(out["plan"])[0], [2])
+        self.assertNotIn("coffee", json.dumps(out))
+        self.assertFalse(self.calls)
+
+    def test_restricted_source_does_not_hide_other_platform_count_or_trigger_a_quote(self):
+        review = Review(cli.build_parser().parse_args(
+            ["search", "--query", "youtube:coffee", "--query", "x:coffee", "--limit", "20"]))
+        hits = [item("youtube", "search_hit", text=str(i)) for i in range(3)]
+        error = dict(platform="x", query="coffee", code="public_login_required")
+        review.observe(*review.keys[0], hits, [], [], [])
+        review.observe(*review.keys[1], [], [error], [], [])
+        env = ResearchEnvelope("social_free", "social", "search", "partial", items=hits, errors=[error])
+        review.finish(env)
+        out = env.coverage["follow_up"]
+        self.assertIn("youtube 3/20", out["notice"])
+        self.assertNotIn("plan", out)
+        self.assertNotIn("pricing", out)
+        self.assertEqual(out["manual"][0]["platform"], "x")
+        self.assertFalse(self.calls)
+
+    def test_restricted_partial_sample_reports_both_limits(self):
+        review = Review(cli.build_parser().parse_args(
+            ["search", "--query", "x:coffee", "--limit", "20"]))
+        hits = [item("x", "search_hit", text="coffee")]
+        review.observe(*review.keys[0], hits, [], [], [{"outcome": "public_login_required"}])
+        env = ResearchEnvelope("social_free", "social", "search", "partial", items=hits)
+        review.finish(env)
+        out = env.coverage["follow_up"]
+        self.assertIn("x 1/20", out["notice"])
+        self.assertNotIn("pricing", out)
+        self.assertNotIn("plan", out)
+        self.assertEqual(out["manual"][0]["blocked_by"], "public_login_required")
+        self.assertFalse(self.calls)
+
+    def test_short_comments_are_not_added_to_paid_selection(self):
+        free = self.review()
+        follow = free["follow_up"]
+        self.assertIn("tiktok 1/4", follow["notice"])
+        self.assertEqual([r["input"] for r in follow["shortfalls"]], [1])
+        self.assertEqual([r["input"] for r in follow["candidates"]], [2])
+        paid = self.fill(self.quote()["confirmation"])
+        merged = merge_gaps(free, paid)
+        self.assertEqual(merged["sources"]["free"]["shortfalls"], follow["shortfalls"])
+
     def test_restricted_evidence_never_yields_a_plan(self):
         for cmd, hit in ((["search", "--query", "x:science"],
                           item("x", "search_hit", extra={"query_match": "unverified"})),

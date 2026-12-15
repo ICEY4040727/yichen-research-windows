@@ -5,7 +5,6 @@ import re
 
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics
-from . import page_extract
 from .http_utils import HttpTransport
 from .platforms_global import _fx_asset, _fx_check_author, _fx_counts, _fx_matches, _fx_profile_page, _fx_tweet_to_item
 from .public_data import load, require
@@ -96,21 +95,6 @@ def media_author(target: str, transport: HttpTransport) -> Result:
 def literal_body(item: NormalizedItem, term: str) -> bool:
     """Remove links. A longer username or a URL containing the handle is not a match."""
     return literal_post_text(item.text or "", term)
-
-
-def status_references(name: str, transport: HttpTransport) -> tuple:
-    """Extract ID hints, never visit an index result or trust its text as post content."""
-    require(re.fullmatch(r"[A-Za-z0-9_]{1,15}", name), "invalid_target")
-    rows = page_extract.references("site:nitter.net " + name, 6, transport)
-    pattern = re.compile(
-        r"https?://(?:www\.)?(?:x\.com|twitter\.com|nitter\.(?:net|gq|cf))/"
-        + re.escape(name) + r"/status/([0-9]{16,22})(?![0-9A-Za-z_/])", re.I)
-    ids = {}
-    for row in rows:
-        for field in ("url", "description"):
-            for key in pattern.findall(row.get(field) or ""):
-                ids.setdefault(key, "https://x.com/" + name + "/status/" + key)
-    return list(ids.values()), {}, {}
 
 
 def search_media(name: str, limit: int, transport: HttpTransport) -> Result:

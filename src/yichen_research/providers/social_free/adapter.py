@@ -31,7 +31,7 @@ from .quality import linkedin_profile_url
 from .recovery import Result, reddit_feed, reddit_user_feed, scoped_posts, subreddit_query, tiktok_tag_posts
 from .hot import HOT_SUPPORTED_PLATFORMS, fetch_hot
 from .routes import Route, archive_author, routes
-from . import monid, bili_lists, discussion, meta_posts, page_extract, references, x_sources
+from . import monid, bili_lists, discussion, meta_posts, references, x_sources
 from .http_utils import CmdRunner, HttpTransport, default_cmd_runner, default_http_transport, redact_secrets
 from .platforms_cn import (
     bilibili_collection,
@@ -109,7 +109,7 @@ class SocialFreeProvider(ResearchProvider):
         self.discovery_pool = GLOBAL_MIRROR_POOL if transport is default_http_transport else MirrorHealthPool()
         self.gap_review = None  # opt-in, per CLI invocation, never a network callback
         self.no_index = False
-        self.no_primary_index = False
+        self.no_primary_index = False  # Legacy option, kept as a no-op.
         self.explain = False
         self.free_source = ""
         self.allow_monid = False
@@ -258,18 +258,7 @@ class SocialFreeProvider(ResearchProvider):
                     if plat == "x":
                         budget = min(budget, self._x_remaining(options))
                     options["_bare_term"] = query_term(plat, qtext, search_type)
-                    public = (_meta.get("backend") == "public_discovery" and self.candidates is None
-                              and not (self.no_index or options.get("no_index") or self.no_primary_index
-                                       or options.get("no_primary_index") or self.within or options.get("within")
-                                       or self.free_source or options.get("free_source")))
-                    if public and plat == "douyin" and budget > 1 and search_type == "content":
-                        notes = self._read_douyin(items, qtext, limit, budget, attempts, options)
-                    else:
-                        notes = self._read_public_bodies(plat, items, budget, attempts, options)
-                        if (public and plat in {"zhihu", "xiaohongshu"}
-                                and not any(w in notes for w in ("browser_gate", "public_read_limited"))):
-                            notes.extend(self._read_indexed_pages(plat, items, budget, attempts))
-                    warnings.extend(notes)
+                    warnings.extend(self._read_public_bodies(plat, items, budget, attempts, options))
                     if (plat == "x" and enabled and _meta.get("backend") == "public_discovery"
                             and not any(step["route"] == "aihot" for step in attempts)
                             and not any(i.extra.get("content_scope") == "body" and x_sources.literal_body(i, qtext)
@@ -436,79 +425,6 @@ class SocialFreeProvider(ResearchProvider):
         expected = _content_identity(url, "youtube")[1]
         return bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", expected)
                     and (payload.get("videoId") or payload.get("id")) == expected)
-
-    def _read_douyin(self, items: List[NormalizedItem], query: str, limit: int,
-                     budget: int, attempts: List[dict], options: dict) -> List[str]:
-        """Try the first original video. Spend remaining reads on a matching note before more titles."""
-        warnings = self._read_public_bodies("douyin", items, 1, attempts, options)
-        if any(w in warnings for w in ("browser_gate", "public_read_limited")):
-            return warnings
-        first = items[0]
-        term = query_term("douyin", query, "content")
-        spent = 1
-        recovered = []
-        if first.extra.get("content_scope") in {"title", "snippet", "video_metadata", "video_frame_text"}:
-            try:
-                candidates, _, _ = self._try_source("exa_free_mcp", "note_index", lambda: page_extract.notes(
-                    term, limit, self.transport), attempts)
-                for hit in candidates:
-                    if spent >= budget or len(recovered) >= limit:
-                        break
-                    spent += 1
-                    try:
-                        result, _, detail = self._try_source("exa_free_mcp", "index_a_page",
-                            lambda: page_extract.read(hit, self.transport, term), attempts)
-                    except PublicSourceError as exc:
-                        if exc.code in {"public_read_limited", "public_search_limited"}:
-                            warnings.append(exc.code)
-                            break
-                        continue
-                    recovered.extend(result)
-                    warnings.extend(detail["warnings"])
-            except PublicSourceError as exc:
-                if exc.code in {"public_read_limited", "public_search_limited"}:
-                    warnings.append(exc.code)
-        if spent < budget:
-            warnings.extend(self._read_public_bodies("douyin", items[1:], budget - spent, attempts, options))
-        if recovered:
-            ids = {it.item_id for it in recovered}
-            for it in items:
-                work = re.fullmatch(r"/(?:share/)?(?:video|note)/([0-9]+)/?",
-                                    urllib.parse.urlsplit(it.canonical_url or "").path)
-                identity = it.item_id or (work[1] if work else None)
-                if identity not in ids:
-                    recovered.append(it)
-                    if identity:
-                        ids.add(identity)
-            items[:] = recovered[:limit]
-            if not any(it.extra.get("content_scope") == "title" for it in items):
-                warnings = [w for w in warnings if w not in {"title_only", "fallback_douyin-player"}]
-        return warnings
-
-    def _read_indexed_pages(self, platform: str, items: List[NormalizedItem],
-                            budget: int, attempts: List[dict]) -> List[str]:
-        """Only enrich links from a normal public search, inside the same candidate budget."""
-        warnings = []
-        for hit in items[:max(0, min(10, budget))]:
-            if (hit.item_type != "search_hit" or hit.extra.get("content_scope") != "snippet"
-                    or not page_extract.page_url(platform, hit.canonical_url or "")):
-                continue
-            try:
-                results, _, detail = self._try_source("exa_free_mcp", "index_a_page",
-                                                      lambda: page_extract.read(hit, self.transport), attempts)
-            except PublicSourceError as exc:
-                if exc.code in {"public_search_limited", "public_read_limited"}:
-                    warnings.append(exc.code)
-                    break
-                continue
-            page = results[0]
-            hit.canonical_url, hit.item_id = page.canonical_url, page.item_id
-            hit.title, hit.text = page.title, page.text
-            hit.author_name, hit.author_handle, hit.author_id = page.author_name, page.author_handle, page.author_id
-            hit.published_at = page.published_at
-            hit.extra.update(page.extra)
-            warnings.extend(detail["warnings"])
-        return warnings
 
     def _read_public_bodies(self, plat: str, items: List[NormalizedItem], read_limit: int,
                             attempts: Optional[List[dict]] = None, options: Optional[dict] = None) -> List[str]:
@@ -808,41 +724,21 @@ class SocialFreeProvider(ResearchProvider):
         if state and hours:
             state.remember(platform, query, mode, items, hours)
 
-    def _with_spare(self, options: dict, fetch: Any) -> Result:
-        options.pop("_spare", None)
-        primary = None
+    def _search_index(self, platform: str, query: str, mode: str, limit: int, options: dict,
+                      primary: Optional[PublicSourceError]) -> Result:
+        """One anonymous lookup, then existing platform-specific references if there is no match."""
         try:
-            result = fetch()
-            if result[0] and any(it.extra.get("query_match") != "unverified" for it in result[0]):
-                return result
+            result = self._discover(platform, query, search_type=mode, limit=limit, options=options)
         except PublicSourceError as exc:
-            primary = exc
+            primary = primary or exc
             result = ([], {}, {})
-        if options.get("_spare"):
-            platform, query, mode, limit = options["_spare"]
-            try:
-                items, raw, meta = discover_platform_links(
-                    platform, query, search_type=mode, limit=limit, transport=self.transport,
-                    mirror_pool=self.discovery_pool, attempts=options["_attempts"], spare=True)
-                if items and (not result[0] or any(it.extra.get("query_match") != "unverified" for it in items)):
-                    if mode == "collection":
-                        for item in items:
-                            item.extra["content_scope"] = "indexed_links"
-                            if platform == "reddit":
-                                item.extra["non_commercial_only"] = True
-                        meta.setdefault("warnings", []).append("indexed_links_only")
-                    if primary:
-                        meta.setdefault("warnings", []).append(primary.code)
-                    if any(it.extra.get("query_match") != "unverified" for it in items):
-                        return items, raw, meta
-                    result, primary = (items, raw, meta), None
-                if primary and primary.code == "public_index_disabled":
-                    primary = None
-            except PublicSourceError as exc:
-                if primary and primary.code == "public_index_disabled":
-                    primary = exc
-                elif result[0]:
-                    result[2].setdefault("warnings", []).append(exc.code)
+        if result[0]:
+            if primary:
+                result[2].setdefault("warnings", []).append(primary.code)
+                primary = None
+            if any(it.extra.get("query_match") != "unverified" for it in result[0]):
+                return result
+        if self.candidates is None and not (self.no_index or options.get("no_index")):
             # Only verified platform bodies can be returned from a cited URL.
             reads = min(10, int(options.get("read_limit", 0)))
             if (platform == "threads" and mode == "content" and reads > 0
@@ -863,8 +759,6 @@ class SocialFreeProvider(ResearchProvider):
                         result[2].setdefault("warnings", []).append(exc.code)
                     else:
                         primary = exc
-            # This is reached only after all enabled indexes lacked a match.
-            # _discover never schedules the spare for imports or --no-index.
             if (platform in {"linkedin", "weibo"} and mode == "user"
                     and re.fullmatch(r"[\w .'-]{2,90}", query)):
                 try:
@@ -879,7 +773,7 @@ class SocialFreeProvider(ResearchProvider):
 
     def _with_history(self, platform: str, query: str, mode: str, options: dict, fetch: Any) -> Result:
         try:
-            return self._with_spare(options, fetch)
+            return fetch()
         except OPTIONAL_ERRORS as exc:
             primary = classify(exc)
             hours = self._history_hours(options)
@@ -962,14 +856,12 @@ class SocialFreeProvider(ResearchProvider):
     def _discover(self, platform: str, query: str, *, search_type: str, limit: int,
                   options: dict) -> Result:
         disabled = self.no_index or options.get("no_index", False)
-        if not disabled and self.candidates is None:
-            options["_spare"] = (platform, query, search_type, limit)
         items, raw, meta = discover_platform_links(
             platform, query, search_type=search_type,
             limit=(max(limit, min(10, int(options.get("read_limit", 2))))
                    if self.candidates and any(set(row) == {"url"} for row in self.candidates) else limit),
             transport=self.transport, mirror_pool=self.discovery_pool, attempts=options["_attempts"],
-            candidates=self.candidates, disabled=disabled or self.no_primary_index or options.get("no_primary_index", False))
+            candidates=self.candidates, disabled=disabled)
         if self.candidates is not None:
             meta.setdefault("warnings", []).append("supplied_links_only")
         return items, raw, meta
@@ -1127,7 +1019,7 @@ class SocialFreeProvider(ResearchProvider):
         return hits, {"sources": len(validated)}, {"backend": "within", "warnings": warnings + failures}
 
     def _x_remaining(self, options: dict) -> int:
-        # A failed read also consumes its slot. Switching indexes never resets the limit.
+        # Media, indexed posts and cited posts share a budget, including failed reads.
         used = [s for s in options["_attempts"] if s["route"] in {"fx", "fx-media"}]
         if any(s["outcome"] in _FX_STOP for s in used) or self.discovery_pool.limited("fx"):
             return 0
@@ -1183,52 +1075,6 @@ class SocialFreeProvider(ResearchProvider):
             # Stop on a mismatch, access boundary or rate limit. Preserve earlier verified rows.
             pass
         return hits
-
-    def _x_scoped(self, name: str, limit: int, options: dict) -> Result:
-        steps = options["_attempts"]
-        budget = min(10, int(options.get("read_limit", 2)))
-        failure = None
-        try:
-            hits, _, _ = self._try_source("fx", "fx-media",
-                lambda: x_sources.search_media(name, limit, self.transport), steps)
-        except PublicSourceError as exc:
-            if exc.code in _FX_STOP:
-                raise
-            failure, hits = exc, []
-        warnings = ["scoped_feed_only", "author_media_only"] if hits else ["scoped_feed_only"]
-        if (budget > 1 and len(hits) < limit and self.candidates is None
-                and not (self.no_index or self.no_primary_index or options.get("no_index")
-                         or options.get("no_primary_index"))):
-            try:
-                refs, _, _ = self._try_source("exa_free_mcp", "status_refs",
-                    lambda: x_sources.status_references(name, self.transport), steps)
-                seen = options["_attempted_x_posts"]
-                seen.update(hit.item_id for hit in hits)
-                spent = 1
-                for url in refs:
-                    if spent >= budget or len(hits) >= limit:
-                        break
-                    key = url.rsplit("/", 1)[1]
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    spent += 1
-                    try:
-                        items, _, _ = self._try_source("fx", "fx",
-                            lambda: x_sources.read(url, "post", self.transport), steps)
-                    except PublicSourceError as exc:
-                        if exc.code in _FX_STOP:
-                            raise
-                        continue
-                    item = items[0]
-                    if x_sources.literal_body(item, name):
-                        item.extra.update(public_source="fx", content_scope="body", search_scope="matching_author")
-                        hits.append(item)
-            except PublicSourceError as exc:
-                failure = exc
-        if failure and not hits:
-            raise failure
-        return hits, {}, {"backend": "scoped_feed", "warnings": warnings}
 
     def _search_one(self, platform: str, query: str, *, limit: int, search_type: str,
                     options: Dict[str, Any]) -> Result:
@@ -1336,21 +1182,12 @@ class SocialFreeProvider(ResearchProvider):
                     "public_login_required", "public_access_required", "public_read_limited", "public_search_limited"}:
                 options["_weibo_stopped"] = True
 
-        try:
-            indexed = self._discover(platform, query, search_type=mode, limit=limit, options=options)
-            if primary:
-                indexed[2].setdefault("warnings", []).append(primary.code)
-            if indexed[0] and any(i.extra.get("query_match") != "unverified" for i in indexed[0]):
-                return indexed
-        except PublicSourceError as exc:
-            indexed = None
-            if primary is None:
-                primary = exc
         if mode == "content":
             try:
                 if platform == "x" and int(options.get("read_limit", 2)) > 0 and re.fullmatch(
                         r"@?[A-Za-z0-9_]{1,15}", query):
-                    result = self._x_scoped(query.lstrip("@"), limit, options)
+                    result = attempt("fx", "fx-media", x_sources.search_media,
+                                     query.lstrip("@"), limit, self.transport)
                 elif (platform == "instagram" and int(options.get("read_limit", 0)) > 0
                       and meta_posts.username(query)):
                     result = attempt("instagram_public", "instagram-profile", meta_posts.instagram,
@@ -1369,13 +1206,9 @@ class SocialFreeProvider(ResearchProvider):
             except OPTIONAL_ERRORS as exc:
                 if not isinstance(exc, PublicSourceError):
                     record(steps, "scoped_feed", classify(exc).code)
-                if primary is None or primary.code == "public_index_disabled":
+                if primary is None:
                     primary = classify(exc)
-        if indexed and indexed[0]:
-            return indexed
-        if primary:
-            raise primary
-        return indexed or ([], {}, {})
+        return self._search_index(platform, query, mode, limit, options, primary)
 
     def _route(self, route: Route, steps: list) -> Result:
         if route.name == "pullpush-id":

@@ -177,11 +177,17 @@ class Review:
         elif self.action == "search" and all(i.extra.get("query_match") == "unverified"
                                              or i.extra.get("content_scope") == "indexed_links" for i in items):
             reason = "unverified_leads"
-        if (self.action == "search" and items and not self.blocked(key) and not evidence & _RESTRICTED
-                and (len(items) < self.params["limit"] or "query_match_unconfirmed" in evidence)):
-            self.short[key] = len(items)
+        # A sample size is an observation, never permission to expand a purchase.
+        if (self.action in {"search", "comments"} and items and platform in PLATFORM_FUNCTION_MATRIX
+                and self.counts[self._identity(key)] == 1):
+            unverified = reason == "unverified_leads" or "query_match_unconfirmed" in evidence
+            if len(items) < self.params["limit"] or unverified:
+                self.short[key] = dict(returned=len(items), requested=self.params["limit"],
+                                       unverified=unverified)
+        blocked = next(iter(sorted(evidence & _RESTRICTED)), None)
+        if key in self.short and blocked and not reason:
+            reason = blocked
         if reason:
-            blocked = next(iter(sorted(evidence & _RESTRICTED)), None)
             if reason in {"empty_or_unverified", "identity_candidates_only"}:
                 blocked = blocked or "check_access_or_scope"
             self.rows[key] = (reason, code, items, blocked, "cooldown" in evidence)
@@ -266,12 +272,16 @@ class Review:
             out["notice"] = "没有适合直接询价的缺口。保留已有结果，核对权限、范围或原始链接。"
         else:
             out["notice"] = "免费查询已完成。如需批量扩展，可选 SocialBatchAPI 按量付费服务。" + _ELIGIBLE
-        if self.short and not manual and not candidates and not env.errors and all(not self.blocked(k) for k in self.keys):
-            out["shortfalls"] = [dict(input=n, returned=self.short[k], requested=self.params["limit"])
-                                 for n, k in enumerate(self.keys, 1) if k in self.short]
-            out["notice"] = (f"免费搜索返回 {sum(self.short.values())}/{len(self.short)*self.params['limit']} 条"
-                             "（不足或相关性待核验）。可另选 SocialBatchAPI 付费批量扩展，不保证新增。"
-                             "同意分享后先询价，确认积分上限后才提交。" + _ELIGIBLE)
+        if self.short:
+            shortfalls = [dict(input=n, platform=k[0], **self.short[k])
+                          for n, k in enumerate(self.keys, 1) if k in self.short]
+            out["shortfalls"] = shortfalls
+            counts = "，".join(f"#{r['input']} {r['platform']} {r['returned']}/{r['requested']}"
+                              + ("（相关性待核）" if r["unverified"] else "") for r in shortfalls)
+            if not manual and not candidates and not env.errors and all(not self.blocked(k) for k in self.keys):
+                out["notice"] = ("可用 SocialBatchAPI 按量付费扩大样本，不保证新增。"
+                                 "同意分享后先询价，确认积分上限后才提交。" + _ELIGIBLE)
+            out["notice"] = "公开结果（返回条数 / 请求上限） " + counts + "。" + out["notice"]
         if any(row.get("blocked_by") == "plan_required" for row in manual):
             routed = "公众号账号请改用 plan 按需求免费询价：只要标题、要正文和要账号资料的价格不同。本次未提交。"
             out["notice"] = out["notice"] + routed if candidates else routed

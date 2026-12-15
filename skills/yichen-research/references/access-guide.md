@@ -4,12 +4,12 @@
 
 - 付费查询限公开作品、主页、评论、搜索及支持的字幕选项。星图、巨量算数和蒲公英后台不在范围内。用 matrix --live 和 pricing 查看状态与现价。
 - 本页离线生成，只列配置条件。需要 Python 3.9 或更新版本。公开层默认无需账号或 API 密钥。使用 --tier free 限定公开来源。搜索词可能发给第三方索引，请勿输入私密内容。
-- 加 --explain 查看 attempts 中各条路径的结果。index_a 为 Exa，index_b 为 You.com，anonymous_index 为免密钥 AnySearch。用 --no-primary-index 跳过前两家，用 --no-index 停用三家、Wikidata 和 Hacker News 的 Algolia 搜索。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。只想在已知来源里匹配时可用 --within，私密资料请用本地层。
+- 加 --explain 查看 attempts 中各条路径的结果。anonymous_index 为免密钥直连的 AnySearch，只用于公开检索词。用 --no-index 停用 AnySearch、Wikidata 和 Hacker News 的 Algolia 搜索。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。只想在已知来源里匹配时可用 --within，私密资料请用本地层。
 - 公开搜索或微博、Reddit 合集可加 --plan 离线生成站点检索式。用可靠公开来源填好 input.results 后，将 input 对象交给 --candidates 文件名。导入不会重复检索。用 --read-limit 0 可关闭搜索的可选补读。仅在明确需要故障时的历史链接时启用 --cache-hours 1 到 168。
 - X、Instagram、Facebook、Threads 的内容检索和微博、LinkedIn 的用户检索支持只填 url 的候选。有补读预算且核对成功后才保留。对同样六类检索，若已开启链接历史，可加 --recheck-cache 在检索故障时重新核对原链接。历史记录默认关闭。回读会访问公开来源，不更新历史时间。historical_link 只算线索，rechecked_public_links 只代表本次读到的样本。
 - 备用来源在免费层内使用。加 --free-source 来源名 可单独查一条路径。交叉核对时可能访问多个服务。缺少参数、来源不适用或限流时不会自动换成付费来源。外部服务可能收到公开链接、编号或搜索词。匿名服务有额度限制，源站拒绝、限额或时效检查未通过时会报告失败。不要提交私密或带授权信息的链接。
 - ApiZero 匿名额度较小，按各工具公开说明使用。某个域名触发限流后，同域其他操作也可能进入冷却。用 --explain 检查 attempts 和 retry_after_seconds。公众号正文、转存、抖音作者与部分热榜可能共用该域名。
-- 普通搜索可向 Exa 提交公开关键词和不带参数的知乎专栏、小红书笔记、抖音图文链接。标记 exa-page 的第三方文本需按原链接复核。关闭此路径可用 --no-primary-index，关闭外部索引可用 --no-index。--read-limit 0 跳过补读。只给指定候选或限定范围时不额外启动这条路径。
+- 搜索摘要只能作为线索。未能读到原文时，说明实际取得的是链接、标题还是摘要。
 - 浏览器补读须已安装可用的 ego-flow。仅在允许使用其浏览器上下文时用 --browser-read 或 --free-source ego，默认不调用。只读指定站点的可见元素，登录提示或验证页不算正文。可选的 yt-dlp 操作跳过下载，不从浏览器导入登录状态。
 - 用 yichen-research doctor 检查本机配置。用 yichen-research --tier free doctor --live 抽测公开层。每个平台只抽一项，失败、部分返回或只有索引时退出码为 2。官方联网体检用 yichen-research --tier official doctor --live，可能消耗配额。
 - 通过密钥管理器将下列变量注入运行进程，确认工具可在 PATH 中执行，再用 doctor 看缺项。请勿把令牌写进命令、报告或仓库。只在具备相应权限和额度时执行官方示例。没有官方配置小节的平台，当前版本只提供下列公开入口或另行配置的本地、付费能力。
@@ -119,7 +119,7 @@ yichen-research --tier official search --query 'zhihu:人工智能' --limit 2
 
 - **公开入口**　热榜
 - **受限入口**　单条详情、预览、搜索、主页
-- **补充来源**　profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。明确允许浏览器时，可加 --browser-read 在接口不可用时核对同一主页的可见名称与计数。douyin-player 核对作品编号后返回标题和可用的播放器尺寸。关键词搜索可补同词图文，图文和视频单独列出。授权浏览器后可用 posts https://www.douyin.com/video/作品编号 --browser-read 核对已加载的视频、时长和尺寸。已装 Swift 开发工具的 macOS 还会用系统 Vision 在内存中识别可见帧的局部文字。video_frame_text 是多帧重复的取样，可能有错字，未达到门槛时仅保留可核实的参数或标题。不要作为字幕或完整转写引用。获授权后，在 posts 或 preview 里同时加 --browser-read --include-transcript，可逐条尝试连续播放 3 至 60 秒的中文公开视频。每条都需要播放时间和本机识别时间。原说明仍单独保留。Apple 芯片 Mac 需 ego-flow、ego-browser、ffmpeg，本机 ~/.local/share/yichen-research/local-whisper/ 下需 env/bin/python（装有 mlx-whisper）及 whisper-large-v3-turbo/（含 config.json、weights.safetensors）。可链接到可信的外接盘目录。不会自动下载模型。video_local_asr 是本地机器稿，有听错或漏词的可能。缺配置或受限时不调用云端转写。综合榜可选 uapi、xxapi。--board music-archive 仅为历史音乐样本，不提供当前排名。
+- **补充来源**　profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。明确允许浏览器时，可加 --browser-read 在接口不可用时核对同一主页的可见名称与计数。douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。授权浏览器后可用 posts https://www.douyin.com/video/作品编号 --browser-read 核对已加载的视频、时长和尺寸。已装 Swift 开发工具的 macOS 还会用系统 Vision 在内存中识别可见帧的局部文字。video_frame_text 是多帧重复的取样，可能有错字，未达到门槛时仅保留可核实的参数或标题。不要作为字幕或完整转写引用。获授权后，在 posts 或 preview 里同时加 --browser-read --include-transcript，可逐条尝试连续播放 3 至 60 秒的中文公开视频。每条都需要播放时间和本机识别时间。原说明仍单独保留。Apple 芯片 Mac 需 ego-flow、ego-browser、ffmpeg，本机 ~/.local/share/yichen-research/local-whisper/ 下需 env/bin/python（装有 mlx-whisper）及 whisper-large-v3-turbo/（含 config.json、weights.safetensors）。可链接到可信的外接盘目录。不会自动下载模型。video_local_asr 是本地机器稿，有听错或漏词的可能。缺配置或受限时不调用云端转写。综合榜可选 uapi、xxapi。--board music-archive 仅为历史音乐样本，不提供当前排名。
 
 ```sh
 yichen-research --tier free hot douyin --board all --limit 3

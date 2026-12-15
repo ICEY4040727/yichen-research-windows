@@ -2,7 +2,7 @@
 
 [中文文档](README.zh-CN.md) · [Skill guide](skills/yichen-research/SKILL.md) · [Output fields](skills/yichen-research/references/agent-data-spec.md)
 
-Research public content across 16 platforms. Ask your agent to analyze TikTok comments in bulk, compare Xiaohongshu posts or review WeChat articles. Installation and local analysis are free. For paid data from SocialBatchAPI, review a quote and approve a budget before starting a job.
+Research public content across 16 platforms. Look up posts, profiles, comments, search results and trends. Installation and local analysis are free. For paid data from SocialBatchAPI, review a quote and approve a budget before starting a job.
 
 ## Install the Skill
 
@@ -50,19 +50,19 @@ All three support search, posts, first-page comments and profiles. Reddit also s
 
 ## Free results and optional supplements
 
-The 0.8.1 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.9.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
 ```
 
-The CLI adds `follow_up` only on request. Review happens locally. Share the missing public inputs for a free quote only with permission. Execution requires a separate approved credit ceiling, even for trial credits. Use `merge-gaps` to combine settled results offline. See the [workflow and billing rules](skills/yichen-research/references/agent-data-spec.md#gap-review).
+The CLI adds `follow_up` only on request. Review reports shortfalls alongside restrictions for each input. A low count alone never selects a paid target. Share the missing public inputs for a free quote only with permission. Execution requires a separate approved credit ceiling, even for trial credits. With the same key and local state, confirmations issued before delivery for identical paid targets and options reuse that batch even if the initial lists differ. Use `merge-gaps` to combine settled results offline. See the [workflow and billing rules](skills/yichen-research/references/agent-data-spec.md#gap-review).
 
 ## Plan a batch
 
-Plan natural language requests first, after sharing approval. Use `quote --action profile --target wechat_mp:gh_example --intent "titles only"` for a free plan. Paid raw profiles require an explicit scope such as `--no-posts`, `--with-posts` (account and posts), or `--history-only` (WeChat directory). Never bypass a stopped plan with a paid fallback.
+Plan natural language requests first, after sharing approval. Use `plan` for a free estimate. Paid raw profiles require an explicit scope such as `--no-posts`, `--with-posts` (account and posts), or `--history-only` (WeChat directory). Never bypass a stopped plan with a paid fallback.
 
-Deliver free results first. With permission to share the public task, use `yichen-research plan --target wechat_mp:gh_example --intent "fetch articles" --limit 20` for a keyless estimate. For `needs_choice`, compare outputs and prices once, then repeat with `--choice titles` or `--choice content`. Directory requests cover up to 30 articles. Use `--fresh` for new data and `--fit-budget` only if reduced coverage is acceptable.
+Deliver free results first. With permission to share the public task, request a keyless estimate for the specified targets and scope. For `needs_choice`, compare outputs and prices once, then repeat with the selected option. Use `--fresh` for new data and `--fit-budget` only if reduced coverage is acceptable.
 
 Only after a ready estimate and separate spending approval, replace `plan` with `--tier sba run-plan`, keep all inputs and append `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`. Use a unique request ID per task and reuse it for retries. Read actual charges with `yichen-research plan-status "$RUN_ID"`. Total savings already include reuse.
 
@@ -77,22 +77,6 @@ python3 -IB scripts/test_offline.py
 python3 -IB scripts/package_skill.py work/build-1/yichen-research
 python3 -IB work/build-1/yichen-research/scripts/run.py --version
 ```
-
-## Batch research recipes
-
-SocialBatchAPI is an optional REST data service for yichen-research. The [TikTok comments recipe](skills/yichen-research/recipes/tiktok-comments.md) uses general commands, so the same steps work for post links on the other platforms. Read a free sample, get a free estimate before any batch, then analyze the details offline.
-
-```sh
-yichen-research --tier free comments "https://www.tiktok.com/@creator/video/7106594312292453670" --limit 20
-yichen-research plan --target "https://www.tiktok.com/@creator/video/7106594312292453670" --intent "20 popular comments per video"
-yichen-research analyze-comments comments.items.csv --evidence-csv evidence.csv
-```
-
-`plan` only estimates and creates no order. `run-plan` executes after the user approves the scope and a credit ceiling, which the service checks. The user can instead submit in the console and export the detailed CSV.
-
-`analyze-comments` needs no key or network access. It reads detailed comment exports from all 16 platforms and saved `plan-status` results. Never merge rows on blank `comment_id` values. A unique `reference` suffices for anonymous evidence. Otherwise use the source file and row or the post URL, date and full text to deduplicate. It returns sample counts, gaps, citations and an AI prompt. It calls no model.
-
-Other bilingual recipes cover [agency reports](skills/yichen-research/recipes/agency-weekly.md), [Xiaohongshu notes](skills/yichen-research/recipes/xiaohongshu.md), [creator shortlists](skills/yichen-research/recipes/creator-review.md) and [brand feedback](skills/yichen-research/recipes/brand-feedback.md).
 
 ## Check access
 
@@ -149,7 +133,7 @@ Use `--free-source NAME` to test one route. A route can require multiple calls t
 
 ### What automatic recovery can return
 
-An ordinary search may send public keywords and parameter-free Zhihu article, RedNote or Douyin note URLs to Exa. Check the URL and text of each `exa-page` result. With at least two reads, Douyin keyword searches can find a separate matching note. A direct video lookup keeps its original target. Use `--read-limit 0` to skip enrichment or `--no-primary-index` to disable this index route.
+Distinguish search summaries from independently verified text. A direct video lookup keeps its original target. Use `--read-limit 0` to skip enrichment.
 
 X may use a matching account's media feed and public status IDs, checking the author and post text. That sample covers one account. LinkedIn can verify the name and Person URL on a profile. Disambiguate namesakes with an independent source. When Facebook reports a positive total with no visible comments, `public_comment_count_only` preserves the gap. Use `--explain` to inspect `reported_total`. The reader reports `public_comments_empty` only for an explicitly empty public list on the requested story.
 
@@ -177,13 +161,13 @@ On Apple silicon, install ego-flow, ego-browser and ffmpeg. Provision a trusted,
 Use `--tier free --explain` for route outcomes, counts and remaining cooldowns. The CLI can fall back to Reddit feeds, verified Weibo photo posts, matching Kuaishou captions and exact TikTok hashtags. Check each item's scope. Related trends, suggestions and embedded Channels cards are leads and do not contribute to the result count.
 
 ```sh
-yichen-research --tier free search --query 'tiktok:OpenAI' --no-primary-index --explain
+yichen-research --tier free search --query 'tiktok:OpenAI' --explain
 yichen-research --tier free collection reddit:r/MachineLearning --no-index --explain
 yichen-research --tier free search --query 'youtube:calculus' --within profile:youtube:@3blue1brown
 yichen-research --tier free search --query 'reddit:machine learning' --plan
 ```
 
-- `--no-primary-index` skips Exa and You.com, retaining [keyless AnySearch](https://www.anysearch.com/docs/usage-and-rate-limits) as a reserve. The CLI never sends an account key to the reserve. HTTP 402 pauses it until reset. `--no-index` disables all three indexes, Wikidata and Algolia's Hacker News search. It also blocks both AIHOT options. Public platform endpoints and RSS readers may still receive the query.
+- General web discovery calls [keyless AnySearch](https://www.anysearch.com/docs/usage-and-rate-limits) directly. The CLI never sends an account key to this endpoint. HTTP 402 pauses it until reset. `--no-index` disables AnySearch, Wikidata and Algolia's Hacker News search. It also blocks both AIHOT options. Public platform endpoints and RSS readers may still receive the query.
 - Use up to three `--within` targets to match locally against public posts, profiles or collections. For Channels, use `--within article:URL` to check embedded cards. For a host search, fill the plan's `input.results` and supply the `input` object to `--candidates FILE` or `--candidates -`. Use `--read-limit 0` for offline imports. See the [schema and privacy rules](skills/yichen-research/references/agent-data-spec.md#public-recovery).
 - LinkedIn defaults to jobs. For public posts and articles use `yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --read-limit 1 --explain`. Keep the same mode for plans and imports. Location filters apply to jobs only.
 - Bilibili and YouTube candidate reads check the returned video ID. A `video_description` is the public description. Use a direct post read with `--include-transcript` for available captions. X reposts that resolve to the original keep the repost in `source_post_url` and attribute metrics to the original.

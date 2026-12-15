@@ -245,7 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
         group.add_argument("--no-index", "--no-public-index", action="store_true", default=argparse.SUPPRESS,
                            help="Free tier only. Disable all built-in public indexes")
         group.add_argument("--no-primary-index", action="store_true", default=argparse.SUPPRESS,
-                           help="Free tier only. Disable the two primary indexes, keeping the anonymous fallback")
+                           help=argparse.SUPPRESS)
         group.add_argument("--browser-read", action="store_true", default=argparse.SUPPRESS,
                            help="Opt into ego-flow for visible text on supported public posts and Zhihu or Douyin profiles in the free tier")
         group.add_argument("--allow-monid", action="store_true", default=argparse.SUPPRESS,

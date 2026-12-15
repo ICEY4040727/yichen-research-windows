@@ -939,37 +939,30 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
         self.assertTrue(is_deep_platform_content_url("https://zhuanlan.zhihu.com/p/123456", "zhihu"))
         self.assertTrue(is_deep_platform_content_url("https://mp.weixin.qq.com/s/AbCdEf123", "wechat"))
 
-    def test_keyless_discovery_exa_and_you_307_failover_and_hot_fallbacks(self) -> None:
+    def test_keyless_discovery_direct_api_and_hot_fallbacks(self) -> None:
         pool = MirrorHealthPool(cooldown_sec=60.0)
 
         def handler(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], follow: bool) -> HttpResponse:
-            if "mcp.exa.ai/mcp" in url:
-                # Fail Exa on first call when searching wechat to test seamless failover to You.com (with 307 relative redirect!)
-                payload_txt = body.decode("utf-8") if body else ""
-                if "mp.weixin.qq.com" in payload_txt:
-                    return _text_resp("overloaded", status=503)
-                sse = (
-                    'event: message\n'
-                    'data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":'
-                    '"Title: 东京五天四晚攻略\\nURL: https://www.rednote.com/discovery/item/67890abc\\nPublished: 2026-11-01\\nAuthor: 旅人\\nHighlights:\\n超详细路线\\n---\\n'
-                    'Title: 登录页噪音\\nURL: https://www.xiaohongshu.com/login\\nHighlights:\\nskip"}]}}\n'
-                )
-                return _text_resp(sse)
-            if url == "https://api.you.com/mcp/free":
-                return _text_resp("", status=307, headers={"location": "/mcp/free-v2"})
-            if url == "https://api.you.com/mcp/free-v2":
-                inner = json.dumps(
-                    {
-                        "results": {
-                            "web": [
-                                {"url": "https://mp.weixin.qq.com/s/WxDeepArticle1", "title": "大模型Agent架构深析", "snippets": ["第一性原理拆解"]},
-                                {"url": "https://www.tianyancha.com/noise", "title": "无关域名", "snippets": ["noise"]},
-                            ]
-                        }
-                    }
-                )
-                sse = f'data: {json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": inner}]}})}\n'
-                return _text_resp(sse)
+            if url == "https://api.anysearch.com/v1/search":
+                self.assertEqual(method, "POST")
+                self.assertFalse(follow)
+                query = json.loads(body)["query"]
+                if "mp.weixin.qq.com" in query:
+                    self.assertIn("Agent架构", query)
+                    rows = [
+                        {"url": "https://mp.weixin.qq.com/s/WxDeepArticle1", "title": "大模型Agent架构深析",
+                         "snippet": "第一性原理拆解"},
+                        {"url": "https://www.tianyancha.com/noise", "title": "无关域名", "snippet": "noise"},
+                    ]
+                else:
+                    self.assertIn("rednote.com/discovery/item", query)
+                    self.assertIn("东京攻略", query)
+                    rows = [
+                        {"url": "https://www.rednote.com/discovery/item/67890abc?utm_source=feed",
+                         "title": "东京五天四晚攻略", "published_at": "2026-11-01", "snippet": "超详细路线"},
+                        {"url": "https://www.xiaohongshu.com/login", "title": "登录页噪音", "snippet": "skip"},
+                    ]
+                return _json_resp({"code": 0, "data": {"results": rows}})
             if url == "https://mp.weixin.qq.com/s/WxDeepArticle1":
                 return _text_resp('<div id="js_content">Article content</div><script></script>')
             # Hot fallbacks
@@ -991,6 +984,8 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
         items_xhs, _, meta_xhs = discover_platform_links("xiaohongshu", "东京攻略", limit=5, transport=tr, mirror_pool=pool)
         self.assertEqual(len(items_xhs), 1)
         self.assertEqual(items_xhs[0].canonical_url, "https://www.rednote.com/discovery/item/67890abc")
+        self.assertEqual(items_xhs[0].text, "超详细路线")
+        self.assertEqual(items_xhs[0].extra["content_scope"], "snippet")
         self.assertEqual(meta_xhs["backend"], "public_discovery")
         self.assertNotIn("discovery_engine", items_xhs[0].extra)
         self.assertNotIn("scoped_query", items_xhs[0].extra)
@@ -1004,6 +999,9 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
         self.assertIn("query_match_unconfirmed", wx_srch.coverage["warnings"])
         self.assertEqual(wx_srch.items[0].canonical_url, "https://mp.weixin.qq.com/s/WxDeepArticle1")
         self.assertEqual(wx_srch.items[0].text, "Article content")
+        self.assertEqual([call["url"] for call in tr.calls], [
+            "https://api.anysearch.com/v1/search", "https://qnmlgb.tech/", "https://tophub.today/n/WnBe01o371",
+            "https://api.anysearch.com/v1/search", "https://mp.weixin.qq.com/s/WxDeepArticle1"])
 
         dy_hot = fetch_hot("douyin", limit=3, transport=tr)
         self.assertEqual(dy_hot.items[0].title, "抖音热榜镜像兜底")
@@ -1255,7 +1253,7 @@ class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
             transport=_RouteTransport(handler),
         )
         self.assertTrue(off.configured_channels()["reddit_official_oauth"])
-        self.assertEqual(off.search(["reddit:MCP agent"]).items[0].title, "Official Reddit Hit")
+        self.assertEqual(off.search(["reddit:search agent"]).items[0].title, "Official Reddit Hit")
         self.assertEqual(off.fetch("hot", ["reddit"]).items[0].title, "Popular #1")
         self.assertEqual(len(off.fetch("profile", ["reddit:u/spez"]).items), 2)
         self.assertEqual(off.fetch("comments", ["https://www.reddit.com/r/LocalLLaMA/comments/rs1/hit/"]).items[0].text, "OAuth comment")
@@ -1271,7 +1269,7 @@ class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
         self.assertTrue(doc["ok"])
         self.assertEqual(doc["free_tier"]["platforms"], 16)
         self.assertEqual(doc["official_keys"]["total"], 6)
-        for private_leak in ("xreach", "wewe", "yuanbao", "/Users/", "exa_free_mcp", "mirror_cooldowns"):
+        for private_leak in ("xreach", "wewe", "yuanbao", "/Users/", "mcp", "anysearch_anonymous", "mirror_cooldowns"):
             self.assertNotIn(private_leak, raw_doc)
 
         buf_m = io.StringIO()
@@ -1308,7 +1306,7 @@ class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
         self.assertTrue(loc_pub.can_handle("x", "search", require_auto=False))
 
         # 2. Personal full-power mode (auto_enabled=True): auto-routes xreach, WeWe-RSS, and SPH 1080p,
-        #    and falls back to Tier-1 Nitter/Exa cleanly if xreach fails!
+        #    and falls back to Tier-1 Nitter cleanly if xreach fails!
         loc_personal = SocialLocalExtProvider(
             auto_enabled=True,
             xreach_bin="/mock/xreach",

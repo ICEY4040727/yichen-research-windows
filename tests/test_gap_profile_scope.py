@@ -195,6 +195,27 @@ class ProfileSupplementScope(unittest.TestCase):
                                                     "--fill-gaps", code, "--max-credits", "60"]))
         self.assertFalse(self.calls)
 
+    def test_a_post_supplement_refuses_an_option_that_selects_another_product(self):
+        """The review knows nothing of --products. Dropped without a word, the default content would be quoted and bought."""
+        from yichen_research import gap_quote
+        from yichen_research.providers.social_sba.adapter import SocialBatchProvider
+        parse = cli.build_parser().parse_args
+        command = ["posts", "https://mp.weixin.qq.com/s/WxExample"]
+        plan = Review(parse(command)).selector([1])
+        code = ".".join([plan, "1800000000", "0" * 32, "1" * 32, digest([plan, 1800000000, "0" * 32, "1" * 32])])
+        for extra in (["--products", "metrics"], ["--products", "content,metrics,comments"]):
+            with self.subTest(extra=extra), patch("time.time", return_value=1800000000):
+                quote = ["--tier", "sba", *command, *extra, "--quote-gaps", plan]
+                fill = ["--tier", "sba", *command, *extra, "--fill-gaps", code, "--max-credits", "275"]
+                self.assertNotIn("confirmation", self.run_cli(quote))
+                self.assertNotIn("items", self.run_cli(fill))
+                # A caller that skips the command line checks gets the same refusal.
+                with self.assertRaises(ValueError):
+                    gap_quote.quote_gaps(parse(quote))
+                with self.assertRaises(ValueError):
+                    gap_quote.fill_gaps(parse(fill), SocialBatchProvider())
+        self.assertFalse(self.calls)
+
     def test_an_untrusted_ambient_endpoint_is_never_used(self):
         plan = self.review("--no-posts")["plan"]
         with patch.dict(os.environ, {"SOCIALBATCH_BASE_URL": "https://untrusted.test"}), \
@@ -331,6 +352,11 @@ class ProfileSupplementScope(unittest.TestCase):
         with sqlite3.connect(os.path.join(os.environ["YICHEN_RESEARCH_STATE_DIR"], "paid-batches.sqlite3")) as db:
             return db.execute(sql, values).fetchall()
 
+    def claims(self, batch="sample"):
+        """The requests a batch is on record for, and the rows that takes: each is written under two names, like an order."""
+        return self.journal("SELECT count(CASE WHEN fingerprint NOT LIKE 'quoted:%' THEN 1 END), count(*) "
+                            "FROM purchases WHERE batch=?", batch)[0]
+
     def test_an_approval_issued_after_the_delivery_is_a_new_purchase(self):
         """Fresh data is a new decision. Only an approval that predates the delivery is served by it."""
         with patch("time.time", return_value=1800000000):
@@ -350,6 +376,52 @@ class ProfileSupplementScope(unittest.TestCase):
         # While the new purchase is under way every approval of that request reads it, not the older batch.
         self.assertEqual([again["batch_id"], stale["batch_id"]], ["sample2", "sample2"])
         self.assertEqual(self.calls.count("/v1/profiles"), 2)
+
+    def test_an_approval_that_read_a_batch_can_read_it_again_after_it_expired(self):
+        with patch("time.time", return_value=1800000000):
+            both, earlier, later = self.two_approvals()
+            self.assertEqual(self.fill(both, earlier)["status"], "queued")
+            self.assertEqual(self.fill(both, later)["batch_id"], "sample1")     # read with every row checked
+        with patch("time.time", return_value=1800000000 + 1000):               # both quotes are long expired
+            for code in (later, earlier):
+                again = self.fill(both, code)
+                self.assertEqual((again["batch_id"], again["billing"]["new_charged_credits"]), ("sample1", 0))
+            # Reading binds no plan. And an expired quote that nothing serves still buys nothing.
+            self.assertEqual(self.journal("SELECT count(*) FROM gap_alias"), [(0,)])
+            unserved = self.run_cli([*BASE, "--no-posts", "--fill-gaps", self.approve("--no-posts"), "--max-credits", "25"])
+            late = self.approve("--with-posts", "--limit", "5")
+        with patch("time.time", return_value=1800000000 + 2000):
+            expired = self.run_cli([*BASE, "--with-posts", "--limit", "5", "--fill-gaps", late, "--max-credits", "60"])
+        self.assertEqual((unserved["batch_id"], expired.get("code"), len(self.orders)), ("sample2", "quote_expired", 2))
+        self.assertEqual(self.journal("SELECT count(*) FROM pending WHERE batch_id IS NULL"), [(0,)])
+
+    def test_an_expired_approval_buys_nothing_when_the_purchase_it_counted_on_is_gone(self):
+        """The look at the journal before the order is only a hint. The estimate checks the time again."""
+        from yichen_research.providers.social_sba.receipts import ReceiptStore
+        with patch("time.time", return_value=1800000000):
+            late = self.approve("--with-posts")
+        # Another process dropped the purchase between the look and the reservation.
+        with patch("time.time", return_value=1800000000 + 1000), patch.object(ReceiptStore, "serving", return_value=True):
+            expired = self.fill([*BASE, "--with-posts"], late)
+        self.assertEqual((expired.get("code"), len(self.orders)), ("quote_expired", 0))
+        self.assertEqual(self.journal("SELECT (SELECT count(*) FROM pending), (SELECT count(*) FROM purchases)"), [(0, 0)])
+
+    def test_the_same_targets_in_another_order_are_the_same_purchase(self):
+        """Two reviews list the same two accounts differently. It is one purchase, and other options still make another."""
+        with patch.object(SocialFreeProvider, "_fetch_one", side_effect=timeout):
+            def approval(*accounts, extra=()):
+                command = ["profiles", *accounts, "--with-posts", "--no-wait", *extra]
+                plan = self.run_cli(["--tier", "free", *command, "--review-gaps"])["follow_up"]["plan"]
+                return command, self.run_cli([*command, "--quote-gaps", plan])["confirmation"]
+            forward = approval(TARGET, "youtube:@other")
+            backward = approval("youtube:@other", TARGET)
+            fewer = approval("youtube:@other", TARGET, extra=("--limit", "5"))
+        ask = lambda pair: self.run_cli([*pair[0], "--fill-gaps", pair[1], "--max-credits", "120"])
+        self.assertEqual((ask(forward)["batch_id"], len(self.orders)), ("sample1", 1))
+        self.run_cli(["batch", "sample1", "--wait"])
+        again = ask(backward)
+        self.assertEqual((again["batch_id"], again["billing"]["new_charged_credits"], len(self.orders)), ("sample1", 0, 1))
+        self.assertEqual((ask(fewer)["batch_id"], len(self.orders)), ("sample2", 2))
 
     def test_only_the_same_request_is_read_back(self):
         """Another scope, another number of posts or another account is another purchase."""
@@ -373,7 +445,7 @@ class ProfileSupplementScope(unittest.TestCase):
         self.assertEqual((refused.get("batch_id"), self.calls.count("/v1/profiles")), (None, 0))
         self.assertEqual(self.journal("SELECT count(*) FROM purchases"), [(0,)])
         self.assertEqual(self.fill(both, later)["batch_id"], "sample1")
-        self.assertEqual(self.journal("SELECT batch, delivered IS NULL FROM purchases"), [("sample1", 1)])
+        self.assertEqual(self.journal("SELECT DISTINCT batch, delivered IS NULL FROM purchases"), [("sample1", 1)])
         # The purchase is recorded under the request itself, the identity its pending receipt carries without a key.
         self.assertEqual(self.journal("SELECT count(*) FROM purchases p JOIN pending q ON p.fingerprint=q.fingerprint "
                                       "AND p.operation=q.operation"), [(1,)])
@@ -403,11 +475,11 @@ class ProfileSupplementScope(unittest.TestCase):
             self.run_cli(["batch", "sample1", "--wait"])
         with patch("time.time", return_value=1800000500):
             self.run_cli(["batch", "sample1", "--wait"])                # a second look is not a second delivery
-        self.assertEqual(self.journal("SELECT batch, delivered FROM purchases"), [("sample1", 1800000100.0)])
+        self.assertEqual(self.journal("SELECT DISTINCT batch, delivered FROM purchases"), [("sample1", 1800000100.0)])
         # Kept far longer than the service keeps a key, so a forgotten delivery can never bring an old order back.
         with patch("time.time", return_value=1800000100 + 29 * 86400):
             self.run_cli(["batch", "sample1", "--wait"])
-        self.assertEqual(self.journal("SELECT count(*) FROM purchases"), [(1,)])
+        self.assertEqual(self.journal("SELECT count(DISTINCT batch) FROM purchases"), [(1,)])
         with patch("time.time", return_value=1800000100 + 30 * 86400 + 1):
             self.run_cli(["batch", "sample1", "--wait"])
         self.assertEqual(self.journal("SELECT count(*) FROM purchases"), [(0,)])
@@ -552,7 +624,7 @@ class ProfileSupplementScope(unittest.TestCase):
             second = self.fill([*BASE, "--with-posts"], self.approve("--with-posts"))
         self.assertEqual((second["batch_id"], second["status"], self.calls.count("/v1/profiles")), ("sample2", "queued", 2))
         self.assertEqual(self.journal("SELECT batch_id, count(*) FROM pending GROUP BY batch_id"), [("sample2", 2)])
-        self.assertEqual(self.journal("SELECT delivered FROM purchases WHERE batch='sample2'"), [(None,)])
+        self.assertEqual(self.journal("SELECT DISTINCT delivered FROM purchases WHERE batch='sample2'"), [(None,)])
         with patch("time.time", return_value=1800000300):
             third = self.run_cli([*both, "--quote-gaps", later.rsplit(".", 4)[0]])["confirmation"]
             result = self.fill(both, third)
@@ -768,11 +840,11 @@ class ProfileSupplementScope(unittest.TestCase):
         for command, code in ((wrong[0], wrong[1]), (both, earlier)):
             self.assertEqual(self.run_cli([*command, "--fill-gaps", code, "--max-credits", "60", "--recover-batch", "sample"])["status"],
                              "queued")
-        self.assertEqual(self.journal("SELECT count(*) FROM purchases WHERE batch='sample'"), [(2,)])
+        self.assertEqual(self.claims(), (2, 4))
         self.settled = True                                             # its rows are the fixture account's
         mismatch = self.fill(wrong[0], wrong[2])
         self.assertEqual([e["code"] for e in mismatch["errors"]], ["supplement_target_mismatch"])
-        self.assertEqual(self.journal("SELECT count(*) FROM purchases WHERE batch='sample'"), [(1,)])
+        self.assertEqual(self.claims(), (1, 2))                         # both names of the wrong claim are gone
         self.assertEqual((self.fill(both, later)["batch_id"], len(self.orders)), ("sample", 0))
 
     def test_a_delivered_batch_stays_on_record_when_it_cannot_be_read_again(self):
@@ -782,7 +854,8 @@ class ProfileSupplementScope(unittest.TestCase):
         self.assertEqual(self.run_cli(named)["count"], 1)
         self.gone = True
         self.assertEqual([e["code"] for e in self.run_cli(named)["errors"]], ["batch_unavailable"])
-        self.assertEqual(self.journal("SELECT batch, delivered IS NOT NULL FROM purchases"), [("sample", 1)])
+        self.assertEqual(self.journal("SELECT DISTINCT batch, delivered IS NOT NULL FROM purchases"), [("sample", 1)])
+        self.assertEqual(self.claims(), (1, 2))
         unread = self.fill(both, later)
         self.assertEqual(([e["code"] for e in unread["errors"]], len(self.orders)), (["batch_unavailable"], 0))
         self.gone = False
@@ -816,7 +889,7 @@ class ProfileSupplementScope(unittest.TestCase):
                         [*both, "--fill-gaps", earlier, "--max-credits", "60", "--recover-batch", "sample"]):
             incomplete = self.run_cli(command)
             self.assertNotIn("supplement_target_mismatch", [e["code"] for e in incomplete["errors"]])
-            self.assertEqual((incomplete["count"], self.journal("SELECT count(*) FROM purchases WHERE batch='sample'")), (0, [(1,)]))
+            self.assertEqual((incomplete["count"], self.claims()), (0, (1, 2)))
         self.cut, self.settled = False, True
         self.run_cli(["batch", "sample", "--wait"])
         self.assertEqual((self.fill(both, later)["batch_id"], len(self.orders)), ("sample", 0))
@@ -841,7 +914,7 @@ class ProfileSupplementScope(unittest.TestCase):
         for attempt in range(2):
             wrong = self.fill(both, later)
             self.assertEqual(([e["code"] for e in wrong["errors"]], len(self.orders)), (["supplement_target_mismatch"], 1), attempt)
-        self.assertEqual(self.journal("SELECT batch FROM purchases"), [("sample1",)])
+        self.assertEqual(self.journal("SELECT DISTINCT batch FROM purchases"), [("sample1",)])
 
     def test_an_order_under_way_is_never_forgotten_when_its_rows_look_wrong(self):
         """Bought here under the caller's own key and not delivered yet. Rows that look wrong do not free the request."""
