@@ -293,6 +293,22 @@ PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
     ),
 }
 
+# Product availability is derived from transport actions, never from free sources.
+PAID_PRODUCTS = {
+    "trending": None, "search_posts": "search", "search_accounts": None,
+    "profile": "profile", "account_posts": "profile", "post": "post", "comments": "comments",
+    "collection": None, "transcript": "post",
+}
+
+
+def _product_states(actions, paused=()):
+    return {
+        key: ("unavailable" if not route else "unknown" if actions is None else
+              "paused" if route in paused else "available" if route in actions else "unknown")
+        for key, route in PAID_PRODUCTS.items()
+    }
+
+
 # Clean public capability matrix per platform for `yichen-research matrix` (zero internal notes).
 PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, Any]] = {
     plat: {
@@ -301,6 +317,7 @@ PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, Any]] = {
         "limited": list(cov.tier1_limited),
         "free": list(dict.fromkeys(cov.tier1_native + cov.tier1_limited)),
         "official": list(cov.tier2_official),
+        "paid_products": _product_states(PAID_PRODUCTS.values() if cov.tier3_sba_live else None),
         "paid": ["post", "profile", "comments", "search"] if cov.tier3_sba_live else [],
     }
     for plat, cov in PLATFORM_TIER_COVERAGE.items()
@@ -316,13 +333,14 @@ def paid_availability(status: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     for platform, entry in matrix.items():
         data = rows.get(platform)
         if not data or not isinstance(data.get("actions"), list):
-            entry.update(paid_available=None, paid_paused=None)
+            entry.update(paid_available=None, paid_paused=None, paid_products=_product_states(None))
             continue
         paused = set(data.get("paused_actions") or [])
         if data.get("available") is False or data.get("status") in {"paused", "offline", "unavailable", "down"}:
             paused.update(entry["paid"])
         entry["paid_available"] = [act for act in entry["paid"] if act in data["actions"] and act not in paused]
         entry["paid_paused"] = sorted(paused)
+        entry["paid_products"] = _product_states(entry["paid_available"], paused)
     return matrix
 
 

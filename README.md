@@ -50,7 +50,7 @@ All three support search, posts, first-page comments and profiles. Reddit also s
 
 ## Free results and optional supplements
 
-The 0.9.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.9.1 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -64,7 +64,11 @@ Plan natural language requests first, after sharing approval. Use `plan` for a f
 
 Deliver free results first. With permission to share the public task, request a keyless estimate for the specified targets and scope. For `needs_choice`, compare outputs and prices once, then repeat with the selected option. Use `--fresh` for new data and `--fit-budget` only if reduced coverage is acceptable.
 
-Only after a ready estimate and separate spending approval, replace `plan` with `--tier sba run-plan`, keep all inputs and append `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`. Use a unique request ID per task and reuse it for retries. Read actual charges with `yichen-research plan-status "$RUN_ID"`. Total savings already include reuse.
+Check `paid_products` in `matrix --live` for current action availability. The offline matrix is a catalog. Confirm specific options and charges with a quote.
+
+Both `plan` and `quote --intent` accept `--budget-credits`, `--fit-budget` and `--fresh`. Estimates are anonymous by default. With permission to check this account for reusable results, use `--tier sba plan --check-reuse` and keep `--check-reuse` on execution. Set `APPROVED_CAP` to the approved whole-plan quote, using `reuse_cap_credits` when returned (including zero), otherwise `reserved_credits`. Never substitute a first-step reservation. Stop for new approval if the quote changes.
+
+Only after a ready estimate and separate spending approval, replace `plan` with `--tier sba run-plan`, keep all inputs and append `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$APPROVED_CAP" --confirm`. Use a unique request ID per task and reuse it for retries. Read actual charges with `yichen-research plan-status "$RUN_ID"`. Total savings already include reuse.
 
 ## Build and test
 

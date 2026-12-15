@@ -88,7 +88,9 @@ def _render_matrix_markdown(matrix: Dict[str, Any]) -> str:
         paid = "paid_available" if "paid_available" in row else "paid"
         paused = cell("paid_paused") if "paid_paused" in row else "unchecked"
         lines.append(f"| `{slug}` ({row['name']}) | {cell('native')} | {cell('limited')} | {cell('official')} | {cell(paid)} | {paused} |")
-    lines.extend(["", "Limited results can be excerpts, indexed links or previews. "
+    lines.extend(["", "Paid batch products: search posts, profile only, profile with posts, post details, top-level comments and transcripts with posts.",
+                  "Trending, account search and collections are unavailable for paid batches. See paid_products in JSON for each platform.",
+                  "", "Limited results can be excerpts, indexed links or previews. "
                   "Meta ad search requires explicit ads mode and authorized access. "
                   "Use doctor --live for per-platform samples.", ""])
     return "\n".join(lines)
@@ -287,6 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_quote.add_argument("--platform", default=None, help="Default platform for search queries")
     p_quote.add_argument("--limit", type=int)
     p_quote.add_argument("--intent", help="Send this public task to the free planner instead of pricing a raw action")
+    task_plan.add_options(p_quote, task_plan.QUOTE_EXTRA)
     p_quote.add_argument("--include-transcript", action="store_true")
     p_quote.add_argument("--no-posts", action="store_true", help="Profiles: omit recent posts feed")
 
@@ -428,8 +431,12 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 raise SocialBatchError(f"Conflicting options: --provider {args.provider} and --tier {args.tier}.",
                                        status_code=400, code="tier_conflict")
             args.tier = forced
-        if args.command == "quote" and args.limit is None and args.intent is None:
-            args.limit = 20
+        if args.command == "quote" and args.intent is None:
+            from . import task_plan
+            if args.check_reuse or any(vars(args)[k] is not None for k in task_plan.QUOTE_EXTRA):
+                raise ValueError("Planner options require quote --intent or plan.")
+            if args.limit is None:
+                args.limit = 20
         if args.command == "profiles":
             if args.with_posts and (args.history_only or args.products):
                 raise ValueError("Select a single profile scope.")
@@ -564,7 +571,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
         if getattr(args, "quote_gaps", None) is not None:
             _emit(gap_quote.quote_gaps(args))
             return 0
-        if args.tier == "sba" and hasattr(args, "max_credits") and not args.max_credits:
+        if (args.tier == "sba" and hasattr(args, "max_credits") and not args.max_credits
+                and not (args.command == "run-plan" and args.check_reuse)):
             raise SocialBatchError("Paid requests require an approved positive --max-credits budget.",
                                    code="budget_required")
         if bool(args.state_file) != bool(args.stream):
@@ -732,18 +740,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
             return 0
         if args.command == "quote":
             if args.intent is not None:
-                body = {"intent": args.intent}
-                if args.limit is not None:
-                    body["limit"] = args.limit
-                if args.platform:
-                    body["platform"] = args.platform
-                if args.action == "search":
-                    if not args.platform or len(args.target) != 1:
-                        raise ValueError("Use plan --platform PLATFORM --query QUERY for search.")
-                    body["query"] = args.target[0]
-                else:
-                    body["targets"] = args.target
-                _emit(_require_client(provider, "plan").plan(body))
+                from . import task_plan
+                _emit(task_plan.execute(_require_client(provider, "plan"), args))
                 return 0
             q = provider.quote(
                 args.action,

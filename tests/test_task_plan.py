@@ -51,3 +51,48 @@ class TaskPlan(unittest.TestCase):
             self.assertEqual(send.call_args, first)
             self.assertEqual(main(["plan-status", "plan_example"]), 0)
             send.assert_called_with("GET", "/v1/plan/runs/plan_example", require_auth=True)
+
+    def test_same_budget_and_reuse_quote(self):
+        import json
+        result = {"status": "ready", "reserved_credits": 120, "reuse_cap_credits": 0}
+        options = ["--intent", "标题", "--target", "x:example", "--budget-credits", "120",
+                   "--fit-budget", "--check-reuse", "--choice", "titles"]
+        with patch.object(SocialBatchClient, "_request", return_value=(200, result)) as send:
+            for command in (["plan"], ["quote", "--action", "profile"]):
+                with redirect_stdout(StringIO()) as out:
+                    self.assertEqual(main(["--tier", "sba", *command, *options]), 0)
+                self.assertEqual(json.loads(out.getvalue()), result)
+                send.assert_called_once_with("POST", "/v1/plan", require_auth=True, json_body={
+                    "intent": "标题", "targets": ["x:example"], "budget_credits": 120,
+                    "fit_budget": True, "choice": "titles"})
+                send.reset_mock()
+
+    def test_no_budget_bypass_or_unrequested_auth(self):
+        with patch.object(SocialBatchClient, "_request") as send, redirect_stdout(StringIO()):
+            for args in (["quote", "--action", "profile", "--budget-credits", "1"],
+                         ["quote", "--action", "profile", "--limit", "5", "--budget-credits", "1"],
+                         ["plan", "--budget-credits", "0"], ["plan", "--check-reuse"],
+                         ["--tier", "sba", "run-plan", "--budget-credits", "1", "--max-credits", "2",
+                          "--confirm", "--plan-id", "a"*64, "--request-id", "test-1234"]):
+                self.assertEqual(main([*args, "--target", "x:example"]), 2)
+            send.assert_not_called()
+
+    def test_zero_reuse_is_explicit_and_never_escalates(self):
+        args = ["--tier", "sba", "run-plan", "--target", "x:example", "--check-reuse",
+                "--max-credits", "0", "--confirm", "--plan-id", "b"*64, "--request-id", "test-0000"]
+        with patch.object(SocialBatchClient, "_request", return_value=(200, {})) as send, redirect_stdout(StringIO()):
+            self.assertEqual(main(args), 0)
+            send.assert_called_once_with("POST", "/v1/plan/run", require_auth=True, json_body={
+                "targets": ["x:example"], "plan_id": "b"*64, "request_id": "test-0000", "max_credits": 0})
+
+    def test_product_matrix_distinguishes_unknown_paused_and_unsupported(self):
+        from yichen_research.providers.social_free.catalog import paid_availability
+        matrix = paid_availability({"platforms": [
+            {"platform": "youtube", "actions": ["profile", "post"], "paused_actions": ["post"]}
+        ]})
+        products = matrix["youtube"]["paid_products"]
+        self.assertEqual(products["account_posts"], "available")
+        self.assertEqual(products["transcript"], "paused")
+        self.assertEqual(products["search_posts"], "unknown")
+        self.assertEqual(products["search_accounts"], "unavailable")
+        self.assertEqual(matrix["x"]["paid_products"]["profile"], "unknown")

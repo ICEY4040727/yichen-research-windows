@@ -55,7 +55,7 @@ Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。Y
 
 ## 免费结果与按需补查
 
-0.9.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.9.1 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -69,7 +69,11 @@ CLI 只在加上 `--review-gaps` 时输出 `follow_up`。它在本机逐项列�
 
 优先交付免费结果。仅在用户同意分享公开目标和需求后，用 `plan` 按目标、范围和数量免费询价。按用户语义选择，遇到 `needs_choice` 时列出交付差异和积分，只问一次，选定后重新询价。明确要求最新时加 `--fresh`。预算用 `--budget-credits`，只在用户接受缩小范围时加 `--fit-budget`。核对实际覆盖量和预留。
 
-仅在 `ready` 且用户另行批准额度后，将原命令的 `plan` 换成 `--tier sba run-plan`，保留全部输入并追加 `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$RESERVED_CREDITS" --confirm`。上限必须等于本次报价。新任务用唯一请求 ID，重试沿用原 ID。用 `yichen-research plan-status "$RUN_ID"` 查进度和实扣。仅同账号同密钥可复用合格结果，复用节省已包含在总节省中，节省为空时不推算。
+默认矩阵只列目录。`matrix --live` 的 `paid_products` 显示当前操作可用性，具体选项和费用以报价为准。
+
+`quote --intent` 与 `plan` 共用上述预算和时效选项，默认匿名询价。获准检查本账号可复用结果后，用 `--tier sba plan --check-reuse`，执行时保留 `--check-reuse`。将 `APPROVED_CAP` 设为用户批准的整单上限。认证报价返回 `reuse_cap_credits` 时使用该值（含 0），否则使用 `reserved_credits`。不能用首步预留代替整单上限，报价变化须重新确认。
+
+仅在 `ready` 且用户另行批准额度后，将原命令的 `plan` 换成 `--tier sba run-plan`，保留全部输入并追加 `--plan-id "$PLAN_ID" --request-id "$REQUEST_ID" --max-credits "$APPROVED_CAP" --confirm`。上限必须等于本次报价。新任务用唯一请求 ID，重试沿用原 ID。用 `yichen-research plan-status "$RUN_ID"` 查进度和实扣。仅同账号同密钥可复用合格结果，复用节省已包含在总节省中，节省为空时不推算。
 
 ## 构建和验证
 

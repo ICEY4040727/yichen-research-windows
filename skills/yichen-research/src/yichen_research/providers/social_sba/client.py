@@ -222,7 +222,9 @@ class SocialBatchClient:
 
     # ---- Public zero-cost endpoints (no API key required) ----
 
-    def plan(self, body: Dict[str, Any]) -> Dict[str, Any]:
+    def plan(self, body: Dict[str, Any], *, check_reuse: bool = False) -> Dict[str, Any]:
+        if check_reuse:
+            return self._request("POST", "/v1/plan", json_body=body, require_auth=True)[1]
         return self._request("POST", "/v1/plan", json_body=body)[1]
 
     def run_plan(self, body: Dict[str, Any]) -> Dict[str, Any]:
