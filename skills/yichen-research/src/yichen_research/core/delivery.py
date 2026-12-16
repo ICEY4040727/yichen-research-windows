@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from .interface import NormalizedItem, access_prompt
-from .products import PRODUCTS
+from .products import PRODUCTS, SEARCH_PRODUCTS
 
 
 # A partial response on one input must not obscure evidence on another.
@@ -37,10 +37,31 @@ def _text(value) -> bool:
             and value.strip().lower() not in {"[deleted]", "[removed]"} and not access_prompt(value))
 
 
+def _search_product(row):
+    """Identify an actual list or account row, without guessing from a query or a post author."""
+    extra = row.extra
+    mode = extra.get("search_type")
+    if isinstance(mode, str) and mode in SEARCH_PRODUCTS:
+        return SEARCH_PRODUCTS[mode]
+    if extra.get("_collection_member") is True or extra.get("collection_member") is True:
+        return "collection"
+    if row.item_type == "profile":
+        return "search_accounts"
+    if row.item_type == "hot_topic" or extra.get("hot_rank") is not None:
+        return "trending"
+    return None
+
+
 def _evidence(product: str, row: NormalizedItem, action: str) -> str:
     kind, extra = row.item_type, row.extra
     scope = extra.get("content_scope")
     linked = bool(row.item_id or row.canonical_url)
+    actual = _search_product(row)
+    # Paid search may reuse the normalized profile/post shape. A typed hit
+    # only proves the search product that returned it.
+    typed = isinstance(extra.get("search_type"), str) and extra["search_type"] in SEARCH_PRODUCTS
+    if actual and actual != product and (typed or product in SEARCH_PRODUCTS.values()):
+        return "missing"
     if product == "transcript":
         if kind != "post" or not _text(row.transcript):
             return "missing"
@@ -57,12 +78,16 @@ def _evidence(product: str, row: NormalizedItem, action: str) -> str:
     if product == "trending":
         if scope in {"aggregated_chart", "curated_collection", "music_archive", "trend_link"}:
             return "limited"
-        if kind not in {"hot_topic", "topic", "post"}:
+        if kind not in {"hot_topic", "topic", "post", "search_hit"}:
             return "missing"
         rank = extra.get("hot_rank")
         ranked = ((type(rank) is int and rank > 0)
                   or (isinstance(rank, str) and rank.isdecimal() and bool(rank.strip("0"))))
-        return "observed" if ranked and (_text(row.title) or _text(row.text)) else "limited"
+        # Some native boards have no published ranks. A position is valid only
+        # on a board entry and must never become a rank on an ordinary result.
+        pos = extra.get("position")
+        ordered = actual == "trending" and type(pos) is int and pos > 0
+        return "observed" if (ranked or ordered) and (_text(row.title) or _text(row.text)) else "limited"
 
     if product in {"profile", "search_accounts"}:
         if kind != "profile":
@@ -85,7 +110,8 @@ def _evidence(product: str, row: NormalizedItem, action: str) -> str:
     if scope in _LEADS or extra.get("query_match") == "unverified":
         return "limited"
     if product == "collection":
-        member = extra.get("_collection_member") is True or scope in {"public_favorites", "episode_list"}
+        member = (extra.get("_collection_member") is True or extra.get("collection_member") is True
+                  or scope in {"public_favorites", "episode_list"})
         return "observed" if member and linked else "limited"
     if product == "search_posts":
         if row.platform == "linkedin" and "/jobs/" in (row.canonical_url or ""):
@@ -156,6 +182,12 @@ def receipt_products(action, items):
     """Older receipts lack request options. Only report demonstrable fields."""
     from .products import requested_products
 
+    if action == "search":
+        # Older receipts can omit batch.scope. Preserve the product carried by
+        # the normalized rows, not the default transport mode.
+        products = {_search_product(item) or "search_posts" for item in items}
+        if products:
+            return tuple(key for key in PRODUCTS if key in products)
     article_fields = set()
     for item in items:
         article = item.extra.get("article_products")

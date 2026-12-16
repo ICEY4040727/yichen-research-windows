@@ -5,18 +5,21 @@ from collections import Counter, defaultdict, deque
 
 from .delivery import input_report, receipt_products, summarize_inputs
 from .interface import delivery_trace
-from .products import requested_products
+from .products import SEARCH_PRODUCTS, requested_products
 from ..providers.social_free.catalog import (
     PLATFORM_FUNCTION_MATRIX, normalize_platform, parse_target_with_platform,
 )
 
 
 def _key(raw, action, default):
-    if action == "hot":
-        return normalize_platform(raw), raw
     if isinstance(raw, dict):
         return (normalize_platform(raw.get("platform") or default),
                 str(raw.get("query") or raw.get("keyword") or "").strip())
+    if action == "hot":
+        if raw == "hot" and default:
+            return normalize_platform(default), "hot"
+        if ":" not in raw:
+            return normalize_platform(raw), "hot"
     return parse_target_with_platform(str(raw), default)
 
 
@@ -41,12 +44,39 @@ def _returned_key(value, platform, action, targets):
     return _key(value, action, platform)
 
 
-def _job_report(job, items, action, requested):
+def _search_receipts(billing):
+    """Use only unique, one-based positions in the paid batch, including its resume offset."""
+    receipts = {}
+    for receipt in billing.get("search_receipts") or ():
+        position = receipt.get("input") if isinstance(receipt, dict) else None
+        if type(position) is int and position > 0:
+            receipts[position] = None if position in receipts else receipt
+    return receipts
+
+
+def _job_report(job, items, action, requested, receipt):
     if not requested and job.get("article_fields"):
         requested = requested_products(action, {"products": job["article_fields"]})
+    if not requested and action == "search" and job.get("search_type"):
+        requested = requested_products(action, job)
     report = input_report(requested or receipt_products(action, items), items, action=action,
                           status=job["state"], article_fields=job.get("article_fields", ()))
     row = dict(platform=job["platform"], products=report)
+    # Only the receipt can distinguish a successful duplicate block from a
+    # failed or skipped one. Never derive charge units from visible row count.
+    terms = job
+    if (receipt and receipt.get("platform") == job["platform"]
+            and isinstance(receipt.get("search_type"), str)
+            and SEARCH_PRODUCTS.get(receipt["search_type"]) in report
+            and receipt.get("state", job["state"]) == job["state"]):
+        terms = receipt
+        charge = receipt.get("charged_credits")
+        if job["state"] != "pending" and type(charge) in (int, float) and 0 <= charge < float("inf"):
+            row["charged_credits"] = charge
+    basis, units = terms.get("billing_basis"), terms.get("billable_units")
+    if (basis in ("searched_units", "delivered_accounts", "nonempty_list")
+            and type(units) is int and units >= 0):
+        row.update(billing_basis=basis, billable_units=units)
     if not requested and action in ("profile", "post"):
         row["scope_unknown"] = True
     return row
@@ -84,8 +114,11 @@ def report_products(env, action, raw, options, *, original=None, batch=False):
                 and options.get("tier") != "sba"):
             continue
         targets[n] = key
-        if tracked.get(key):
-            captured[n] = tracked[key].popleft()
+        tracked_key = key
+        if action == "hot" and isinstance(target, str) and tracked.get((platform, target)):
+            tracked_key = (platform, target)
+        if tracked.get(tracked_key):
+            captured[n] = tracked[tracked_key].popleft()
         if n not in captured or not captured[n][0]:
             candidates[key].append(n)
 
@@ -101,6 +134,7 @@ def report_products(env, action, raw, options, *, original=None, batch=False):
                 routed.update(zip(slots, choices))
                 candidates[key] = deque(n for n in slots if routed[n])
     offset = coverage.get("resume_offset", 0)
+    receipts = {} if env.billing.get("settlement_unknown") else _search_receipts(env.billing)
     job_keys = [_returned_key(j.get("_target") or "", j["platform"], action, candidates) for j in jobs]
     counts = Counter(job_keys)
     # Decide before consuming occurrences. A truncated page cannot establish
@@ -115,7 +149,8 @@ def report_products(env, action, raw, options, *, original=None, batch=False):
         if platform not in PLATFORM_FUNCTION_MATRIX:
             continue
         items = [i for i in segment if id(i) in visible]
-        row = _job_report(job, items, action, coverage.get("_batch_products") if batch else products)
+        row = _job_report(job, items, action, coverage.get("_batch_products") if batch else products,
+                          receipts.get(position))
         if batch or subset:
             row["batch_input" if subset else "input"] = position
             unbound.append(row)

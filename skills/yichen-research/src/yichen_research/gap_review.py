@@ -14,12 +14,17 @@ from .providers.social_free.catalog import (
 )
 from .providers.social_free.discovery import _content_identity
 from .providers.social_free.http_utils import PRIVATE_TEXT, redact_secrets, validate_public_url
+from .providers.social_tiered.search_scope import LIST_ACTIONS, MODES, collection_id, filters_match, query_key
 
-ACTIONS = {"posts": "post", "profiles": "profile", "comments": "comments", "search": "search"}
+ACTIONS = {"posts": "post", "profiles": "profile", "comments": "comments", "search": "search",
+           "collection": "search", "hot": "search"}
+_CHANNELS = re.compile(r"https://(?:weixin\.qq\.com/sph/([A-Za-z0-9_-]{1,128})/?"
+                       r"|channels\.weixin\.qq\.com/finder-preview/pages/sph\?id=([A-Za-z0-9_-]{1,128}))")
 # A hint is not consent. Nothing in this list relaxes the router's _NO_AUTO_CHARGE.
 _RETRY = {"yt_dlp_missing", "public_search_limited", "public_search_unavailable", "public_quota_exhausted",
           "public_read_limited", "public_timeout", "public_parse_failed", "fetch_failed",
-          "search_unavailable", "unavailable"}
+          "search_unavailable", "unavailable", "hot_fetch_failed", "hot_unsupported_in_tier1",
+          "public_route_unavailable"}
 _RESTRICTED = {"public_login_required", "public_access_required", "public_identity_mismatch",
                "public_index_disabled", "browser_gate", "invalid_target", "invalid_query",
                "unsupported_filter", "public_profile_not_found", "fresh_share_required",
@@ -34,6 +39,13 @@ def digest(value):
     return hashlib.sha256(encoded).hexdigest()[:32]
 
 
+def _unresolved_share(url):
+    host = url.hostname or ""
+    return (host in {"v.douyin.com", "vm.tiktok.com", "vt.tiktok.com", "v.kuaishou.com",
+                     "b23.tv", "www.b23.tv", "xhslink.com", "www.xhslink.com", "t.co"}
+            or (host in {"tiktok.com", "www.tiktok.com"} and url.path.startswith("/t/")))
+
+
 def post_key(platform, value):
     """Compare stable post identities without expanding links or fetching any content."""
     if not isinstance(value, str) or not value.startswith(("https://", "http://")):
@@ -41,8 +53,11 @@ def post_key(platform, value):
     try:
         if detect_platform_from_url(value) != platform:
             return None
+        if platform == "wechat_channels":
+            match = _CHANNELS.fullmatch(value)
+            return (platform, match[1] or match[2]) if match else None
         u = urlsplit(value)
-        if u.username or u.password:
+        if u.username or u.password or _unresolved_share(u):
             return None
         if platform in {"tiktok", "douyin"}:
             match = re.search(r"/(?:video|v|note|photo|slides)/(\d{15,21})(?:\.html)?(?:/|$)", u.path)
@@ -61,7 +76,7 @@ def post_key(platform, value):
         return None
 
 
-def _public_value(action, platform, value):
+def _public_value(action, platform, value, search_type="content"):
     """Only public CLI inputs may cross providers. No returned URLs or private bridge IDs."""
     decoded = unquote(unquote(value))
     if (not value or len(value) > 2048 or PRIVATE_TEXT.search(decoded) or redact_secrets(decoded) != decoded
@@ -69,6 +84,10 @@ def _public_value(action, platform, value):
             or re.search(r"(?i)(?:^|[?&;])(?:code|auth|key|sig|token|access_token|session|sessionid|ticket|pwd)=", decoded)):
         return False
     if action == "search":
+        if search_type == "collection":
+            return collection_id(platform, value)
+        if search_type == "trending":
+            return value == "hot"
         return (platform != "linkedin" and not re.search(
             r"(?i)://|www\.|[\w.+-]+@[\w.-]+\.\w+|(?:^|\s)(?:archive[:/]|file:|(?:\+?\d[ -]?){9,})", decoded))
     if action == "profile" and not value.startswith(("http://", "https://")):
@@ -79,7 +98,9 @@ def _public_value(action, platform, value):
     except ValueError:
         return False
     # Signed/share URLs, ad searches and fragments must be reviewed manually.
-    if u.fragment or "/ads/library" in u.path.lower():
+    if platform == "wechat_channels":
+        return action == "post" and bool(post_key(platform, value))
+    if u.fragment or _unresolved_share(u) or "/ads/library" in u.path.lower():
         return False
     if u.query and not ((platform == "youtube" and u.path == "/watch"
                          and re.fullmatch(r"v=[a-zA-Z0-9_-]{11}", u.query)) or
@@ -90,7 +111,9 @@ def _public_value(action, platform, value):
 
 
 def _scope_issue(args):
-    if (getattr(args, "free_source", "") not in ("", None, "monid") or getattr(args, "search_type", "content") != "content" or getattr(args, "region", None)
+    if (getattr(args, "free_source", "") not in ("", None, "monid")
+            or getattr(args, "search_type", "content") not in ("content", "user", "accounts")
+            or (args.command in LIST_ACTIONS and not filters_match(vars(args))) or getattr(args, "region", None)
             or (args.command == "search" and args.sort != "relevance")
             or (args.command == "comments" and args.sort != "popular")
             or getattr(args, "location", "") or getattr(args, "feed_kind", "all") != "all"
@@ -106,20 +129,34 @@ class Review:
     """The selector checks the request shape, not permission. The caller retains the targets."""
     def __init__(self, args):
         self.action = ACTIONS[args.command]
-        self.targets = list(getattr(args, {"post": "urls", "comments": "urls", "search": "query",
-                                         "profile": "targets"}[self.action]))
-        self.keys = [parse_target_with_platform(t, args.platform) for t in self.targets]
+        self.search_type = LIST_ACTIONS.get(args.command, getattr(args, "search_type", "content"))
+        self.search_type = MODES.get(self.search_type, self.search_type)
+        if args.command == "hot":
+            self.targets = [args.platform + ":hot"]
+        elif args.command == "collection":
+            self.targets = [args.target]
+        else:
+            self.targets = list(getattr(args, {"post": "urls", "comments": "urls", "search": "query",
+                                             "profile": "targets"}[self.action]))
+        parse = query_key if self.action == "search" else parse_target_with_platform
+        self.keys = [parse(t, args.platform) for t in self.targets]
         self.params = {}
         if self.action == "post":
             self.params["include_transcript"] = args.include_transcript
+            budget = getattr(args, "transcript_budget_credits", None)
+            if budget is not None:
+                if not args.include_transcript or type(budget) is not int or not 1 <= budget <= 10**10:
+                    raise ValueError("Invalid per-video transcription budget.")
+                self.params["transcript_budget_credits"] = budget
         else:
             self.params["limit"] = args.limit
             if self.action == "profile":
                 self.params["include_posts"] = not args.no_posts
+            elif self.search_type in MODES:
+                self.params["search_type"] = self.search_type
             else:
                 self.params["sort"] = args.sort
         # Keep derived product IDs out of the signed request, selector and purchase identity.
-        self.search_type = getattr(args, "search_type", "content")
         self.products = requested_products(self.action, dict(self.params, search_type=self.search_type))
         # Free lookups include posts by default at no cost. A purchase must name what it buys.
         self.scope_chosen = self.action != "profile" or bool(args.no_posts or getattr(args, "with_posts", False))
@@ -154,7 +191,10 @@ class Review:
             # Account details, the article directory and article products are priced separately.
             # Reading back a batch bought by an earlier release buys nothing and stays possible.
             return "plan_required"
-        if not _public_value(self.action, plat, self.wire_value(plat, value)):
+        if plat == "wechat_channels" and self.action in ("post", "comments") and (
+                self.action != "post" or not post_key(plat, value)):
+            return "check_public_input"
+        if not _public_value(self.action, plat, self.wire_value(plat, value), self.search_type):
             return "check_public_input"
         if plat == "facebook" and self.action in {"post", "comments"}:
             u = urlsplit(value)
@@ -232,7 +272,7 @@ class Review:
                 raise ValueError("This input requires a separate public scope review.")
             p, value = key
             if self.action == "search":
-                targets.append({"platform": p, "query": value})
+                targets.append(p + ":" + value if self.search_type in MODES else {"platform": p, "query": value})
             elif self.action == "profile" and not value.startswith(("https://", "http://")):
                 targets.append(p + ":" + value)
             else:
@@ -248,9 +288,18 @@ class Review:
         occurrences = Counter()
         for position, key in enumerate(self.keys, 1):
             platform, value = key
-            remaining = {e.get("code") for e in env.errors if e.get("platform") == platform
-                         and (e.get("query") == value if self.action == "search" else
-                              e.get("target") == self.targets[position - 1])}
+            def relevant(error):
+                if error.get("platform") != platform:
+                    return False
+                if self.search_type == "trending":
+                    return error.get("query", "hot") == value
+                if self.search_type == "collection" and "query" not in error:
+                    return error.get("target") in (value, self.targets[position - 1], platform + ":" + value)
+                if self.action == "search":
+                    return error.get("query") == value
+                return error.get("target") == self.targets[position - 1]
+
+            remaining = {e.get("code") for e in env.errors if relevant(e)}
             report = reports.get((position, platform))
             slot = occurrences[key]
             occurrences[key] += 1
@@ -271,6 +320,10 @@ class Review:
                     count = sum(entry["evidence_items"] for entry in report.values())
                     if 0 < count < self.params["limit"] and self.counts[self._identity(key)] == 1:
                         self.short[key] = dict(returned=count, requested=self.params["limit"], unverified=False)
+            elif not previous and self.search_type in MODES and remaining and remaining <= _RETRY:
+                # Hot lists and platforms without a public reader have no per-input observer.
+                reason, blocked = sorted(remaining)[0], self.blocked(key)
+                items, warnings, cooldown = (), (), False
             elif not previous:
                 reason = next(iter(sorted(remaining & _RESTRICTED)), "check_access_or_scope")
                 blocked = self.blocked(key) or reason
@@ -305,6 +358,8 @@ class Review:
             if missing or limited:
                 product_gaps.append(dict(input=position, platform=platform, missing=missing, limited=limited))
         out = {"candidates": candidates, "manual": manual, "submitted": False, "quoted": False}
+        if self.search_type in MODES:
+            out["search_type"] = self.search_type
         if product_gaps:
             out["product_gaps"] = product_gaps
         if candidates and not self.scope_chosen:
@@ -319,7 +374,7 @@ class Review:
         elif candidates:
             out["notice"] = "可选补查目标超过 100 个，请分组复核。"
         elif manual or product_gaps or env.errors or self.scope_issue or env.status != "completed" or any(
-                not _public_value(self.action, *key) for key in self.keys):
+                not _public_value(self.action, key[0], self.wire_value(*key), self.search_type) for key in self.keys):
             out["notice"] = "没有适合直接询价的缺口。保留已有结果，核对权限、范围或原始链接。"
         else:
             out["notice"] = "免费查询已完成。如需批量扩展，可选 SocialBatchAPI 按量付费服务。" + _ELIGIBLE

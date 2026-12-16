@@ -11,19 +11,19 @@ import re
 
 from .. import __version__
 from .delivery import delivery_report, limitation_reasons
-from .products import PRODUCTS
+from .products import PRODUCTS, SEARCH_PRODUCTS
 
 _ROUTES = ("free", "official", "local", "sba", "auto")
 _OUTCOMES = ("observed", "limited", "missing", "pending", "failed", "empty")
 _FIELDS = {"title", "text", "canonical_url", "item_id", "published_at", "author_name",
            "author_handle", "author_id", "transcript", "metrics"}
-_EXTRA = {"image_urls", "video_url", "audio_url", "audio_urls", "duration", "length_seconds", "hot_rank"}
+_EXTRA = {"image_urls", "video_url", "audio_url", "audio_urls", "duration", "length_seconds", "hot_rank", "position"}
 _KINDS = {"search_accounts": ("profile", "search_hit"), "profile": ("profile",),
           "search_posts": ("post", "search_hit"), "comments": ("comment",),
-          "trending": ("post", "topic", "hot_topic"), "collection": ("post", "search_hit")}
+          "trending": ("post", "topic", "hot_topic", "search_hit"), "collection": ("post", "search_hit")}
 _ACTIONS = {"post": ("post", "transcript", "comments"), "preview": ("post",), "comments": ("comments",),
             "profile": ("profile", "account_posts", "post", "comments"), "hot": ("trending",),
-            "collection": ("collection",), "search": ("search_posts", "search_accounts")}
+            "collection": ("collection",), "search": tuple(SEARCH_PRODUCTS.values())}
 _KEYS = {"platform", "product", "route", "captured_at", "source_version", "state", "receipt_sha256",
          "returned_items", "evidence_items", "fields", "pagination", "full_text", "latest_publication_day"}
 _UTC = timezone.utc

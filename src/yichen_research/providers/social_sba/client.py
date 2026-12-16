@@ -113,6 +113,35 @@ def order_sort(action, value):
     return value.strip().lower() or default
 
 
+def search_mode(value=None, sort=None) -> str:
+    """Default content retains its historical wire format and journal identity."""
+    if value in (None, "content", "posts"):
+        return "posts"
+    if value not in ("accounts", "collection", "trending") or order_sort("search", sort) != "relevance":
+        raise SocialBatchError("Unsupported paid search type or sort.", code="unsupported_filter", status_code=400)
+    return value
+
+
+def _set_search(body: dict, queries: list, mode: str) -> None:
+    if not queries or any(not isinstance(q, dict) or "search_type" in q for q in queries):
+        raise ValueError("Pass queries=[{platform, query}] and one top-level search_type.")
+    if mode == "trending" and any(q.get("query") != "hot" for q in queries):
+        raise SocialBatchError("Trending requires query=hot.", code="unsupported_filter")
+    body["queries"] = queries
+    if mode != "posts":
+        body["search_type"] = mode
+
+
+def search_fields(fields):
+    """A projection must still carry the server's settlement and scope metadata."""
+    paths = projected_fields(fields)
+    if paths:
+        paths = sorted(set(paths) | {"platform", "query", "search_type", "count", "billing_basis", "billable_units"})
+        if len(paths) > 64:
+            raise ValueError("Search field selection exceeds the server limit including receipt fields.")
+    return paths
+
+
 def _set_products(payload: Dict[str, Any], products: Optional[List[str]]) -> None:
     if products is None:
         return
@@ -299,7 +328,9 @@ class SocialBatchClient:
         urls: Optional[List[str]] = None,
         targets: Optional[List[str]] = None,
         queries: Optional[List[Dict[str, str]]] = None,
+        search_type: Optional[str] = None,
         include_transcript: Optional[bool] = None,
+        transcript_budget_credits: Optional[int] = None,
         include_posts: Optional[bool] = None,
         products: Optional[List[str]] = None,
         history_only: bool = False,
@@ -325,9 +356,9 @@ class SocialBatchClient:
 
         payload: Dict[str, Any] = {"action": canonical_action}
         if canonical_action == "search":
-            if not queries:
-                raise ValueError("quote(action='search') requires non-empty queries=[{platform, query}].")
-            payload["queries"] = queries
+            _set_search(payload, queries, search_mode(search_type))
+        elif search_type is not None:
+            raise ValueError("Only search accepts search_type.")
         elif canonical_action == "profile":
             items = targets if targets is not None else urls
             if not items:
@@ -340,6 +371,11 @@ class SocialBatchClient:
 
         if include_transcript is not None:
             payload["include_transcript"] = bool(include_transcript)
+        if transcript_budget_credits is not None:
+            if (canonical_action != "post" or include_transcript is not True
+                    or type(transcript_budget_credits) is not int or not 1 <= transcript_budget_credits <= 10**10):
+                raise ValueError("Invalid per-video transcript budget.")
+            payload["transcript_budget_credits"] = transcript_budget_credits
         if include_posts is not None:
             payload["include_posts"] = bool(include_posts)
         if limit is not None:
@@ -367,10 +403,17 @@ class SocialBatchClient:
                 "timeout": int(options.get("timeout", 55)), "format": "json"}
         if action == "post":
             body["include_transcript"] = bool(options.get("include_transcript"))
+            if options.get("transcript_budget_credits") is not None:
+                body["transcript_budget_credits"] = options["transcript_budget_credits"]
         else:
             body["limit"] = int(options.get("limit", 20))
             if action == "profile":
                 body["include_posts"] = bool(options.get("include_posts", True))
+            elif action == "search":
+                mode = search_mode(options.get("search_type"), options.get("sort"))
+                _set_search(body, targets, mode)
+                if mode == "posts":
+                    body["sort"] = order_sort(action, options.get("sort"))
             else:
                 body["sort"] = order_sort(action, options.get("sort"))
         if action in ("profile", "post"):
@@ -378,6 +421,8 @@ class SocialBatchClient:
         if action == "profile":
             _set_page_options(body, options.get("history_only", False), options.get("cursor"))
         fields = projected_fields(options.get("fields"))
+        if body.get("search_type"):
+            fields = search_fields(fields)
         if fields:
             body["fields"] = fields
         return body
@@ -466,6 +511,7 @@ class SocialBatchClient:
         self,
         queries: List[Dict[str, str]],
         *,
+        search_type: Optional[str] = None,
         limit: int = 20,
         sort: str = "relevance",
         fields: Optional[List[str]] = None,
@@ -547,6 +593,11 @@ class SocialBatchClient:
                 page = self.get_batch(str(bid), limit=page_size, offset=offset)
             except SocialBatchError as exc:
                 return interrupted(str(exc))
+            if batch.get("action") == "search":
+                later = page.get("batch") or {}
+                if (later.get("action") != "search" or later.get("scope") != batch.get("scope")
+                        or page.get("offset", offset) != offset or later.get("total", total) != total):
+                    return interrupted("Search scope or page changed during batch read.")
             rows = page.get("items") or []
 
     def wait_for_batch(

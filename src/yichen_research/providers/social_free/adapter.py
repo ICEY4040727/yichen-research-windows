@@ -1158,7 +1158,8 @@ class SocialFreeProvider(ResearchProvider):
             elif platform == "weibo" and not user:
                 result = attempt("weibo_h5", "native", weibo_search, query, limit=limit, transport=self.transport)
             elif platform == "youtube":
-                result = attempt("youtube", "native", youtube_search, query, limit=limit, cmd_runner=self.cmd_runner)
+                result = attempt("youtube", "native", youtube_search, query, limit=limit,
+                                 cmd_runner=self.cmd_runner, transport=self.transport)
             elif platform == "reddit":
                 if user:
                     return self._reddit_user(query, limit, options, exact=False)

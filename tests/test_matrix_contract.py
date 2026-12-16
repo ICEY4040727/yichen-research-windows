@@ -18,6 +18,15 @@ from yichen_research.providers.social_sba.client import SocialBatchClient, Socia
 from yichen_research.task_plan import annotate_steps
 
 
+# Frozen offer boundaries, independent of the implementation's route table.
+SPECIAL_SEARCH = {
+    "search_accounts": set("tiktok instagram youtube threads facebook x reddit xiaohongshu douyin "
+                           "bilibili wechat weibo zhihu kuaishou".split()),
+    "collection": {"youtube", "tiktok", "douyin", "wechat_channels"},
+    "trending": set("tiktok threads x reddit xiaohongshu douyin bilibili weibo zhihu kuaishou".split()),
+}
+
+
 def run(*args, rc=0):
     with redirect_stdout(StringIO()) as out:
         code = main(list(args))
@@ -45,13 +54,14 @@ class ProductMatrix(unittest.TestCase):
                 for k, cell in row["products"].items():
                     self.assertEqual(cell["paid"], row["paid_products"][k])
                     self.assertNotIn("rate", cell)
-                    self.assertEqual(cell["paid"], "unknown" if PRODUCTS[k].paid_action else "unavailable")
+                    offered = k not in SPECIAL_SEARCH or p in SPECIAL_SEARCH[k]
+                    self.assertEqual(cell["paid"], "unknown" if offered else "unavailable", (p, k))
             table = run("matrix", "--format", "markdown")
             self.assertIn("| 搜账号 | 搜作品 | 账号资料 | 账号作品 | 合集 | 作品详情 | 评论 | 文字稿 | 热榜 |", table)
             self.assertEqual(len([line for line in table.splitlines() if line.startswith("|")]), 18)
         summary = run("--tier", "free", "doctor")["matrix"]
         self.assertEqual(summary, matrix_summary(PLATFORM_FUNCTION_MATRIX))
-        self.assertEqual((summary["cells"], summary["paid"]), (144, {"unknown": 96, "unavailable": 48}))
+        self.assertEqual((summary["cells"], summary["paid"]), (144, {"unknown": 124, "unavailable": 20}))
         providers = run("--tier", "free", "providers", "--offline")["active_providers"]
         self.assertEqual(providers[0]["products"], names)
 
@@ -73,12 +83,20 @@ class ProductMatrix(unittest.TestCase):
             live = paid_availability({"platforms": rows})
             for p, row in live.items():
                 for k, spec in PRODUCTS.items():
-                    state = "unavailable" if not spec.paid_action else "paused" if spec.paid_action == action else "available"
-                    self.assertEqual(row["paid_products"][k], state)
+                    if k in SPECIAL_SEARCH and p not in SPECIAL_SEARCH[k]:
+                        state = "unavailable"
+                    elif spec.paid_action == action:
+                        state = "paused"
+                    else:
+                        # Older servers advertise /search without quoting the new subtypes.
+                        state = "unknown" if k in SPECIAL_SEARCH else "available"
+                    self.assertEqual(row["paid_products"][k], state, (p, k, action))
                     self.assertEqual(paid_supported(p, [k], matrix=live), state == "available")
         self.assertFalse(paid_supported("missing", ["post"]))
         self.assertFalse(paid_supported("youtube", []))
-        self.assertFalse(paid_supported("youtube", ["post", "collection"]))
+        self.assertTrue(paid_supported("youtube", ["post", "collection"]))
+        self.assertFalse(paid_supported("youtube", ["post", "trending"]))
+        self.assertFalse(paid_supported("bilibili", ["post", "collection"]))
         self.assertTrue(paid_supported("youtube", ["post", "transcript"]))
         partial = paid_availability({"platforms": [{"platform": "x", "actions": []}]})
         self.assertFalse(paid_supported("youtube", ["post"], matrix=partial))
@@ -112,6 +130,32 @@ class ProductMatrix(unittest.TestCase):
             self.assertIn("个人账号最多 10 条", text)
             self.assertIn("问题页最多 10 条", text)
 
+    def test_live_rates_follow_each_server_generation_without_reusing_post_terms(self):
+        # The same /search status is returned by posts-only, account, and nine-product servers.
+        health = {"platforms": [dict(platform="douyin", actions=["search"])]}
+        price = dict(platform="douyin", search_credits_per_page=17, search_unit_items=10, search_max_items=30)
+        modes = ("search_posts", "search_accounts", "collection", "trending")
+        with patch.object(SocialBatchClient, "status", return_value=health), patch.object(
+                SocialBatchClient, "pricing", return_value={"platforms": [price]}) as pricing:
+            def check(expected):
+                cells = run("matrix", "--platform", "douyin", "--live", "--rates")["platforms"]["douyin"]["products"]
+                for mode, amount in zip(modes, expected):
+                    self.assertEqual(cells[mode]["paid"], "unknown" if amount is None else "available", mode)
+                    if amount is None:
+                        self.assertNotIn("rate", cells[mode])
+                    else:
+                        self.assertEqual(cells[mode]["rate"]["credits"], amount)
+
+            check((17, None, None, None))
+            price.update(account_search_credits_per_page=23, account_search_unit_items=20,
+                         account_search_max_items=40, account_search_billing_basis="delivered_accounts")
+            check((17, 23, None, None))
+            price.update(collection_credits_per_page=31, collection_unit_items=20, collection_max_items=20,
+                         collection_billing_basis="nonempty_list", trending_credits_per_page=47,
+                         trending_unit_items=15, trending_max_items=15, trending_billing_basis="nonempty_list")
+            check((17, 23, 31, 47))
+            self.assertEqual(pricing.call_count, 3)
+
     def test_scope_mapping_uses_options_not_words_in_input(self):
         self.assertEqual(requested_products("profiles", {"include_posts": True}), ("profile","account_posts"))
         self.assertEqual(requested_products("profile", {"history_only": True}), ("account_posts",))
@@ -141,17 +185,29 @@ class ProductMatrix(unittest.TestCase):
 
     def test_unavailable_products_never_enter_a_paid_path(self):
         router = default_registry(api_key="fixture").get("social_tiered")
-        router.sba.auto_receipt = Mock(side_effect=AssertionError("no matching paid product"))
+        router.official.can_handle = Mock(return_value=False)
+        router.sba.client._request = Mock(side_effect=AssertionError("unexpected network request"))
+        router.sba.auto_receipt = Mock(return_value=(None, None))
+        router.sba.checked_quote = Mock(side_effect=AssertionError("no paid quote"))
         router.sba.search = router.sba.fetch = Mock(side_effect=AssertionError("no paid request"))
         router.free.fetch = Mock(return_value=ResearchEnvelope("social_free","social","collection","failed"))
         router.free.search = Mock(return_value=ResearchEnvelope("social_free","social","search","failed",
-            errors=[dict(platform="bilibili",query="demo",code="search_unavailable")]))
-        router.search(["bilibili:demo"], search_type="user", max_credits=20)
+            errors=[dict(platform="wechat_channels",query="demo",code="search_unavailable")]))
         router.fetch("collection", ["bilibili:season/1"], max_credits=20)
-        router.fetch("hot", ["bilibili"], max_credits=20)
-        with self.assertRaises(SocialBatchError):
-            router.sba.quote("search", ["bilibili:demo"], search_type="user")
+        router.search(["wechat_channels:demo"], search_type="accounts")
+        router.fetch("hot", ["youtube"])
+        # CLI aliases are normalized before transport. Raw user/topic must never buy posts.
+        for mode in ("user", "topic"):
+            with self.assertRaises(SocialBatchError) as error:
+                router.sba.quote("search", ["bilibili:demo"], search_type=mode)
+            self.assertEqual(error.exception.code, "unsupported_filter")
         router.sba.auto_receipt.assert_not_called()
+        # A budget allows checking for a prior receipt, never buying an unsupported product.
+        router.search(["wechat_channels:demo"], search_type="accounts", max_credits=20)
+        router.fetch("hot", ["youtube"], max_credits=20)
+        router.sba.client._request.assert_not_called()
+        router.sba.checked_quote.assert_not_called()
+        router.sba.search.assert_not_called()
 
     def test_article_bundle_checks_real_entry_before_payment(self):
         sba = default_registry(api_key="fixture").get("social_sba")

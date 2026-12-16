@@ -40,6 +40,8 @@ from ..social_free.http_utils import redact_secrets, sanitize_public_target
 from ..social_local_ext.adapter import SocialLocalExtProvider
 from ..social_official.adapter import SocialOfficialProvider
 from ..social_sba.adapter import SocialBatchProvider
+from ..social_sba.client import SocialBatchError
+from .search_scope import LIST_ACTIONS, MODES, canonical_queries, filters_match, list_queries, query_options
 
 
 # A narrower public query or an indeterminate response must never introduce a
@@ -110,6 +112,13 @@ class TieredSocialProvider(ResearchProvider):
         )
 
     def quote(self, action: str, targets: List[Any], **options: Any) -> QuoteResult:
+        mode = LIST_ACTIONS.get(action) or (action == "search" and MODES.get(options.get("search_type")))
+        if mode:
+            if not filters_match(options):
+                raise SocialBatchError("Cannot quote different filters.", code="unsupported_filter")
+            inputs = (list_queries(action, targets, options) if action in LIST_ACTIONS
+                      else canonical_queries(targets, mode, options.get("platform")))
+            return self.sba.quote("search", inputs, **query_options(options, mode))
         return self.sba.quote(action, targets, **options)
 
     def fetch_batch(self, batch_id: str, action_hint: str = "batch", **options: Any) -> ResearchEnvelope:
@@ -119,10 +128,104 @@ class TieredSocialProvider(ResearchProvider):
         return env
 
     def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
+        mode = MODES.get(options.get("search_type"))
+        if mode and (filters_match(options) or mode != "accounts" or options.get("tier") == "sba"):
+            values = canonical_queries(queries, mode, options.get("platform"))
+            return self._deliver("search", values, options, lambda: self._typed_search(values, mode, options))
+        if mode == "accounts":
+            options["search_type"] = "user"
         return self._deliver("search", queries, options, lambda: self._search(queries, **options))
 
     def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
-        return self._deliver(action.strip().lower(), targets, options, lambda: self._fetch(action, targets, **options))
+        act = action.strip().lower()
+        if act in LIST_ACTIONS and (filters_match(options) or options.get("tier") == "sba"):
+            try:
+                values = list_queries(act, targets, options)
+            except ValueError:
+                # Other public collection forms include subreddits and author feeds.
+                if options.get("tier") == "sba":
+                    raise
+            else:
+                mode = LIST_ACTIONS[act]
+                return self._deliver(act, targets, options, lambda: self._typed_search(values, mode, options, act))
+        return self._deliver(act, targets, options, lambda: self._fetch(action, targets, **options))
+
+    def _typed_search(self, values, mode, options, action="search"):
+        """Retry only original, equivalent inputs. One receipt and one cap cover the whole subset."""
+        if not filters_match(options):
+            raise SocialBatchError("Cannot substitute an unfiltered list.", code="unsupported_filter")
+        tier = str(options.get("tier", "auto")).strip().lower()
+        paid = query_options(options, mode)
+        if tier == "sba":
+            return self.sba.search(values, **paid)
+        products = requested_products("search", paid)
+        ready = tier == "auto" and self.sba.client.has_api_key and self.sba.budget_allowed(paid)
+        if ready:
+            paid["_started"] = time.time()
+            identity, pending = self.sba.auto_receipt("search", values, paid)
+            if pending is not None:
+                return self._merge_envelopes(action, [("paid", pending)])
+            paid["_auto_receipt"] = identity
+
+        envelopes, retry = [], []
+        for value in values:
+            platform, query = value.split(":", 1)
+            env = self._public_list(platform, query, mode, tier, options, products)
+            if env.errors:
+                # A returned error is evidence of failure, never a source of new purchase targets.
+                eligible = (ready and not env.items and env.status == "failed"
+                            and paid_supported(platform, products) and all(
+                                e.get("code") in {"public_route_unavailable", "search_unavailable",
+                                                  "hot_fetch_failed", "hot_unsupported_in_tier1",
+                                                  "unavailable", "fetch_failed"}
+                                and e.get("code") not in _NO_AUTO_CHARGE
+                                and normalize_platform(e.get("platform")) == platform
+                                and e.get("query", query) == query
+                                and e.get("target", value) in (value, query)
+                                and ("target" in e or "query" in e or mode == "trending")
+                                for e in env.errors))
+                record_fallback(dict(platform=platform, query=query), paid=eligible)
+                if eligible:
+                    retry.append(value)
+                    continue
+            envelopes.append(("free", env))
+        if retry:
+            envelopes.append(("paid", self._safe_sba_call("search", retry, paid)))
+        elif len(envelopes) == 1:
+            return envelopes[0][1]
+        return self._merge_envelopes(action, envelopes)
+
+    def _public_list(self, platform, query, mode, tier, options, products):
+        action = {"accounts": "search", "collection": "collection", "trending": "hot"}[mode]
+        value = platform + ":" + query
+        public = dict(options)
+        for name in ("max_credits", "idempotency_key", "platform", "search_type"):
+            public.pop(name, None)
+        if action == "collection" and platform == "youtube" and not query.startswith(("PL", "OLAK")):
+            # The public reader would resolve a bare name as /@handle. A
+            # plausible playlist ID alone cannot authorize buying that interpretation.
+            return ResearchEnvelope("social_free", "social", action, "failed", errors=[dict(
+                platform=platform, query=query, code="invalid_target",
+                message="Use a public playlist URL, @handle for a feed, or quote the exact playlist ID.")])
+        if tier in ("official", "local"):
+            if action == "search":
+                return self._search([value], search_type="user", **public)
+            return self._fetch(action, [platform if action == "hot" else value], **public)
+        # TikWM only supplies a regional video feed. TikTok's collection reader
+        # takes an author handle. Neither is the requested platform list.
+        supported = _source(platform, products, "free") != "unsupported"
+        if action == "search":
+            supported = supported and self.free.can_handle_free(platform, "search_user")
+        elif platform == "tiktok":
+            supported = False
+        if supported or (tier == "auto" and _source(platform, products, "official") != "unsupported"
+                         and self.official.can_handle(platform, action)):
+            if action == "search":
+                return self._search([value], search_type="user", **public)
+            return self._fetch(action, [platform if action == "hot" else value], **public)
+        return ResearchEnvelope("social_free", "social", action, "failed", errors=[dict(
+            platform=platform, query=query, code="public_route_unavailable",
+            message="No equivalent public route for this request.")])
 
     @staticmethod
     def _deliver(action, targets, options, read):

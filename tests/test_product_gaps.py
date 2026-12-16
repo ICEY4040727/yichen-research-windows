@@ -75,13 +75,29 @@ class ProductGapTests(unittest.TestCase):
         self.assertNotIn("plan", resolved)
 
     def test_search_scope_is_not_silently_downgraded_to_search_posts(self):
-        for platform, mode, expected in (("weibo", "user", ["search_accounts"]),
-                                         ("linkedin", "content", []), ("facebook", "ads", [])):
+        for mode in ("user", "accounts"):
+            with self.subTest(platform="weibo", mode=mode):
+                check = review("search", "--query", "weibo:sample", "--search-type", mode)
+                error = dict(platform="weibo", code="public_timeout", query="sample")
+                check.observe(*check.keys[0], [], [error], [], [])
+                out = finish(check, errors=[error])
+                self.assertEqual(out["product_gaps"], [
+                    dict(input=1, platform="weibo", missing=["search_accounts"], limited=[])])
+                self.assertEqual(out["search_type"], "accounts")
+                self.assertEqual(check.selected(out["plan"]), ([1], ["weibo:sample"]))
+                self.assertFalse(out["manual"] or out["quoted"] or out["submitted"])
+                with self.assertRaises(ValueError):
+                    review("search", "--query", "weibo:sample").selected(out["plan"])
+        for platform, mode, expected, reason in (
+            ("wechat_channels", "user", ["search_accounts"], "unsupported"),
+            ("linkedin", "content", [], "different_scope"), ("facebook", "ads", [], "different_scope"),
+        ):
             with self.subTest(platform=platform, mode=mode):
                 check = review("search", "--query", platform + ":sample", "--search-type", mode)
                 error = dict(platform=platform, code="public_timeout", query="sample")
                 check.observe(*check.keys[0], [], [error], [], [])
                 out = finish(check, errors=[error])
                 self.assertEqual([p for r in out.get("product_gaps", []) for p in r["missing"]], expected)
-                self.assertEqual(out["manual"][0]["blocked_by"], "different_scope")
+                self.assertEqual(out["manual"][0]["blocked_by"], reason)
+                self.assertFalse(out["candidates"])
                 self.assertNotIn("plan", out)

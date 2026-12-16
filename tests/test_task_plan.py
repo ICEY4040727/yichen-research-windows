@@ -94,7 +94,10 @@ class TaskPlan(unittest.TestCase):
         self.assertEqual(products["account_posts"], "available")
         self.assertEqual(products["transcript"], "paused")
         self.assertEqual(products["search_posts"], "unknown")
-        self.assertEqual(products["search_accounts"], "unavailable")
+        self.assertEqual(products["search_accounts"], "unknown")
+        self.assertEqual(products["collection"], "unknown")
+        self.assertEqual(products["trending"], "unavailable")
+        self.assertEqual(matrix["linkedin"]["paid_products"]["search_accounts"], "unavailable")
         self.assertEqual(matrix["x"]["paid_products"]["profile"], "unknown")
 
     def test_offline_product_states_and_markdown(self):
@@ -104,10 +107,16 @@ class TaskPlan(unittest.TestCase):
                 self.assertEqual(main(["matrix"]), 0)
             rows = json.loads(out.getvalue())["platforms"]
             self.assertEqual(len(rows), 16)
-            for row in rows.values():
+            for platform, row in rows.items():
+                unavailable = set()
+                if platform in {"linkedin", "wechat_channels"}:
+                    unavailable.add("search_accounts")
+                if platform not in {"youtube", "tiktok", "douyin", "wechat_channels"}:
+                    unavailable.add("collection")
+                if platform in {"instagram", "youtube", "facebook", "linkedin", "wechat", "wechat_channels"}:
+                    unavailable.add("trending")
                 for key, state in row["paid_products"].items():
-                    unsupported = key in {"trending", "search_accounts", "collection"}
-                    self.assertEqual(state, "unavailable" if unsupported else "unknown")
+                    self.assertEqual(state, "unavailable" if key in unavailable else "unknown", (platform, key))
             with redirect_stdout(StringIO()) as out:
                 self.assertEqual(main(["matrix", "--format", "markdown"]), 0)
             self.assertIn("Paid (catalog only)", out.getvalue().splitlines()[2])

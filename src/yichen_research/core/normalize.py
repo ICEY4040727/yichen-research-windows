@@ -327,6 +327,10 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         parts = [f"{PRODUCTS[k].label} {labels[v['state']]}（{v['evidence_items']}）"
                  for k, v in row["products"].items()]
         suffix = " · 原范围未记录" if row.get("scope_unknown") else ""
+        if type(row.get("billable_units")) is int:
+            suffix += f" · 计费 {row['billable_units']} 档"
+        if "charged_credits" in row:
+            suffix += f" · 原单实扣 {row['charged_credits']} 积分"
         lines.append(f"- {position} {row['platform']} · " + "，".join(parts) + suffix)
     for page in envelope.coverage.get("history_pages", []):
         line = f"- WeChat input {page['input']} · {page['articles']} articles · history_status `{page['history_status']}`"
@@ -367,6 +371,10 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         head = item.title or (item.text[:80] if item.text else item.canonical_url or item.item_id or "item")
         lines.append(f"\n## {idx}. [{item.platform}] {head}")
         meta_bits = []
+        for field, label in (("position", "位置"), ("hot_rank", "排名")):
+            value = item.extra.get(field)
+            if type(value) is int and value > 0:
+                meta_bits.append(f"{label} {value}")
         if item.author_handle or item.author_name:
             if item.author_name and item.author_handle and item.author_name != item.author_handle:
                 meta_bits.append(f"author: {item.author_name} (@{item.author_handle})")

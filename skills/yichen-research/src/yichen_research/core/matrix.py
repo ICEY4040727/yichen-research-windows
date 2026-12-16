@@ -41,7 +41,11 @@ def _rate_text(rate):
     if "post_credits" in rate:
         terms = [("post_credits", "作品"), ("subtitle_addon_credits", "字幕附加"),
                  ("stt_media_credits", "转写媒体"), ("stt_per_minute_credits", "转写每分钟")]
-        return "、".join(f"{label} {rate[k]} 积分" for k, label in terms if k in rate)
+        text = "、".join(f"{label} {rate[k]} 积分" for k, label in terms if k in rate)
+        if all(type(rate.get(k)) is int for k in ("post_credits", "subtitle_addon_credits")):
+            total = rate["post_credits"] + rate["subtitle_addon_credits"]
+            text = f"现成稿合计 {total} 积分 / 条，" + text
+        return text
     if rate.get("credits") is None:
         return "待询价"
     unit = {"post": "条作品", "account": "个账号", "article": "篇文章",
@@ -49,12 +53,23 @@ def _rate_text(rate):
     rate_text = f'{rate["credits"]} 积分 / {unit}'
     if rate.get("max_items") is not None:
         rate_text += f'，常规上限 {rate["max_items"]} 条 / 目标'
+    if "max_blocks" in rate:
+        rate_text += f'，最多 {rate["max_blocks"]} 档'
+    basis = rate.get("billing_basis")
+    if basis == "searched_units":
+        rate_text += "。每个关键词按成功搜索档数计费。第二档成功即使全部重复也计费，未执行或失败不计该档。整次为空或失败收 0 积分"
+    elif basis == "delivered_accounts":
+        rate_text += "。每个关键词按去重后实际交付的账号数分档，空结果或失败收 0 积分"
+    elif basis == "nonempty_list":
+        rate_text += "。只取首批，每个非空列表收一档，不足一档也收一档，空结果或失败收 0 积分"
     if "member_max_items" in rate:
         rate_text += f'，个人账号最多 {rate["member_max_items"]} 条'
     if "question_max_items" in rate:
         rate_text += f'，问题页最多 {rate["question_max_items"]} 条'
     if "directory_credits" in rate:
         rate_text += f'，仅目录 {rate["directory_credits"]} 积分 / {rate.get("directory_unit_items", "?")} 条'
+        if "directory_max_items" in rate:
+            rate_text += f'，目录每次最多 {rate["directory_max_items"]} 条'
     if "article_min_items" in rate and "article_max_items" in rate:
         rate_text += f'，按篇选购 {rate["article_min_items"]}–{rate["article_max_items"]} 篇'
     if "metrics_credits" in rate:
@@ -66,7 +81,7 @@ def render_matrix(view, *, live=False):
     rows, keys = view["platforms"], view["products"]
     label = "Paid (live)" if live else "Paid (catalog only)"
     lines = [f"# 社媒能力矩阵 {len(rows)} × {len(keys)}", "",
-             f"{label} · 公 公开，官 官方授权，本 本地，限 受限，付 可请求，付? 待核，— 无对应路径。",
+             f"{label} · 公 公开，官 官方授权，本 本地，限 受限，付 可请求，付? 待核，无付费标记表示未开放，— 无对应路径。",
              "付费状态只说明接口可请求。实际取数、数量和费用请分别核对结果、限制和报价。", "",
              "| 平台 | " + " | ".join(PRODUCTS[k].label for k in keys) + " |",
              "|---|" + "---|" * len(keys)]
@@ -80,15 +95,20 @@ def render_matrix(view, *, live=False):
                 spec, cell = PRODUCTS[k], row["products"][k]
                 command = cell.get("free_command", spec.command) if cell["free"] != "unsupported" else spec.command
                 entry = f"`{command}` · {spec.input} → {spec.evidence}。" if channel_markers(cell) != "—" else "暂无对应路径。"
+                if cell.get("paid_input") and cell["paid"] in ("available", "unknown"):
+                    entry += f"付费查询使用{cell['paid_input']}。"
                 lines.append(f"- {p} · {spec.label}　{entry}{cell['note']}")
     rates = [f"- {p} · {PRODUCTS[k].label}　{_rate_text(cell['rate'])}"
              for p, row in rows.items() for k, cell in row["products"].items() if cell.get("rate")]
     if rates:
-        lines += ["", "## 公开价目（积分）", "", "字幕和音频转写分开计价。实际预留以上限报价为准。", "", *rates]
+        lines += ["", "## 公开价目（积分）", "",
+                  "列表按有效请求量向上取整预留，通常按实际交付档数结算。搜账号、合集和热榜见各项规则。",
+                  "现成字幕和音频转写二选一，转写按开始分钟计。实际预留以上限报价为准。", "", *rates]
     if "ledger" in view:
         lines += _verification_lines(view)
     if not live:
-        lines.extend(["", "Catalog only. Run `matrix --live` to check current paid availability."])
+        lines.extend(["", "Catalog only. Run `matrix --live` for endpoint status or "
+                      "`matrix --live --rates` to check individual offers and prices."])
     return "\n".join(lines) + "\n"
 
 

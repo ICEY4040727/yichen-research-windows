@@ -504,13 +504,14 @@ def youtube_search(
     query: str,
     *,
     limit: int = 10,
+    transport: HttpTransport = public_transport,
     cmd_runner: CmdRunner = default_cmd_runner,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     data = run_ytdlp_json(f"ytsearch{min(limit, 20)}:{query}", cmd_runner=cmd_runner, extra_args=["--flat-playlist"])
     if not data:
         from .http_utils import resolve_binary
         if cmd_runner is default_cmd_runner and not resolve_binary("yt-dlp"):
-            raise PublicSourceError("yt_dlp_missing", "Install yt-dlp for public YouTube search or use an authorized source.")
+            return youtube_feeds.search_videos(query, limit, transport)
         raise PublicSourceError("search_unavailable", "YouTube search returned no readable response.")
     items: List[NormalizedItem] = []
     for entry in (data.get("entries") or [])[:limit]:

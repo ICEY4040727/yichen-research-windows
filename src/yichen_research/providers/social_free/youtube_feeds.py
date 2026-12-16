@@ -219,3 +219,49 @@ def verify_feed(root, channel_id: str, ns: dict, playlist_id: str = "") -> None:
         require(not owner or owner == channel_id)
         require(not uri or _path(uri) == "/channel/" + channel_id)
         require(owner == channel_id or feed_id == channel_id or bool(uri))
+
+
+def search_videos(query: str, limit: int, transport: HttpTransport) -> tuple:
+    """Read only primary video cards on the requested public results page."""
+    url = _ROOT + "/results?search_query=" + quote(query, safe="")
+    page = transport("GET", url, {"User-Agent": DEFAULT_UA}, None, 15.0, False)
+    _check_response(page)
+    require(page.status == 200 and page.url == url, "public_search_unavailable")
+    state = extract_assigned_json(page.text(), "var ytInitialData =") or {}
+    blocks = _get(state, "contents", "twoColumnSearchResultsRenderer", "primaryContents",
+                  "sectionListRenderer", "contents")
+    require(isinstance(blocks, list), "public_parse_failed")
+    seen, items = set(), []
+    for block in blocks:
+        cards = _get(block, "itemSectionRenderer", "contents")
+        if not isinstance(cards, list):
+            continue
+        for card in cards:
+            video = _get(card, "videoRenderer")
+            key = _get(video, "videoId")
+            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", key) or key in seen:
+                continue
+            if _get(video, "navigationEndpoint", "watchEndpoint", "videoId") != key:
+                continue
+            runs = _get(video, "title", "runs")
+            title = "".join(r["text"] for r in runs if isinstance(_get(r, "text"), str)) if isinstance(runs, list) else ""
+            if not title.strip():
+                continue
+            owners = _get(video, "ownerText", "runs")
+            owner = owners[0] if isinstance(owners, list) and owners else {}
+            cid = _get(owner, "navigationEndpoint", "browseEndpoint", "browseId")
+            name = _get(owner, "text")
+            metrics, approx, missing = extract_metrics({})
+            items.append(NormalizedItem(
+                "social", "social_free", "youtube", "search_hit", _ROOT + "/watch?v=" + key,
+                item_id=key, title=clean_text(title), author_name=clean_text(name) if isinstance(name,str) else None,
+                author_id=cid if isinstance(cid, str) and re.fullmatch(_CHANNEL,cid) else None,
+                metrics=metrics, approx_metrics=approx, missing_fields=missing,
+                extra={"public_source":"youtube-search", "content_scope":"title"}))
+            seen.add(key)
+            if len(items) >= min(limit, 20):
+                break
+        if len(items) >= min(limit, 20):
+            break
+    require(items, "empty_result")
+    return items, {}, {"backend": "youtube_public_search"}

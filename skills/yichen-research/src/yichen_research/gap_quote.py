@@ -8,7 +8,7 @@ import time
 
 from .gap_review import PRICING, Review, digest, post_key
 from .providers.social_free.catalog import normalize_platform
-from .providers.social_sba.adapter import SocialBatchProvider, _coerce_sba_profile_targets
+from .providers.social_sba.adapter import SocialBatchProvider, _coerce_sba_profile_targets, _coerce_search_queries
 from .providers.social_sba.client import DEFAULT_BASE_URL, SocialBatchError
 
 QUOTE_TTL = 900
@@ -57,7 +57,7 @@ def _default_delivery(args) -> None:
         raise ValueError("A supplement covers the default content of each input. Plan article products instead.")
 
 
-def _terms(review, positions, targets, quote, ceiling):
+def _terms(review, positions, targets, quote, ceiling, *, guarded=False):
     """Bind the exact wire inputs, server-resolved identities, limits and price to one quote."""
     raw = quote.raw
     def require(condition):
@@ -69,12 +69,23 @@ def _terms(review, positions, targets, quote, ceiling):
         return Decimal(str(value))
 
     require(raw.get("action") == review.action)
+    if review.action == "search":
+        require(raw.get("search_type", "posts") == review.params.get("search_type", "posts"))
+    budget = review.params.get("transcript_budget_credits")
+    if budget is not None:
+        terms = raw.get("transcript_pricing")
+        require(isinstance(terms, dict) and type(terms.get("transcript_budget_credits")) is int
+                and terms["transcript_budget_credits"] == budget)
     for name, expected in (("total_items", len(positions)), ("valid_items", len(positions)),
-                           ("invalid_items", 0), ("duplicate_items", 0), ("unexpanded_links", 0)):
+                           ("invalid_items", 0), ("duplicate_items", 0)):
         require(type(raw.get(name)) is int and raw[name] == expected)
     estimate = amount(quote.estimated_credits)
-    require(amount(quote.reserved_credits) >= estimate)
+    reserve = amount(quote.reserved_credits)
+    require(amount(ceiling) >= reserve >= estimate)
     require(type(raw.get("estimate_is_minimum")) is bool)
+    require(len(quote.items) == len(positions) == len(targets))
+    unexpanded = 0
+    channels_audio = False
     limit = review.params.get("limit") if review.params.get("include_posts", True) else None
     if limit is not None:
         require(type(raw.get("requested_limit")) is int and raw["requested_limit"] == limit)
@@ -82,16 +93,37 @@ def _terms(review, positions, targets, quote, ceiling):
     identities, subtotal = [], Decimal(0)
     for n, target, row in zip(positions, expected, quote.items):
         p = review.keys[n - 1][0]
-        wire_input = target["query"] if review.action == "search" else target
+        wire_input = review.keys[n - 1][1] if review.action == "search" else target
         require(isinstance(row.get("platform"), str) and normalize_platform(row["platform"]) == p)
         require(row.get("input") == wire_input and "duplicate_of" not in row and not row.get("unresolved"))
+        channels = p == "wechat_channels" and review.action == "post"
+        if row.get("unexpanded") is not None:
+            require(type(row["unexpanded"]) is bool)
+        if row.get("unexpanded"):
+            require(channels)
+            unexpanded += 1
         canonical = row.get("canonical", wire_input)
         require(isinstance(canonical, str) and canonical.strip())
+        if channels:
+            # The submitted URL must be echoed verbatim. Only the canonical URL may
+            # change from finder-preview to the same-code sph link (checked below).
+            require(guarded is True and row["platform"] == p and row.get("canonical")
+                    and wire_input == review.wire_value(*review.keys[n - 1])
+                    and row.get("valid") is True
+                    and amount(raw.get("estimated_total_credits")) == estimate
+                    and amount(raw.get("reserved_total_credits")) == reserve == estimate > 0)
+            if review.params.get("include_transcript"):
+                channels_audio = True
+                require(amount(raw.get("max_total_credits_paid_tier")) == amount(ceiling)
+                        and reserve <= amount(raw.get("max_total_credits_free_tier")) <= amount(ceiling))
+            else:
+                require(raw["estimate_is_minimum"] is False and amount(ceiling) == reserve)
         if review.action in {"comments", "post"}:
             original = post_key(p, wire_input)
             require(original and post_key(p, canonical) == original)
         elif review.action == "search":
-            require(canonical == wire_input)
+            mode = review.params.get("search_type", "posts")
+            require(canonical == wire_input and row.get("search_type", mode) == mode)
         identities.append((p, canonical))
         if limit is not None:
             effective = row.get("effective_limit")
@@ -99,6 +131,12 @@ def _terms(review, positions, targets, quote, ceiling):
             if "effective_limit" in raw:
                 require(type(raw["effective_limit"]) is int and raw["effective_limit"] == effective)
         subtotal += amount(row.get("estimated_credits"))
+    require(type(raw.get("unexpanded_links")) is int and raw["unexpanded_links"] == unexpanded)
+    if channels_audio or budget is not None:
+        maxima = [amount(row.get("max_credits_paid_tier")) for row in quote.items]
+        require(sum(maxima) == amount(ceiling) == amount(raw.get("max_total_credits_paid_tier"))
+                and all(amount(row.get("estimated_credits")) <= cap for row, cap in zip(quote.items, maxima))
+                and (budget is None or max(maxima) <= budget))
     require(subtotal == estimate and len(set(identities)) == len(positions))
     return digest([raw, ceiling]), digest(sorted(identities))
 
@@ -127,6 +165,11 @@ def _match_batch(action, count, expected, payload, batch_id, *, scope=None, requ
             return False
         platform, target = normalize_platform(row["platform"]), row["target"]
         result = row.get("result")
+        if action == "search" and scope is not None:
+            mode = scope.get("search_type", "posts")
+            if row.get("search_type", mode) != mode or (isinstance(result, dict) and (
+                    result.get("search_type", mode) != mode or result.get("query", target) != target)):
+                return False
         if isinstance(result, dict) and action in {"post", "comments"}:
             entries = [result] if action == "post" else (result.get("items") or result.get("comments") or [])
             if not isinstance(entries, list):
@@ -166,7 +209,7 @@ def quote_gaps(args):
     provider = SocialBatchProvider(api_key="", base_url=DEFAULT_BASE_URL)
     quote = provider.checked_quote(review.action, targets, review.params)
     ceiling = provider.quote_ceiling(quote, review.params)
-    terms, expected = _terms(review, positions, targets, quote, ceiling)
+    terms, expected = _terms(review, positions, targets, quote, ceiling, guarded=provider.client.guarded_orders)
     issued = int(time.time())
     binding = digest((["guarded"] if provider.client.guarded_orders else []) + [plan, issued, terms, expected])
     code = f"{plan}.{issued}.{terms}.{expected}.{binding}"
@@ -205,6 +248,8 @@ def fill_gaps(args, provider):
     else:
         _default_delivery(args)
     positions, targets = review.selected(plan, lookup=recovery is not None)
+    if not guarded and review.action == "post" and any(review.keys[n - 1][0] == "wechat_channels" for n in positions):
+        raise ValueError("Channels shares require a guarded quote.")
     if not provider.client.has_api_key:
         raise SocialBatchError("Configure the authorized SocialBatchAPI account to submit.",
                                code="missing_api_key")
@@ -213,7 +258,8 @@ def fill_gaps(args, provider):
 
     def check(quote, ceiling):
         _check_time(issued)
-        if _terms(review, positions, targets, quote, ceiling) != (terms, expected):
+        if _terms(review, positions, targets, quote, ceiling,
+                  guarded=guarded and provider.client.guarded_orders) != (terms, expected):
             raise SocialBatchError("The estimate or terms changed. Request a new quote and confirmation.",
                                    code="quote_changed")
 
@@ -221,6 +267,11 @@ def fill_gaps(args, provider):
     # so a re-quote of the same missing subset cannot create a second unresolved batch.
     action = review.action
     scope = dict(review.params)
+    # Scope echoes normalized content options. The per-video authorization stays
+    # in the selector, quote, receipt fingerprint and dispatched body instead.
+    scope.pop("transcript_budget_credits", None)
+    if action == "search":
+        scope.setdefault("sort", "relevance")
     if action == "profile" and not scope["include_posts"]:
         scope.pop("limit", None)
 
@@ -247,6 +298,7 @@ def fill_gaps(args, provider):
         if active and active[1] not in (None, recovery):
             raise ValueError("Conflicting pending batch.")
         independent_read = False
+        verified = bool(saved or (store and names and store.recorded(recovery, names)))
         if active and active[1] is None:
             # Only a matching authenticated receipt may settle an unanswered POST.
             # Never associate an arbitrary batch merely because both have the same targets.
@@ -257,10 +309,17 @@ def fill_gaps(args, provider):
             else:
                 independent_read = not store.may_settle(active[0], approval, "")
                 wire = _coerce_sba_profile_targets(targets) if action == "profile" else targets
+                if action == "search":
+                    wire = _coerce_search_queries(targets)
                 old_body = provider.client.order_body(action, wire, dict(review.params, wait=False))
                 if not provider.recover_dispatch(store, active[0], action, replay, required_batch=recovery,
                                                  read_only=independent_read, legacy_body=old_body, gap=info):
                     return provider._unconfirmed(action)
+                verified = True
+        # The batch scope does not include a per-video authorization. A manually
+        # supplied ID alone cannot establish that it belongs to this approval.
+        if "transcript_budget_credits" in review.params and not verified:
+            raise ValueError("No receipt for this transcription budget. Read the batch separately.")
         if store and names and not independent_read:
             store.name(recovery, names)  # on record before it is read: whoever comes meanwhile reads it too
         result = provider.fetch_batch(recovery, action_hint=action, wait=not args.no_wait, match=match)

@@ -258,4 +258,21 @@ yichen-research matrix --live --rates --product account_posts --format markdown
 - 列表按每个输入分别核对 `items_per_block` 和 `max_items`。LinkedIn 个人账号另看 `member_max_items`，知乎问题页另看 `question_max_items`。只有返回有效游标才可续页。
 - 公众号正文、互动、留言按篇分别核价。只取目录另看 `directory_credits` 与 `directory_unit_items`。正文价格不能套用互动或目录价格。
 - 文字稿涉及作品价。现成字幕加收字幕费，语音转写按每开始一分钟另计并可能产生媒体取回费。不要重复采购同一作品。
-- 搜账号、指定合集、热榜暂未提供付费批量。星图、巨量算数和蒲公英后台权限不包含在这些能力中。
+- 搜账号、指定合集和平台热榜各有独立报价。先核对平台是否开放，再核对目标和计费单位。不能把搜账号改成搜作品，不能将作者动态当成指定合集，也不能用普通热词搜索替代热榜。星图、巨量算数和蒲公英后台权限不包含在这些能力中。
+
+
+### 先核对数据类型
+
+以下为用户已同意分享公开输入后的匿名询价示例，不会创建订单。类型与目标必须同时相符。
+
+```sh
+yichen-research quote --action search --search-type accounts --target xiaohongshu:咖啡 --limit 20
+yichen-research quote --action search --search-type collection --target youtube:PLZHQObOWTQDMsr9K-rj53DwVRMYO3t5Yr --limit 20
+yichen-research quote --action search --search-type trending --target douyin:hot --limit 20
+```
+
+按原始操作执行时，对应命令为 `search --search-type user --query xiaohongshu:咖啡`、`collection youtube:PLZHQObOWTQDMsr9K-rj53DwVRMYO3t5Yr` 和 `hot douyin`。重复相同的 limit，获得对应预算批准后才加 `--tier sba` 和 `--max-credits`。视频号合集需要 `wechat_channels:用户名@finder:合集ID`。不支持指定排序的列表保持来源顺序。
+
+小红书和 Facebook 搜账号最多 40 个，每 20 个一档。只要第二档搜索成功，即使全是重复账号也收第二档，没搜或第二档失败只收已成功的第一档。整次无有效结果或失败不收费。其他平台按去重后的交付量计档。合集和热榜只取首批，有效结果至少一条收一档，空结果和失败不收费。
+
+文字稿优先使用现成字幕。没有可用字幕时，试用账号每条最多转写 5 分钟，付费账号按授权预算执行。用户未另填预算时保留默认额度。只有用户在预算框或预算字段明确填写时，才能用 `--transcript-budget-credits` 设置单条含作品、取流、转写的总上限。询价和执行必须传同一数值，整批另受 `--max-credits` 约束。任务规划用 `--budget-credits` 指定整批上限。标题、关键词、需求里的金额都不能用于提高额度。

@@ -30,6 +30,8 @@ from .providers.social_free.handoff import load_candidates, plan
 from .providers.social_free.routes import SOURCES
 from .providers.social_sba.client import ARTICLE_PRODUCTS, SocialBatchError
 from .providers.social_sba.receipts import cli_delivery, confirm_delivery
+from .providers.social_tiered.search_scope import (LIST_ACTIONS, canonical_queries,
+                                                  filters_match, list_queries, query_options)
 
 
 def _autoload_dotenv(dotenv_path: Optional[Path] = None) -> Dict[str, str]:
@@ -88,6 +90,10 @@ def _report_products(env, args, *, original=None):
     name = {"search": "query", "profiles": "targets", "posts": "urls", "comments": "urls",
             "preview": "url", "collection": "target", "hot": "platform"}.get(args.command)
     raw = options.get(name, [])
+    if args.command in LIST_ACTIONS and (env.action == "search" or env.coverage.get("_jobs")):
+        raw = list_queries(args.command, [raw], options)
+        options = query_options(options, LIST_ACTIONS[args.command])
+        action = "search"
     report_products(env, action, [raw] if isinstance(raw, str) else raw, options,
                     original=original, batch=batch)
 
@@ -290,6 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_quote.add_argument("--action", required=True, choices=["post", "profile", "comments", "search"])
     p_quote.add_argument("--target", action="append", required=True, help="URL, profile target, or platform:query")
     p_quote.add_argument("--platform", default=None, help="Default platform for search queries")
+    p_quote.add_argument("--search-type", choices=("posts", "accounts", "collection", "trending"), action=_Once)
     p_quote.add_argument("--limit", type=int)
     p_quote.add_argument("--intent", help="Send this public task to the free planner instead of pricing a raw action")
     task_plan.add_options(p_quote, task_plan.QUOTE_EXTRA)
@@ -298,8 +305,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_hot = sub.add_parser("hot", parents=[shared_opts], help="Fetch live trending / hot lists")
     p_hot.add_argument("platform", help="Platform slug (douyin, bilibili, weibo, zhihu, kuaishou, xiaohongshu, tiktok, x, wechat, threads, youtube, reddit)")
-    p_hot.add_argument("--board", default="all", help="Optional sub-board")
-    p_hot.add_argument("--region", default="US", help="Region code (e.g. US, JP, GB)")
+    p_hot.add_argument("--board", default="all", action=_Once, help="Optional public sub-board")
+    p_hot.add_argument("--region", action=_Once, help="Public regional chart only (e.g. US, JP, GB)")
     p_hot.add_argument("--limit", type=int, default=30)
 
     p_coll = sub.add_parser("collection", parents=[shared_opts], help="Fetch public collection, subreddit, list, channel, or daily feed")
@@ -318,6 +325,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_posts.add_argument("urls", nargs="+")
     p_posts.add_argument("--platform", default=None)
     p_posts.add_argument("--include-transcript", action="store_true")
+    for reader in (p_posts, p_quote):
+        reader.add_argument("--transcript-budget-credits", type=int, action=_Once,
+                            help="Total credits per video including the post, with --include-transcript only")
     p_posts.add_argument("--include-media", action="store_true", help="Include direct media/audio URLs where available")
     p_posts.add_argument("--expand-thread", action="store_true", help="Expand full X thread")
     p_posts.add_argument("--no-wait", action="store_true", help="Return batch_id immediately if queued")
@@ -352,7 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch = sub.add_parser("search", parents=[shared_opts], help="Cross-platform keyword, creator, company, job, or ad search")
     p_srch.add_argument("--query", action="append", required=True, help="Format: platform:keyword (or pair with --platform)")
     p_srch.add_argument("--platform", default=None)
-    p_srch.add_argument("--search-type", default="content", choices=["content", "user", "topic", "company", "ads", "posts"],
+    p_srch.add_argument("--search-type", default="content", action=_Once,
+                        choices=["content", "user", "accounts", "topic", "company", "ads", "posts"],
                         help="LinkedIn defaults to jobs. Use posts for free public posts and articles.")
     p_srch.add_argument("--read-limit", type=int, default=2, help="Optional public body reads per query, 0 to 10")
     p_srch.add_argument("--recheck-cache", action="store_true",
@@ -371,7 +382,11 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--candidates", metavar="FILE", help="Use supplied public search JSON instead of indexes (- for stdin)")
         command.add_argument("--cache-hours", type=int, default=0, help="Opt in to historical public links on failure, 1–168 hours")
 
-    for command in (p_posts, p_prof, p_comm, p_srch):
+    for command in (p_hot, p_coll):
+        command.add_argument("--no-wait", action="store_true")
+        command.add_argument("--idempotency-key", action=_Once)
+
+    for command in (p_posts, p_prof, p_comm, p_srch, p_hot, p_coll):
         command.add_argument("--max-credits", type=int, action=_Once,
                              help="Approve a paid fallback up to this many credits (default off)")
         follow = command.add_mutually_exclusive_group()
@@ -453,6 +468,21 @@ def _run(argv: Optional[List[str]] = None) -> int:
                     and not (args.fill_gaps or args.recover_batch)):
                 raise ValueError("Plan the task first. For exact paid profiles specify --no-posts, --with-posts, --history-only or --products.")
         page_options = {}
+        budget = getattr(args, "transcript_budget_credits", None)
+        if budget is not None:
+            if (not args.include_transcript or getattr(args, "action", "post") != "post"
+                    or not 1 <= budget <= 10**10):
+                raise ValueError("Use --transcript-budget-credits 1..10000000000 with --include-transcript on posts.")
+            page_options["transcript_budget_credits"] = budget
+        if args.command == "quote" and args.search_type is not None:
+            if args.action != "search" or args.intent is not None:
+                raise ValueError("--search-type requires a raw search quote.")
+            mode = "content" if args.search_type == "posts" else args.search_type
+            args.target = canonical_queries(args.target, mode, args.platform)
+            args.platform = None
+            page_options["search_type"] = mode
+        if args.command == "search" and args.search_type == "accounts":
+            args.search_type = "user"  # public providers and offline discovery use this spelling
         if args.command == "quote" and args.intent is not None:
             if not args.intent.strip() or any((args.no_posts, args.products, args.include_transcript, args.history_only, args.cursor)):
                 raise ValueError("Use plan with the complete intent instead of mixing raw options.")
@@ -539,7 +569,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 args.tier != "free" or args.command not in
                 {"search", "collection", "doctor", "posts", "profiles", "comments", "preview", "hot"}):
             raise ValueError("Recovery options require --tier free on a read or doctor command.")
-        if getattr(args, "search_type", None) == "posts" and args.tier != "free":
+        if args.command == "search" and args.search_type == "posts" and args.tier != "free":
             raise ValueError("LinkedIn public post discovery requires --tier free.")
         if within and (offline_plan or supplied is not None or cache_hours or args.state_file or len(args.query) != 1
                        or args.sort != "relevance" or args.search_type != "content" or args.location or args.region):
@@ -779,26 +809,6 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 include_transcript=args.include_transcript, include_posts=not args.no_posts))
             _emit(terms)
             return 0
-        if args.command == "hot":
-            env = provider.fetch(
-                "hot",
-                [args.platform],
-                board=args.board,
-                region=args.region,
-                limit=args.limit,
-                tier=eff_tier,
-            )
-            return _deliver(env, args)
-        if args.command == "collection":
-            env = provider.fetch(
-                "collection",
-                [args.target],
-                platform=args.platform,
-                feed_kind=args.feed_kind,
-                limit=args.limit,
-                tier=eff_tier,
-            )
-            return _deliver(env, args)
         if args.command == "preview":
             env = provider.fetch(
                 "preview",
@@ -814,6 +824,33 @@ def _run(argv: Optional[List[str]] = None) -> int:
             execution["_retry"] = True
         if getattr(args, "close_unsubmitted", False):
             execution["_close"] = True
+        if args.command in LIST_ACTIONS or (args.command == "search" and args.search_type == "user"):
+            mode = LIST_ACTIONS.get(args.command, "accounts")
+            if args.provider == "social_free":
+                provider = reg.get("social_tiered")  # same public provider, with list identity checks
+            execution.update(limit=args.limit, tier=eff_tier, wait=not args.no_wait,
+                             idempotency_key=args.idempotency_key)
+            if eff_tier == "sba":
+                if not filters_match(vars(args)):
+                    raise ValueError("This paid search cannot apply the requested filters.")
+                if args.command == "search":
+                    targets = canonical_queries(args.query, mode, args.platform)
+                else:
+                    targets = list_queries(args.command, [args.platform if args.command == "hot" else args.target], vars(args))
+                return _deliver(provider.search(targets, search_type=mode, **execution), args)
+            if args.command in LIST_ACTIONS:
+                if args.command == "hot":
+                    targets = [args.platform]
+                    execution.update(board=args.board)
+                    if args.region is not None:
+                        execution["region"] = args.region
+                else:
+                    targets = [args.target]
+                    execution.update(platform=args.platform, feed_kind=args.feed_kind)
+                return _deliver(provider.fetch(args.command, targets, **execution), args)
+            return _deliver(provider.search(args.query, platform=args.platform, search_type=args.search_type,
+                                            read_limit=args.read_limit, location=args.location, region=args.region,
+                                            sort=args.sort, **execution), args)
         if args.command == "posts":
             env = provider.fetch(
                 "post",

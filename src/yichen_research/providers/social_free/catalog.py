@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from copy import deepcopy
 
-from ...core.products import PRODUCTS, PAID_PRODUCTS, rate_details
+from ...core.products import PRODUCTS, PAID_PRODUCTS, SEARCH_TARIFFS, rate_details, tariff_field
 from .product_sources import source_info
 
 
@@ -174,15 +174,32 @@ class PlatformTierCoverage:
     non_commercial_tier1: bool = False  # True for Reddit Arctic Shift公益库
 
 
+# Offline eligibility only. No tariff or live availability is cached here.
+_SEARCH_PLATFORMS = {
+    "search_accounts": frozenset(ALL_SOCIAL_PLATFORMS) - {"linkedin", "wechat_channels"},
+    "collection": {"youtube", "tiktok", "douyin", "wechat_channels"},
+    "trending": {"tiktok", "threads", "x", "reddit", "xiaohongshu", "douyin",
+                 "bilibili", "weibo", "zhihu", "kuaishou"},
+}
+
+
 def _cells(platform: str) -> dict:
     result = {}
     for product, spec in PRODUCTS.items():
         cell = dict(source_info(platform, product))
-        cell["paid"] = "unknown" if spec.paid_action else "unavailable"
+        eligible = spec.paid_action and platform in _SEARCH_PLATFORMS.get(product, ALL_SOCIAL_PLATFORMS)
+        cell["paid"] = "unknown" if eligible else "unavailable"
+        if eligible and product == "collection":
+            cell["paid_input"] = {"wechat_channels": "用户名@finder:合集ID", "douyin": "作者合集 ID"}.get(
+                platform, "播放列表 ID")
+        elif eligible and product == "trending":
+            cell["paid_input"] = "平台默认榜单，查询值固定为 hot"
+        elif eligible and product == "search_accounts":
+            cell["paid_input"] = "账号关键词，支持 user 或 accounts"
         if platform == "linkedin" and product == "search_posts":
             cell["free_command"] = "search --search-type posts --query"
-        if product in ("comments", "account_posts", "search_posts", "collection", "trending"):
-            cell["paid_pagination"] = ("unavailable" if not spec.paid_action else
+        if product in ("comments", "account_posts", "search_posts") or product in SEARCH_TARIFFS:
+            cell["paid_pagination"] = ("unavailable" if not eligible else
                                        "if_cursor" if platform == "wechat" and product == "account_posts"
                                        else "single_request")
         result[product] = cell
@@ -238,8 +255,23 @@ def paid_supported(platform: str, product_ids, *, matrix=None) -> bool:
     return bool(product_ids) and all(cells.get(k, {}).get("paid") in allowed for k in product_ids)
 
 
-def paid_availability(status: Dict[str, Any], pricing: Optional[dict] = None) -> Dict[str, Dict[str, Any]]:
-    """Overlay status and optional public prices. Endpoint health never proves delivery."""
+def _product_state(product, state, row, rate):
+    """A missing subtype is unknown. An explicit null tariff means it is not offered."""
+    if state != "available":
+        return state
+    if row is None:  # Legacy status-only readers know the four base actions.
+        return "unknown" if product in SEARCH_TARIFFS else state
+    field = tariff_field(product, row)
+    if field in row and row[field] is None:
+        return "unavailable"
+    if field not in row or not rate:
+        return "unknown"
+    return state
+
+
+def paid_availability(status: Dict[str, Any], pricing: Optional[dict] = None, *,
+                      include_rates: bool = True) -> Dict[str, Dict[str, Any]]:
+    """Check endpoint health and product offers separately, even when hiding rates."""
     rows = {normalize_platform(p["platform"]): p for p in status.get("platforms") or []
             if isinstance(p, dict) and isinstance(p.get("platform"), str)}
     if not rows:
@@ -251,13 +283,19 @@ def paid_availability(status: Dict[str, Any], pricing: Optional[dict] = None) ->
     for platform, entry in matrix.items():
         data = rows.get(platform) or {}
         actions = data.get("actions")
+        tariff = rates.get(platform, {})
         paused = data.get("paused_actions", [])
-        if not isinstance(actions, list) or not isinstance(paused, list):
+        price_paused = tariff.get("paused_actions", [])
+        if not all(isinstance(v, list) for v in (actions, paused, price_paused)):
             entry.update(paid_available=None, paid_paused=None)
             continue
-        paused = set(x for x in paused if isinstance(x, str))
-        if data.get("available") is False or data.get("status") in {"paused", "offline", "unavailable", "down"}:
+        paused = {x for x in paused + price_paused if isinstance(x, str)}
+        if (data.get("available") is False or tariff.get("available") is False
+                or any(r.get("status") in ("paused", "offline", "unavailable", "down") for r in (status, data))):
             paused.update(entry["paid"])
+        elif (any(r.get("status", "operational") != "operational" for r in (status, data))
+              or any(r.get("available", True) is not True for r in (data, tariff))):
+            actions = []
         entry["paid_available"] = [a for a in entry["paid"] if a in actions and a not in paused]
         entry["paid_paused"] = sorted(paused)
         for k, route in PAID_PRODUCTS.items():
@@ -268,9 +306,11 @@ def paid_availability(status: Dict[str, Any], pricing: Optional[dict] = None) ->
                 entry["paid_products"][k] = cell["paid"]
                 continue
             state = "paused" if route in paused else "available" if route in actions else "unknown"
-            cell["paid"] = entry["paid_products"][k] = state
-            if platform in rates:
-                cell["rate"] = rate_details(k, rates[platform], prices.get("stt_per_minute_credits"))
+            rate = rate_details(k, tariff, prices.get("stt_per_minute_credits")) if tariff else {}
+            cell["paid"] = entry["paid_products"][k] = _product_state(
+                k, state, tariff if pricing is not None else None, rate)
+            if include_rates and rate and state == "available":
+                cell["rate"] = rate
     return matrix
 
 

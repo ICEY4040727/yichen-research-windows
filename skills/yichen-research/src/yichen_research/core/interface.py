@@ -20,7 +20,8 @@ from typing import Any, Dict, List, Optional
 
 
 SCHEMA_VERSION = "1.0.0"
-CHARGE_FIELDS = ("idempotent_replayed", "batch_lookup", "new_charged_credits", "new_charged_usd")
+CHARGE_FIELDS = ("idempotent_replayed", "batch_lookup", "new_charged_credits", "new_charged_usd",
+                 "search_type", "search_receipts")
 
 
 # Keep a compact, shared subset usable by both Python and the visible page reader.
@@ -244,12 +245,16 @@ class QuoteResult:
                 out[key] = self.raw[key]
         # Report coverage separately from the requested limit, without
         # echoing public inputs or untrusted provider text into agent prompts.
+        if self.action == "search" and self.raw.get("search_type") in ("accounts", "collection", "trending", "posts"):
+            out["search_type"] = self.raw["search_type"]
         units = []
         for index, row in enumerate(self.items):
             if not isinstance(row, dict) or not row.get("valid", True):
                 continue
             terms = {key: row[key] for key in ("effective_limit", "billing_unit_items", "reserved_pages")
                      if type(row.get(key)) is int}
+            if self.action == "search" and row.get("billing_basis") in ("searched_units", "delivered_accounts", "nonempty_list"):
+                terms["billing_basis"] = row["billing_basis"]
             if terms:
                 units.append({"index": index, **terms})
         if units:
@@ -267,6 +272,7 @@ class QuoteResult:
                     "caption_addon_varies_by_platform", "speech_to_text_per_minute_credits",
                     "free_tier_max_minutes_per_item", "paid_tier_max_minutes_per_item",
                     "speech_to_text_per_minute_usd", "caption_addon_usd",
+                    "transcript_budget_credits", "default_transcription_credits", "stt_media_credits_by_platform",
                 ) if k in pricing
             }
             if pricing.get("speech_to_text_per_minute_credits"):
@@ -473,8 +479,16 @@ class NormalizedItem:
             "embedded_channels_cards",
         }
         pub_extra = {k: v for k, v in self.extra.items() if k in _PUBLIC_EXTRA_KEYS and v not in (None, "", [], {})}
-        if self.provider_id == "social_free" and self.extra.get("_collection_member") is True:
+        if self.provider_id in ("social_free", "social_sba") and self.extra.get("_collection_member") is True:
             pub_extra["collection_member"] = True
+        if self.provider_id == "social_sba":
+            if self.extra.get("search_type") in ("accounts", "collection", "trending"):
+                pub_extra["search_type"] = self.extra["search_type"]
+            for key in ("position", "hot_value", "volume", "video_count", "post_count"):
+                if type(self.extra.get(key)) is int:
+                    pub_extra[key] = self.extra[key]
+            if type(self.extra.get("verified")) is bool:
+                pub_extra["verified"] = self.extra["verified"]
         pub_extra.update(self.public_evidence())
         if pub_extra:
             out["extra"] = pub_extra

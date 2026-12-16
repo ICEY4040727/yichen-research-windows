@@ -94,6 +94,8 @@ class ReceiptStore:
             conn.execute("""CREATE TABLE IF NOT EXISTS dispatch (
                 account TEXT, operation TEXT, body_hash TEXT, key_hash TEXT, generated_key TEXT,
                 guarded INTEGER, created REAL, details TEXT, PRIMARY KEY(account, operation))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS search_bindings (
+                account TEXT, operation TEXT, scope TEXT, PRIMARY KEY(account, operation))""")
             conn.execute("CREATE TABLE IF NOT EXISTS journal (name TEXT PRIMARY KEY, value REAL)")
             now = time.time()
             if "purchases" not in earlier:
@@ -192,6 +194,16 @@ class ReceiptStore:
             if key and hashlib.sha256(key.encode()).hexdigest() == row[1]:
                 return dict(body_hash=row[0], key=key, guarded=bool(row[3]), created=row[4], gap=json.loads(row[5]))
 
+    def search_binding(self, batch):
+        """A direct batch read must honor the same paid subset as an automatic resume."""
+        with self._transaction() as db:
+            rows = db.execute("SELECT DISTINCT s.scope FROM search_bindings s JOIN purchases p "
+                              "USING(account, operation) WHERE s.account=? AND p.batch=?",
+                              (self.account, batch)).fetchall()
+        if len(rows) > 1:
+            raise Unrecorded("Conflicting search scopes for this batch.", "search_scope_mismatch")
+        return json.loads(rows[0][0]) if rows else None
+
     def recorded(self, batch, names):
         """A caller-supplied ID is not evidence of scope."""
         with self._transaction() as db:
@@ -242,7 +254,8 @@ class ReceiptStore:
 
     def reserve(self, action: str, targets: list, params: Dict[str, Any], *, original: Optional[str] = None, gap=None,
                 issued: Optional[float] = None, approval: Optional[str] = None,
-                inspect_only=False, dispatch=None, canonical=None, started=None, prior=None) -> Tuple[str, Optional[str], bool]:
+                inspect_only=False, dispatch=None, canonical=None, started=None, prior=None,
+                equivalent=None) -> Tuple[str, Optional[str], bool]:
         """Atomically bind the original auto request and the actual paid subset to one operation.
 
         ``issued`` is when the approval behind this request was issued, in whole seconds. A purchase
@@ -255,6 +268,16 @@ class ReceiptStore:
         fingerprint = self.fingerprint(action, targets, params)
         names = self.names(action, targets, params, (gap or {}).get("expected") or canonical)
         recorded = self._recorded(names)
+        identities = {fingerprint, original or fingerprint}
+        if equivalent:
+            # The same per-video ceiling can be spelled explicitly or left to the
+            # server. Match both legacy spellings under the same reservation lock.
+            aliases = self.names(action, targets, equivalent, (gap or {}).get("expected") or canonical)
+            identities.add(self.fingerprint(action, targets, equivalent))
+            if original == names[0]:
+                identities.add(aliases[0])
+            names.extend(aliases)
+            recorded.extend(self._recorded(aliases))
         if prior is not None:
             # Never write non-canonical aliases. Only accept a prior exact receipt.
             names.extend(self.names(action, targets, prior, (gap or {}).get("expected") or canonical))
@@ -352,8 +375,11 @@ class ReceiptStore:
                 db.execute("INSERT INTO dispatch VALUES (?,?,?,?,?,?,?,?)",
                            (self.account, operation, dispatch["body_hash"], hashlib.sha256(key.encode()).hexdigest(),
                             retain, int(dispatch["guarded"]), now, json.dumps(gap)))
+                if dispatch.get("search"):
+                    db.execute("INSERT INTO search_bindings VALUES (?,?,?)",
+                               (self.account, operation, json.dumps(dispatch["search"], sort_keys=True)))
 
-            for identity in {fingerprint, original or fingerprint}:
+            for identity in identities:
                 db.execute("INSERT INTO pending VALUES (?,?,?,NULL)", (self.account, identity, operation))
             for written in recorded:
                 db.execute("INSERT INTO purchases VALUES (?,?,?,NULL,NULL,'order',?,?)",
@@ -425,3 +451,5 @@ class ReceiptStore:
             db.execute("DELETE FROM purchases WHERE account=? AND delivered<?", (self.account, now - KEPT))
             db.execute("DELETE FROM dispatch WHERE account=? AND NOT EXISTS (SELECT 1 FROM purchases p "
                        "WHERE p.account=dispatch.account AND p.operation=dispatch.operation)", (self.account,))
+            db.execute("DELETE FROM search_bindings WHERE account=? AND NOT EXISTS (SELECT 1 FROM dispatch d "
+                       "WHERE d.account=search_bindings.account AND d.operation=search_bindings.operation)", (self.account,))

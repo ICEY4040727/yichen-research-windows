@@ -6,6 +6,8 @@ import math
 import re
 
 from .gap_review import post_key
+from .core.products import SEARCH_PRODUCTS
+from .providers.social_tiered.search_scope import LIST_ACTIONS
 
 
 def _identity(item):
@@ -13,6 +15,9 @@ def _identity(item):
     if kind == "search_hit":
         kind = "post"
     identifier = item.get("item_id")
+    if kind == "hot_topic":
+        # Public boards sometimes use the rank as an ID. Different topics may share it.
+        return None
     if kind == "comment":
         parent = post_key(item["platform"], item.get("canonical_url"))
         if not parent or not isinstance(identifier, str) or not identifier.strip():
@@ -76,9 +81,21 @@ def merge_gaps(free, supplement):
     follow = free.get("follow_up")
     plan = follow.get("plan") if isinstance(follow, dict) else None
     selected = supplement.get("supplement_inputs")
+    mode = follow.get("search_type") if isinstance(follow, dict) else None
+    action = free.get("action")
+    if mode is not None:
+        product = SEARCH_PRODUCTS.get(mode) if isinstance(mode, str) else None
+        jobs = supplement.get("input_delivery")
+        if (not product or mode == "posts" or action not in ("search", "collection", "hot")
+                or LIST_ACTIONS.get(action, "accounts") != mode
+                or not isinstance(jobs, list) or not jobs
+                or any(not isinstance(job, dict) or not isinstance(job.get("products"), dict)
+                       or set(job["products"]) != {product} for job in jobs)):
+            raise ValueError("The supplement must deliver the reviewed search product.")
+        action = "search"
     if (not isinstance(plan, str) or not re.fullmatch(r"g1\.[1-9]\d*(?:-[1-9]\d*)*\.[0-9a-f]{32}", plan, re.ASCII)
             or supplement.get("supplement_plan") != plan or free.get("billing") or free.get("batch_id")
-            or free.get("action") != supplement.get("action")
+            or action != supplement.get("action")
             or not isinstance(selected, list) or not selected or not all(type(n) is int for n in selected)
             or selected != sorted(set(selected))
             or not set(selected) <= set(map(int, plan.split(".")[1].split("-")))):

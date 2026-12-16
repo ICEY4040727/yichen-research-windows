@@ -24,12 +24,89 @@ from ...core.normalize import (
     normalize_timestamp,
 )
 from ...core.products import requested_products
-from ..social_free.catalog import normalize_platform, to_sba_platform, paid_availability, paid_supported
+from ..social_free.catalog import (
+    normalize_platform, parse_target_with_platform, to_sba_platform, paid_availability, paid_supported,
+)
 from ..social_free.http_utils import redact_secrets, sanitize_public_target
 from .client import (SocialBatchClient, SocialBatchError, TransportFn, article_products,
-                     order_sort, projected_fields, valid_cursor)
+                     order_sort, projected_fields, search_fields, search_mode, valid_cursor)
+from . import search_contract
 from .free_preview import preview_single_url
 from .receipts import ReceiptStore, Unrecorded
+
+
+def _audio_budget(action, options):
+    amount = options.get("transcript_budget_credits")
+    if amount is None:
+        return {}
+    if (action not in ("post", "posts") or options.get("include_transcript") is not True
+            or type(amount) is not int or not 1 <= amount <= 10**10):
+        raise SocialBatchError("Use a positive per-video budget with transcription only.", code="invalid_budget")
+    return {"transcript_budget_credits": amount}
+
+
+def _check_channels_targets(targets, rows):
+    """Match the submitted share code, even when both quote echoes were truncated."""
+    from ...gap_review import post_key
+    for target, row in zip(targets, rows):
+        if not isinstance(row, dict) or row.get("valid") is False:
+            continue
+        target = str(target)
+        if not (target.startswith(("https://weixin.qq.com/sph/", "https://channels.weixin.qq.com/finder-preview/"))
+                or (row.get("platform") == "wechat_channels" and row.get("unexpanded"))):
+            continue
+        identity = post_key("wechat_channels", target)
+        if (not identity or row.get("platform") != "wechat_channels" or row.get("input") != target
+                or post_key("wechat_channels", row.get("canonical")) != identity):
+            raise SocialBatchError("The Channels share code changed in the quote.", code="invalid_quote")
+
+
+def _equivalent_audio_params(q, params):
+    """A purchase alias only. Keep the original quote, approval and POST hash intact."""
+    if not params.get("include_transcript"):
+        return None
+    terms = q.raw.get("transcript_pricing") or {}
+    if terms.get("paid_tier_max_minutes_per_item") is not None:
+        return None
+    rows = [r for r in q.items if "duplicate_of" not in r]
+    caps = {r.get("max_credits_paid_tier") for r in rows}
+    if len(caps) != 1:
+        return None  # A mixed batch need not have a single equivalent per-video cap.
+    cap = caps.pop()
+    if type(cap) is not int or cap <= 0:
+        return None
+    if "transcript_budget_credits" not in params:
+        return dict(params, transcript_budget_credits=cap)
+    # Older journals contain just the omitted-budget identity. Check whether the
+    # explicit allowance matches the server default on every distinct video.
+    addons = terms.get("caption_addon_credits_by_platform")
+    media = terms.get("stt_media_credits_by_platform")
+    default = terms.get("default_transcription_credits")
+    if (not isinstance(addons, dict) or not isinstance(media, dict)
+            or type(default) is not int or params["transcript_budget_credits"] != cap):
+        return None
+    for row in rows:
+        initial = row.get("estimated_credits")
+        addon, fee = addons.get(row["platform"]), media.get(row["platform"])
+        if (not all(type(v) is int and v >= 0 for v in (initial, addon, fee))
+                or not fee <= addon <= initial or max(initial, initial - addon + fee + default) != cap):
+            return None
+    return {k: v for k, v in params.items() if k != "transcript_budget_credits"}
+
+
+def _fixed_channels_post(q):
+    # A Channels share code fixes the platform but cannot establish deduplication.
+    # The full initial hold is payable. No cross-platform shortener qualifies.
+    from ...gap_review import post_key
+    rows = [i for i in q.items if i.get("unexpanded") is True]
+    return (q.action == "post" and q.raw.get("estimate_is_minimum") is False
+            and type(q.raw.get("unexpanded_links")) is int and len(rows) == q.raw["unexpanded_links"]
+            and len(rows) > 0 and len(q.items) == q.valid_items
+            and type(q.reserved_credits) is int and q.reserved_credits == q.estimated_credits > 0
+            and all(i.get("platform") == "wechat_channels"
+                    and post_key("wechat_channels", i.get("input"))
+                    and post_key("wechat_channels", i["input"]) == post_key("wechat_channels", i.get("canonical"))
+                    for i in rows))
 
 
 class SocialBatchProvider(ResearchProvider):
@@ -100,7 +177,10 @@ class SocialBatchProvider(ResearchProvider):
             raise SocialBatchError("No paid quote for this product.", code="unsupported_filter")
         if act == "search":
             queries = _coerce_search_queries(targets, default_platform=options.get("platform"))
-            raw = self.client.quote("search", queries=queries, limit=options.get("limit"))
+            mode = search_mode(options.get("search_type"))
+            raw = self.client.quote("search", queries=queries, limit=options.get("limit"),
+                                    **({"search_type": mode} if mode != "posts" else {}))
+            search_contract.check_quote(raw, queries, mode, options.get("limit"))
         elif act in {"profile", "profiles"}:
             norm_targets = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
             raw = self.client.quote(
@@ -115,9 +195,12 @@ class SocialBatchProvider(ResearchProvider):
                 act,
                 urls=[str(t) for t in targets],
                 include_transcript=options.get("include_transcript"),
+                **_audio_budget(act, options),
                 **({"products":options["products"]} if "products" in options else {}),
                 limit=options.get("limit"),
             )
+            if act in ("post", "posts"):
+                _check_channels_targets(targets, raw.get("items") or [])
         return QuoteResult(
             provider_id=self.provider_id,
             action=str(raw.get("action") or act),
@@ -150,14 +233,21 @@ class SocialBatchProvider(ResearchProvider):
 
     @staticmethod
     def _check_filters(action: str, options: Dict[str, Any]) -> None:
+        _audio_budget(action, options)
         if action == "comments" and options.get("include_replies"):
             raise SocialBatchError("Paid comments have no reply-expansion option.", code="unsupported_filter")
-        if action == "search" and (options.get("search_type", "content") != "content"
-                                   or options.get("location") or options.get("region")):
-            raise SocialBatchError(
-                "Paid search accepts content keywords only, without location or region filters.",
-                status_code=400, code="unsupported_filter",
-            )
+        if action == "search":
+            mode = search_mode(options.get("search_type"), options.get("sort"))
+            if options.get("location") or options.get("region"):
+                raise SocialBatchError("Paid search has no location or region filters.", status_code=400,
+                                       code="unsupported_filter")
+            if mode != "posts":
+                if (options.get("board", "all") != "all" or options.get("within")
+                        or options.get("feed_kind", "all") != "all"):
+                    raise SocialBatchError("Paid search cannot honor these list filters.", code="unsupported_filter")
+                limit = options.get("limit", 20)
+                if type(limit) is not int or not 1 <= limit <= 50:
+                    raise SocialBatchError("Choose an integer limit from 1 to 50.", code="invalid_limit")
         if action in {"profile", "profiles"} and options.get("feed_kind", "all") != "all":
             raise SocialBatchError("Paid profiles do not support feed filters.", code="unsupported_filter")
         if action in {"post", "posts"} and (options.get("expand_thread") or options.get("include_media")):
@@ -166,8 +256,9 @@ class SocialBatchProvider(ResearchProvider):
     def checked_quote(self, action: str, targets: List[Any], params: Dict[str, Any]) -> QuoteResult:
         """Validate availability and a complete quote without submitting a job."""
         try:
-            live = paid_availability(self.client.status())
             products = requested_products(action, params)
+            typed = action == "search" and search_mode(params.get("search_type")) != "posts"
+            live = paid_availability(self.client.status(), self.client.pricing() if typed else None)
             q = self.quote(action, targets, **params)
         except (SocialBatchError, KeyError, ValueError, TypeError, AttributeError) as exc:
             raise SocialBatchError("Preflight failed before submission. " + redact_secrets(exc),
@@ -177,6 +268,11 @@ class SocialBatchProvider(ResearchProvider):
                 or not all(isinstance(item, dict) and item.get("valid") is True for item in q.items)):
             raise SocialBatchError("Some targets could not be quoted. Check the quote before submitting.",
                                    code="invalid_quote", payload=q.to_public_dict())
+        if action == "post" and q.raw.get("unexpanded_links"):
+            if not self.client.guarded_orders or any(
+                    row.get("unexpanded") and row.get("input") != target
+                    for target, row in zip(targets, q.items)):
+                raise SocialBatchError("Unable to bind the unexpanded link to this order.", code="budget_unknown")
         for item in q.items:
             if params.get("products") and (item.get("billing_unit") != "article"
                     or set(item.get("product_credits") or {}) != set(params["products"])):
@@ -190,7 +286,12 @@ class SocialBatchProvider(ResearchProvider):
                 required = ("account_posts",) if action == "profile" else ("post",)
             if not paid_supported(item.get("platform"), required, matrix=live):
                 raise SocialBatchError(f"{item.get('platform')} {action} is unavailable.", code="action_unavailable")
+            if typed:
+                rate = live[normalize_platform(item["platform"])]["products"][required[0]]["rate"]
+                search_contract.check_terms(item, rate, params.get("limit", 20))
         reserve = q.reserved_credits if q.reserved_credits is not None else 0
+        if typed and not (sum(row["estimated_credits"] for row in q.items) == q.estimated_credits == reserve):
+            raise SocialBatchError("The search quote totals differ from its rows.", code="invalid_quote")
         if not all(type(value) in (float, int) and math.isfinite(value) and value >= 0
                    for value in (q.estimated_credits, reserve)):
             raise SocialBatchError("No upper bound available.", code="budget_unknown")
@@ -207,11 +308,34 @@ class SocialBatchProvider(ResearchProvider):
             rate = terms.get("speech_to_text_per_minute_credits")
             maxima = [q.raw[k] for k in ("max_total_credits_paid_tier", "max_total_credits_free_tier")
                       if q.raw.get(k) is not None]
-            if (not all(type(v) in (float, int) and v > 0 and math.isfinite(v) for v in (minutes, rate))
-                    or not all(type(v) in (float, int) and v >= 0 and math.isfinite(v) for v in maxima)):
-                raise SocialBatchError("Cannot bound speech-to-text cost.", code="budget_unknown")
-            ceiling = max([ceiling + minutes * rate * q.valid_items] + maxima)
-        elif q.raw.get("estimate_is_minimum") or q.raw.get("unexpanded_links"):
+            amount = _audio_budget("post", params).get("transcript_budget_credits")
+            if minutes is None:
+                # Current servers bind a monetary ceiling per item. An absent
+                # legacy minute cap alone never authorizes an unlimited purchase.
+                paid = q.raw.get("max_total_credits_paid_tier")
+                per_item = [row.get("max_credits_paid_tier") for row in q.items
+                            if "duplicate_of" not in row]
+                if not (len(maxima) == 2 and type(rate) is int and rate > 0
+                        and "paid_tier_max_minutes_per_item" in terms
+                        and "transcript_budget_credits" in terms
+                        and terms["transcript_budget_credits"] == amount
+                        and type(terms["transcript_budget_credits"]) is type(amount)
+                        and type(terms.get("default_transcription_credits")) is int
+                        and terms["default_transcription_credits"] > 0
+                        and all(type(v) is int and v >= ceiling for v in maxima)
+                        and 0 < q.raw["max_total_credits_free_tier"] <= paid
+                        and per_item and all(type(v) is int and v > 0 for v in per_item)
+                        and sum(per_item) == paid
+                        and (amount is None or max(per_item) <= amount)):
+                    raise SocialBatchError("Cannot verify transcription spending limits.", code="budget_unknown")
+                ceiling = paid
+            else:
+                if (amount is not None or not all(type(v) in (float, int) and v > 0 and math.isfinite(v)
+                                                   for v in (minutes, rate))
+                        or not all(type(v) in (float, int) and v >= 0 and math.isfinite(v) for v in maxima)):
+                    raise SocialBatchError("Cannot bound speech-to-text cost.", code="budget_unknown")
+                ceiling = max([ceiling + minutes * rate * q.valid_items] + maxima)
+        elif q.raw.get("estimate_is_minimum") or (q.raw.get("unexpanded_links") and not _fixed_channels_post(q)):
             raise SocialBatchError("Only a minimum estimate is available.", code="budget_unknown")
         if not math.isfinite(ceiling):
             raise SocialBatchError("No finite upper bound.", code="budget_unknown")
@@ -274,6 +398,7 @@ class SocialBatchProvider(ResearchProvider):
             params["fields"] = projected_fields(options.get("fields"))
         if action == "post":
             params["include_transcript"] = bool(options.get("include_transcript"))
+            params.update(_audio_budget(action, options))
         else:
             params["limit"] = int(options.get("limit", 20))
             if action == "profile":
@@ -287,6 +412,12 @@ class SocialBatchProvider(ResearchProvider):
             else:
                 params["sort"] = (options.get("sort", "relevance" if action == "search" else "popular")
                                   if legacy else order_sort(action, options.get("sort")))
+                if action == "search":
+                    mode = search_mode(options.get("search_type"), params["sort"])
+                    if mode != "posts":
+                        params["search_type"] = mode
+                        if not legacy:
+                            params["fields"] = search_fields(params["fields"])
         return params
 
     def request_identity(self, action: str, targets: List[Any], options: Dict[str, Any]) -> Optional[str]:
@@ -362,7 +493,8 @@ class SocialBatchProvider(ResearchProvider):
                 return identity, self._unconfirmed(action)
             active = (active[0], bid)
         wait = bool(options.get("poll", options.get("wait", True)))
-        env = self.fetch_batch(active[1], action_hint=action, wait=wait, match=options.get("_match_batch"))
+        env = self.fetch_batch(active[1], action_hint=action, wait=wait, match=options.get("_match_batch"),
+                               **({"search_type": search_mode(options.get("search_type"))} if action == "search" else {}))
         if str(env.coverage.get("total_targets")) != str(len(targets)):
             env.coverage.setdefault("warnings", []).append("resumed_paid_batch")
             if env.status == "completed":
@@ -425,7 +557,8 @@ class SocialBatchProvider(ResearchProvider):
                                        code="receipt_unavailable") from None
 
         def read(known):
-            found = self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"))
+            found = self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"),
+                                     **({"search_type": params.get("search_type", "posts")} if action == "search" else {}))
             if any(e.get("code") == "supplement_target_mismatch" for e in found.errors):
                 try:
                     store.forget(known, store.names(action, targets, params, (gap or {}).get("expected")))
@@ -490,13 +623,14 @@ class SocialBatchProvider(ResearchProvider):
         if guarded:
             body.update(order_safety=1, max_credits=limit)
         else:
-            if (body.get("include_transcript") or q.raw.get("duplicate_items")
+            if (body.get("include_transcript") or q.raw.get("unexpanded_links") or q.raw.get("duplicate_items")
                     or any("duplicate_of" in row for row in q.items)):
                 raise SocialBatchError("This order requires server settlement limits. Nothing sent.",
                                        code="order_safety_required")
             body["max_new_hold_credits"] = limit
 
         digest = self.client.request_hash(action, body)
+        binding = search_contract.binding(targets, params) if action == "search" else None
         key = params.get("idempotency_key")
         if sent:
             # An explicit retry may never promote an unrelated request or switch protocols.
@@ -506,7 +640,10 @@ class SocialBatchProvider(ResearchProvider):
                 return self._unconfirmed(action)
             key = sent["key"]
         else:
-            operation, known, created = reserve(dispatch={"body_hash": digest, "guarded": "order_safety" in body})
+            operation, known, created = reserve(
+                dispatch={"body_hash": digest, "guarded": "order_safety" in body, "search": binding},
+                equivalent=_equivalent_audio_params(q, params),
+            )
             if known:
                 return read(known)
             if not created:
@@ -535,7 +672,8 @@ class SocialBatchProvider(ResearchProvider):
             saved = False
         if not isinstance(payload.get("batch", {}), dict) or not isinstance(payload.get("items", []), list):
             payload = {"batch_id": bid, "_poll_interrupted": "Invalid response after submission."}
-        result = self._read_result(action, payload, status_code, poll, options, store if saved else None, operation)
+        result = self._read_result(action, payload, status_code, poll, options, store if saved else None, operation,
+                                   binding=binding)
         # Keep the server's batch totals intact. Only a settled fresh POST can add charges.
         billing = result.billing
         if replayed:
@@ -552,7 +690,7 @@ class SocialBatchProvider(ResearchProvider):
     def _read_result(
         self, action: str, payload: Dict[str, Any], status_code: int, poll: bool,
         options: Dict[str, Any], store: Optional[ReceiptStore], operation: Optional[str] = None,
-        offset: int = 0,
+        offset: int = 0, binding=None,
     ) -> ResearchEnvelope:
         bid = _extract_batch_id(payload)
         state = (payload.get("batch") or {}).get("status")
@@ -568,9 +706,13 @@ class SocialBatchProvider(ResearchProvider):
             except (ValueError, TypeError, OverflowError):
                 payload = dict(payload, _poll_interrupted="Invalid batch page metadata.")
         batch = payload.get("batch") or {}
-        action = str(batch.get("action") or action)
+        if binding or action == "search":
+            action = "search"
+        else:
+            action = str(batch.get("action") or action)
         action = {"posts": "post", "profiles": "profile", "comment": "comments"}.get(action, action)
-        env = self._to_envelope(action, payload, status_code=status_code)
+        env = self._to_envelope(action, payload, status_code=status_code, binding=binding, offset=offset,
+                                expected_mode=options.get("search_type"))
         match = options.get("_match_batch")
         if match:
             env.coverage.pop("history_pages", None)
@@ -610,7 +752,7 @@ class SocialBatchProvider(ResearchProvider):
         return env
 
     def fetch_batch(self, batch_id: str, action_hint: str = "batch", *,
-                    offset: int = 0, wait: bool = False, match=None) -> ResearchEnvelope:
+                    offset: int = 0, wait: bool = False, match=None, search_type=None) -> ResearchEnvelope:
         try:
             payload = self.client.get_batch(batch_id, offset=offset)
         except SocialBatchError as exc:
@@ -637,15 +779,20 @@ class SocialBatchProvider(ResearchProvider):
             match.scope = getattr(original, "scope", None) or info.get("scope")
         if match and _extract_batch_id(payload) not in (None, "", batch_id):
             raise SocialBatchError("Batch ID mismatch.", code="supplement_target_mismatch")
+        try:
+            binding = store.search_binding(batch_id) if store else None
+        except Unrecorded as exc:
+            raise SocialBatchError(str(exc), code=exc.code) from None
         payload["batch_id"] = batch_id
-        result = self._read_result(action_hint, payload, 200, wait, {"_match_batch": match},
-                                   self._receipts(), offset=offset)
+        options = {"_match_batch": match, "search_type": search_type}
+        result = self._read_result(action_hint, payload, 200, wait, options, store, offset=offset, binding=binding)
         if saved and not any(e.get("code") == "supplement_target_mismatch" for e in result.errors):
             result.coverage.update(supplement_plan=info["plan"], supplement_inputs=info["inputs"])
         result.billing.update(batch_lookup=True, new_charged_credits=0, new_charged_usd=0)
         return result
 
-    def _to_envelope(self, action: str, payload: Dict[str, Any], status_code: int) -> ResearchEnvelope:
+    def _to_envelope(self, action: str, payload: Dict[str, Any], status_code: int, *,
+                     binding=None, offset=0, expected_mode=None) -> ResearchEnvelope:
         from ...core.delivery import confirmed_empty_comments
 
         batch = payload.get("batch") or {}
@@ -662,12 +809,17 @@ class SocialBatchProvider(ResearchProvider):
         # no records. Positions refer to this response, never to a guessed URL.
         jobs = []
         scope = batch.get("scope")
-        # Some pre-scope search receipts identify the mode on the result only.
-        accounts = action == "search" and (
-            (isinstance(scope, dict) and scope.get("search_type") == "accounts")
-            or (not isinstance(scope, dict) and any(
-                isinstance(r, dict) and isinstance(r.get("result"), dict)
-                and r["result"].get("search_type") == "accounts" for r in raw_items)))
+        mode = None
+        if action == "search":
+            mode = search_contract.batch_mode(batch, raw_items, binding, offset)
+            if (not mode or batch.get("action", "search") != "search" or batch.get("id", batch_id) != batch_id
+                    or (expected_mode and mode != search_mode(expected_mode))):
+                return ResearchEnvelope(
+                    self.provider_id, self.domain, action, "failed", batch_id=batch_id,
+                    billing={"settlement_unknown": True},
+                    errors=[{"code": "search_scope_mismatch",
+                             "message": "Search batch differs from its requested type, limit or targets. Check the original order."}],
+                )
         pending_platforms = set()
         for position, entry in enumerate(raw_items, 1):
             if not isinstance(entry, dict):
@@ -678,6 +830,10 @@ class SocialBatchProvider(ResearchProvider):
             job = dict(platform=platform, start=len(normalized), stop=len(normalized), state="completed")
             original = target or entry.get("query") or entry.get("input")
             job["_target"] = original if isinstance(original, str) else ""
+            if mode:
+                job["search_type"] = mode
+                if mode != "posts":
+                    job.update(search_contract.terms(entry))
             jobs.append(job)
             if item_status in {"failed", "cancelled", "canceled"} or entry.get("error") or entry.get("error_code"):
                 job["state"] = "failed"
@@ -711,13 +867,17 @@ class SocialBatchProvider(ResearchProvider):
                 if action == "comments" and confirmed_empty_comments(result):
                     job["state"] = "empty"
                     continue
+                if (mode and mode != "posts" and result.get("items") == [] and result.get("count") == 0
+                        and result.get("billable_units") == 0 and entry.get("charged_credits") == 0):
+                    job["state"] = "empty"
+                    continue
                 if platform == "wechat":
                     fields = (scope.get("products") if isinstance(scope, dict) else None) or result.get("products")
                     if isinstance(fields, list) and all(k in ("content", "metrics", "comments") for k in fields):
                         job["article_fields"] = fields
             try:
-                if accounts and isinstance(result, dict) and "search_type" not in result:
-                    result = dict(result, search_type="accounts")
+                if mode and isinstance(result, dict) and "search_type" not in result:
+                    result = dict(result, search_type=mode)
                 records = self._normalize_result(action, platform, target, result) if isinstance(result, dict) else []
                 records = [item for item in records if (
                     item.title or item.text or item.transcript or item.author_name or item.author_handle
@@ -747,6 +907,8 @@ class SocialBatchProvider(ResearchProvider):
                 normalized.extend(records)
                 job["stop"] = len(normalized)
             else:
+                if mode and mode != "posts":
+                    job["state"] = "failed"
                 errors.append({"platform": platform, "code": "empty_result",
                                "message": "Finished job returned no usable records."})
 
@@ -781,8 +943,8 @@ class SocialBatchProvider(ResearchProvider):
         }
         if jobs:
             coverage["_jobs"] = jobs
-        if accounts:
-            coverage["_batch_products"] = ("search_accounts",)
+        if mode:
+            coverage["_batch_products"] = requested_products("search", {"search_type": mode})
         elif isinstance(scope, dict):
             # Never echo a raw scope (including cursors or any future fields).
             keys = ("include_posts", "include_transcript", "history_only")
@@ -803,6 +965,12 @@ class SocialBatchProvider(ResearchProvider):
             "charged_usd": batch.get("charged_usd"),
             "failed_items_cost_credits": 0,
         }
+        if mode and mode != "posts":
+            billing["search_type"] = mode
+            billing["search_receipts"] = [
+                search_contract.receipt(entry, job, mode, index)
+                for index, (entry, job) in enumerate(zip(raw_items, jobs), offset + 1)
+            ]
         if payload.get("_poll_interrupted"):
             billing["settlement_unknown"] = True
         elif pending_platforms or batch_status in {"queued", "processing"} or batch.get("queued") or batch.get("processing"):
@@ -834,6 +1002,46 @@ class SocialBatchProvider(ResearchProvider):
         result: Dict[str, Any],
     ) -> List[NormalizedItem]:
         out: List[NormalizedItem] = []
+
+        if action == "search":
+            mode = result.get("search_type", "posts")
+            hits = result.get("items", result.get("results")) or []
+            for hit in hits:
+                if not isinstance(hit, dict):
+                    continue
+                if mode == "accounts":
+                    if not search_contract.account_row(hit):
+                        continue
+                    item, = cls._normalize_result("profile", platform, None, {"profile": hit})
+                    estimated = hit.get("stats_estimated")
+                    if isinstance(estimated, list):
+                        item.approx_metrics.update({k: True for k, v in item.metrics.items()
+                                                    if v is not None and k in estimated})
+                elif mode in ("trending", "collection"):
+                    topic = mode == "trending" and platform in search_contract.TOPIC_BOARDS
+                    item = cls._normalize_post_dict(platform, dict(hit, stats=hit.get("stats") or {}))
+                    if not (item.title or item.text) or (not topic and not item.item_id):
+                        continue
+                    if topic:
+                        item.item_type = "hot_topic"
+                        item.author_id = item.author_handle = item.author_name = None
+                    if type(hit.get("position")) is int and hit["position"] > 0:
+                        item.extra["position"] = hit["position"]
+                    if mode == "collection":
+                        item.extra["_collection_member"] = True
+                    else:
+                        for key in ("rank", "hot_value", "volume", "video_count", "post_count"):
+                            if type(hit.get(key)) is int and hit[key] >= 0:
+                                item.extra["hot_rank" if key == "rank" else key] = hit[key]
+                elif mode == "posts":
+                    item = cls._normalize_post_dict(platform, hit)
+                    item.item_type = "search_hit"
+                else:
+                    continue
+                if mode != "posts":
+                    item.extra["search_type"] = mode
+                out.append(item)
+            return out
 
         if platform == "wechat" and isinstance(result.get("articles"), list):
             for row in result["articles"]:
@@ -922,18 +1130,6 @@ class SocialBatchProvider(ResearchProvider):
                 )
             return out
 
-        if action == "search":
-            hit_list = result.get("items") or result.get("results") or []
-            for hit in hit_list:
-                if isinstance(hit, dict):
-                    if result.get("search_type") == "accounts":
-                        out.extend(cls._normalize_result("profile", platform, None, {"profile": hit}))
-                        continue
-                    item = cls._normalize_post_dict(platform, hit)
-                    item.item_type = "search_hit"
-                    out.append(item)
-            return out
-
         return out
 
     @classmethod
@@ -1010,27 +1206,28 @@ def _coerce_search_queries(
 ) -> List[Dict[str, str]]:
     """Accept ``{platform, query}`` dicts or ``'platform:keyword'`` shorthands (`wechat` -> `wechat_mp`)."""
     out: List[Dict[str, str]] = []
+    default = to_sba_platform(default_platform)
     for raw in queries:
         if isinstance(raw, dict):
+            if "search_type" in raw:
+                raise ValueError("Use one top-level search_type for the whole request.")
             plat = to_sba_platform(str(raw.get("platform") or default_platform or ""))
             q = str(raw.get("query") or raw.get("keyword") or "").strip()
-            if not plat or not q:
-                raise ValueError(f"Search query requires platform and query: {raw!r}")
-            out.append({"platform": plat, "query": q})
         elif isinstance(raw, str):
             text = raw.strip()
-            if ":" in text and not default_platform:
+            if default:
+                platform, q = parse_target_with_platform(text, default)
+                plat = to_sba_platform(platform)
+            elif ":" in text:
                 plat_raw, q = text.split(":", 1)
                 plat, q = to_sba_platform(plat_raw), q.strip()
-            elif default_platform:
-                plat, q = to_sba_platform(default_platform), text
             else:
                 raise ValueError(
                     f"Search query string must be 'platform:keyword' or supply --platform: {raw!r}"
                 )
-            if not plat or not q:
-                raise ValueError(f"Invalid search query: {raw!r}")
-            out.append({"platform": plat, "query": q})
         else:
             raise ValueError(f"Unsupported search query entry: {raw!r}")
+        if not plat or not q or (default and plat != default):
+            raise ValueError("Supply an unambiguous platform and query.")
+        out.append({"platform": plat, "query": q})
     return out
