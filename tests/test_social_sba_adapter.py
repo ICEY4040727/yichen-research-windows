@@ -14,6 +14,11 @@ from yichen_research.providers.social_sba.adapter import SocialBatchProvider
 from yichen_research.providers.social_sba.client import SocialBatchClient, SocialBatchError
 from yichen_research.providers.social_sba.free_preview import preview_single_url
 
+if __package__:
+    from .paid_fixture import preflight, receipt_dir
+else:
+    from paid_fixture import preflight, receipt_dir
+
 
 class _MockTransport:
     """Recorded, deterministic HTTP transport for 100% offline tests."""
@@ -156,12 +161,22 @@ class TestSocialBatchProvider(unittest.TestCase):
                 },
             ],
         }
-        transport = _MockTransport([(200, payload)])
-        provider = SocialBatchProvider(api_key="test_key_only", transport=transport)
-        env = provider.fetch("post", ["https://www.xiaohongshu.com/explore/123", "https://www.tiktok.com/@bad/video/999"])
+        transport = _MockTransport([*preflight("post", ["xiaohongshu", "tiktok"], 20), (200, payload)])
+        provider = SocialBatchProvider(api_key="test_key_only", transport=transport, receipt_dir=receipt_dir(self))
+        urls = ["https://www.xiaohongshu.com/explore/123", "https://www.tiktok.com/@bad/video/999"]
+        env = provider.fetch("post", urls, max_credits=20)
 
-        self.assertEqual(transport.calls[0]["headers"]["Authorization"], "Bearer test_key_only")
-        self.assertIn("Idempotency-Key", transport.calls[0]["headers"])
+        status, quote, order = transport.calls
+        self.assertTrue(status["url"].endswith("/v1/status"))
+        self.assertTrue(quote["url"].endswith("/v1/quote"))
+        self.assertTrue(order["url"].endswith("/v1/posts"))
+        for request in (status, quote):
+            self.assertNotIn("Authorization", request["headers"])
+        self.assertEqual(quote["body"]["urls"], urls)
+        self.assertEqual(order["body"]["urls"], urls)
+        self.assertEqual(order["body"]["max_new_hold_credits"], 20)
+        self.assertEqual(order["headers"]["Authorization"], "Bearer test_key_only")
+        self.assertIn("Idempotency-Key", order["headers"])
         self.assertEqual(env.status, "partial")
         self.assertEqual(len(env.items), 1)
         self.assertEqual(len(env.errors), 1)
@@ -175,6 +190,7 @@ class TestSocialBatchProvider(unittest.TestCase):
     def test_async_202_polling_resolves_batch(self) -> None:
         transport = _MockTransport(
             [
+                *preflight("profile", ["x"], 10),
                 (202, {"batch_id": "bat_async_1", "batch": {"id": "bat_async_1", "status": "queued"}}),
                 (
                     200,
@@ -203,10 +219,13 @@ class TestSocialBatchProvider(unittest.TestCase):
                 ),
             ]
         )
-        provider = SocialBatchProvider(api_key="test_key_only", transport=transport)
-        env = provider.fetch("profile", ["x:@gengdaJ"], poll=True, max_wait_sec=5.0)
-        self.assertEqual(len(transport.calls), 2)
-        self.assertTrue(transport.calls[1]["url"].endswith("/v1/batches/bat_async_1?format=json&limit=200&offset=0"))
+        provider = SocialBatchProvider(api_key="test_key_only", transport=transport, receipt_dir=receipt_dir(self))
+        env = provider.fetch("profile", ["x:@gengdaJ"], poll=True, max_wait_sec=5.0,
+                             include_posts=True, max_credits=10)
+        self.assertEqual(len(transport.calls), 4)
+        self.assertTrue(transport.calls[1]["body"]["include_posts"])
+        self.assertTrue(transport.calls[2]["body"]["include_posts"])
+        self.assertTrue(transport.calls[3]["url"].endswith("/v1/batches/bat_async_1?format=json&limit=200&offset=0"))
         self.assertEqual(env.status, "completed")
         self.assertEqual(len(env.items), 2)  # 1 profile + 1 recent post
         self.assertEqual(env.items[0].item_type, "profile")

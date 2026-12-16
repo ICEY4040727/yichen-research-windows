@@ -103,9 +103,19 @@ def _terms(review, positions, targets, quote, ceiling):
     return digest([raw, ceiling]), digest(sorted(identities))
 
 
-def _match_batch(action, count, expected, payload, batch_id):
+def _match_batch(action, count, expected, payload, batch_id, *, scope=None, require_scope=False):
     batch = payload.get("batch") or {}
     rows = payload.get("items") or []
+    if scope is not None:
+        actual = batch.get("scope")
+        if "scope" in batch:
+            # The server includes only normalized, relevant fields. Unknown extras
+            # (article products, history, cursor, account search) change the purchase.
+            if (not isinstance(actual, dict) or actual.keys() != scope.keys()
+                    or any(type(actual[k]) is not type(v) or actual[k] != v for k, v in scope.items())):
+                return False
+        elif require_scope:
+            return False
     if (batch.get("action") != action or batch.get("id", batch_id) != batch_id
             or payload.get("batch_id", batch_id) != batch_id
             or type(batch.get("total")) is not int or batch["total"] != count or len(rows) != count):
@@ -158,10 +168,10 @@ def quote_gaps(args):
     ceiling = provider.quote_ceiling(quote, review.params)
     terms, expected = _terms(review, positions, targets, quote, ceiling)
     issued = int(time.time())
-    binding = digest([plan, issued, terms, expected])
+    binding = digest((["guarded"] if provider.client.guarded_orders else []) + [plan, issued, terms, expected])
     code = f"{plan}.{issued}.{terms}.{expected}.{binding}"
     bonus = quote.raw.get("signup_bonus_credits")
-    out = dict(action=review.action, supplement_inputs=positions, quote=quote.to_public_dict(),
+    out = dict(action=review.action, requested_products=review.products, supplement_inputs=positions, quote=quote.to_public_dict(),
                ceiling_credits=ceiling, submitted=False, charged_credits=0,
                confirmation=code, expires_at_unix=issued + QUOTE_TTL, pricing=PRICING,
                notice="本次仅询价，未扣积分。试用额度按符合条件的新账号计算，不能据此判断当前账户余额。"
@@ -185,8 +195,9 @@ def fill_gaps(args, provider):
         raise ValueError("Supply the confirmation from the reviewed quote.")
     plan, stamp, terms, expected, binding = parts
     issued = int(stamp)
+    guarded = digest(["guarded", plan, issued, terms, expected]) == binding
     if (not all(re.fullmatch("[0-9a-f]{32}", x) for x in (terms, expected))
-            or digest([plan, issued, terms, expected]) != binding):
+            or (not guarded and digest([plan, issued, terms, expected]) != binding)):
         raise ValueError("Invalid quote confirmation.")
     recovery = getattr(args, "recover_batch", None)
     if review.action == "profile":
@@ -209,14 +220,21 @@ def fill_gaps(args, provider):
     # Tie replays to this approval. Also retain the ordinary unkeyed fingerprint while pending,
     # so a re-quote of the same missing subset cannot create a second unresolved batch.
     action = review.action
-    def match(payload, batch_id):
-        return _match_batch(action, len(targets), expected, payload, batch_id)
+    scope = dict(review.params)
+    if action == "profile" and not scope["include_posts"]:
+        scope.pop("limit", None)
 
+    def match(payload, batch_id):
+        trusted = store and names and store.recorded(batch_id, names)
+        return _match_batch(action, len(targets), expected, payload, batch_id, scope=scope,
+                            require_scope=not trusted)
+
+    match.scope = scope
     base = plan.split("~")[0]
     # The key of the order, and what ties this plan to its batch for good. It comes from the confirmation
     # alone, never from local records: the same confirmation sends the same order from any directory.
-    replay = "yr-gap-" + digest([base, positions, action])
-    info = dict(key=replay, plan=base, inputs=positions, action=action, expected=expected)
+    replay = ("yr2-gap-" + binding) if guarded else "yr-gap-" + digest([base, positions, action])
+    info = dict(key=replay, plan=base, inputs=positions, action=action, expected=expected, scope=scope)
     store = provider._receipts()
     saved = store.gap(replay=replay) if store else None
     identity = provider.request_identity(action, targets, review.params)
@@ -228,42 +246,53 @@ def fill_gaps(args, provider):
         active = store.lookup(identity) if store and identity else None
         if active and active[1] not in (None, recovery):
             raise ValueError("Conflicting pending batch.")
+        independent_read = False
         if active and active[1] is None:
-            # A submission without a batch yet may be in flight at this moment. Only the confirmation that made
-            # it closes it, or anyone once it is too old to be in flight, and never with another submission's batch.
-            earlier, _ = provider.auto_receipt(action, targets, {**review.params, "idempotency_key": replay,
-                                                                 "_identity_only": True})
-            elsewhere = store.bought_elsewhere(recovery, active[0])
-            if elsewhere and store.made(active[0], approval):
-                raise ValueError("Conflicting pending batch.")  # that batch is the outcome of another submission
-            if elsewhere or not store.may_settle(active[0], approval, earlier or ""):
+            # Only a matching authenticated receipt may settle an unanswered POST.
+            # Never associate an arbitrary batch merely because both have the same targets.
+            if store.bought_elsewhere(recovery, active[0]):
+                if store.made(active[0], approval):
+                    raise ValueError("Conflicting pending batch.")
                 active = None
-        if store and names:
+            else:
+                independent_read = not store.may_settle(active[0], approval, "")
+                wire = _coerce_sba_profile_targets(targets) if action == "profile" else targets
+                old_body = provider.client.order_body(action, wire, dict(review.params, wait=False))
+                if not provider.recover_dispatch(store, active[0], action, replay, required_batch=recovery,
+                                                 read_only=independent_read, legacy_body=old_body, gap=info):
+                    return provider._unconfirmed(action)
+        if store and names and not independent_read:
             store.name(recovery, names)  # on record before it is read: whoever comes meanwhile reads it too
         result = provider.fetch_batch(recovery, action_hint=action, wait=not args.no_wait, match=match)
-        if (result.items and result.status in ("completed", "partial") and store
+        jobs = result.coverage.get("_jobs") or []
+        empty = jobs and all(job.get("state") == "empty" for job in jobs)
+        if (not independent_read and (result.items or empty) and result.status in ("completed", "partial") and store
                 and not result.billing.get("settlement_unknown") and not result.billing.get("settlement_pending")):
             store.acknowledge(active[0] if active else "", recovery, info)
             store.on_delivery(batch_id=recovery)
-        elif store and names and any(
+        elif not independent_read and store and names and any(
                 e.get("code") in ("supplement_target_mismatch", "batch_unavailable") for e in result.errors):
             store.forget(recovery, names)  # it is not this request's batch after all
     elif saved:
         result = provider.fetch_batch(saved[0], action_hint=action, wait=not args.no_wait, match=match)
     else:
         result = None
-    pending, known = (None, result) if result is not None else provider.auto_receipt(action, targets, {**review.params, "wait": not args.no_wait,
-                                                           "_match_batch": match})
+    retry = getattr(args, "retry_unconfirmed", False)
+    close = getattr(args, "close_unsubmitted", False)
+    pending, known = (None, result) if result is not None else provider.auto_receipt(
+        action, targets, {**review.params, "wait": not args.no_wait, "_retry": retry or close,
+                          "_match_batch": match, "_legacy_gap": info, "_approval": approval})
     if known is not None:
         result = known
     else:
         # An expired quote buys nothing. It may still read the purchase that served it: nothing is ordered for that.
-        if not (store and names and store.serving(names, issued)):
+        if not close and not (store and names and store.serving(names, issued)):
             _check_time(issued)
         # The service keeps one order per key and answers the same key with it only when the body is the same.
         # So the body must not depend on how the caller waits: the wait is done here by polling.
         options = dict(review.params, wait=False, poll=not args.no_wait, preflight=True, tier="sba",
-                       max_credits=args.max_credits, idempotency_key=replay, _gap=info, _issued=issued, _approval=approval,
+                       max_credits=args.max_credits, idempotency_key=replay, _retry=retry, _close=close,
+                       _guarded=guarded, _gap=info, _issued=issued, _approval=approval,
                        _auto_receipt=pending, _review_quote=check, _match_batch=match)
         if action == "search":
             result = provider.search(targets, **options)
@@ -272,7 +301,7 @@ def fill_gaps(args, provider):
     for error in result.errors:
         if error.get("code") == "submission_unconfirmed":
             error["message"] = ("Check the account first. With the verified original ID, add --recover-batch ID "
-                                "to the original fill command for a lookup only. Do not resubmit.")
+                                "for lookup only. Never switch keys. With approval retry the identical request via --retry-unconfirmed.")
     if result.batch_id and not any(e.get("code") == "supplement_target_mismatch" for e in result.errors):
         result.coverage["supplement_inputs"] = positions
         result.coverage["supplement_plan"] = base

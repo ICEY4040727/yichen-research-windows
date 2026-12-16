@@ -7,7 +7,11 @@ import json
 import re
 from urllib.parse import unquote, urlsplit
 
-from .providers.social_free.catalog import PLATFORM_FUNCTION_MATRIX, detect_platform_from_url, parse_target_with_platform
+from .core.delivery import input_report
+from .core.products import requested_products
+from .providers.social_free.catalog import (
+    PLATFORM_FUNCTION_MATRIX, detect_platform_from_url, paid_supported, parse_target_with_platform,
+)
 from .providers.social_free.discovery import _content_identity
 from .providers.social_free.http_utils import PRIVATE_TEXT, redact_secrets, validate_public_url
 
@@ -114,6 +118,9 @@ class Review:
                 self.params["include_posts"] = not args.no_posts
             else:
                 self.params["sort"] = args.sort
+        # Keep derived product IDs out of the signed request, selector and purchase identity.
+        self.search_type = getattr(args, "search_type", "content")
+        self.products = requested_products(self.action, dict(self.params, search_type=self.search_type))
         # Free lookups include posts by default at no cost. A purchase must name what it buys.
         self.scope_chosen = self.action != "profile" or bool(args.no_posts or getattr(args, "with_posts", False))
         self.scope_issue = _scope_issue(args)
@@ -124,6 +131,12 @@ class Review:
     def _identity(self, key):
         return (post_key(key[0], self.wire_value(*key)) or key) if self.action in {"post", "comments"} else key
 
+    def _products_for(self, platform):
+        # The default LinkedIn search returns jobs, not posts.
+        if self.action == "search" and platform == "linkedin" and self.search_type == "content":
+            return ()
+        return self.products
+
     def wire_value(self, plat, value):
         if self.action in {"post", "comments"} and plat == "youtube" and re.fullmatch("[A-Za-z0-9_-]{11}", value):
             return "https://www.youtube.com/watch?v=" + value
@@ -133,7 +146,9 @@ class Review:
         plat, value = key
         if self.scope_issue or (plat == "linkedin" and self.action == "search"):
             return "different_scope"
-        if self.action not in PLATFORM_FUNCTION_MATRIX.get(plat, {}).get("paid", []):
+        # A new quote must support the full chosen scope, including its optional products.
+        # An explicit lookup only reads an existing batch, even if sales have since paused.
+        if plat not in PLATFORM_FUNCTION_MATRIX or (not lookup and not paid_supported(plat, self._products_for(plat))):
             return "unsupported"
         if plat == "wechat" and self.action == "profile" and not lookup:
             # Account details, the article directory and article products are priced separately.
@@ -167,9 +182,9 @@ class Review:
             reason = "empty_or_unverified"
         elif "identity_candidates_only" in warnings:
             reason = "identity_candidates_only"
-        elif self.action == "post" and self.params.get("include_transcript") and not any(i.transcript for i in items):
+        elif "transcript" in self.products and not any(i.transcript for i in items):
             reason = "transcript_unavailable"
-        elif self.action == "profile" and self.params.get("include_posts") and "recent_posts_unavailable" in warnings:
+        elif "account_posts" in self.products and "recent_posts_unavailable" in warnings:
             reason = "recent_posts_unavailable"
         elif self.action == "post" and all(not (i.transcript or i.text) for i in items) and (
                 "title_only" in warnings or all(i.extra.get("content_scope") == "title" for i in items)):
@@ -187,10 +202,9 @@ class Review:
         blocked = next(iter(sorted(evidence & _RESTRICTED)), None)
         if key in self.short and blocked and not reason:
             reason = blocked
-        if reason:
-            if reason in {"empty_or_unverified", "identity_candidates_only"}:
-                blocked = blocked or "check_access_or_scope"
-            self.rows[key] = (reason, code, items, blocked, "cooldown" in evidence)
+        if reason in {"empty_or_unverified", "identity_candidates_only"}:
+            blocked = blocked or "check_access_or_scope"
+        self.rows.setdefault(key, []).append((reason, code, items, blocked, "cooldown" in evidence, tuple(warnings)))
 
     def selector(self, positions):
         scope = digest([self.action, self.keys, self.params, positions])
@@ -226,36 +240,73 @@ class Review:
         return positions, targets
 
     def finish(self, env):
-        candidates, manual = [], []
+        candidates, manual, product_gaps = [], [], []
+        # The final return, including authorized official recovery, is the
+        # evidence source. Only the original public observer may offer a quote.
+        reports = {(row["input"], row["platform"]): row["products"]
+                   for row in env.coverage.get("input_delivery", []) if "input" in row}
+        occurrences = Counter()
         for position, key in enumerate(self.keys, 1):
             platform, value = key
             remaining = {e.get("code") for e in env.errors if e.get("platform") == platform
                          and (e.get("query") == value if self.action == "search" else
                               e.get("target") == self.targets[position - 1])}
-            if key not in self.rows:
-                # Validation errors and official-only reads can precede the free adapter's observer.
-                if remaining:
-                    reason = next(iter(sorted(remaining & _RESTRICTED)), "check_access_or_scope")
-                    manual.append(dict(input=position, platform=platform, reason=reason,
-                                       blocked_by=self.blocked(key) or reason))
+            report = reports.get((position, platform))
+            slot = occurrences[key]
+            occurrences[key] += 1
+            attempts = self.rows.get(key, ())
+            previous = attempts[slot] if slot < len(attempts) else None
+            if self.counts[self._identity(key)] > 1 and report and all(
+                    r["state"] in ("observed", "empty") for r in report.values()):
+                # A sibling error on the same URL does not invalidate this row.
                 continue
-            reason, code, items, blocked, cooldown = self.rows[key]
-            if code and not remaining:
-                continue  # subsequently handled by an official channel
-            if reason in {"title_only", "transcript_unavailable"} and any(i.transcript for i in items):
-                continue
-            if remaining - {code}:
-                blocked = next(iter(sorted(remaining & _RESTRICTED)), "check_access_or_scope")
-            blocked = blocked or self.blocked(key)
-            row = dict(input=position, platform=platform, reason=reason)
-            if cooldown:
-                row["cooldown"] = True
-            if blocked:
-                row["blocked_by"] = blocked
-                manual.append(row)
+            if not remaining and (not previous or previous[1]):
+                reason = blocked = None
+                warnings, cooldown = env.coverage.get("platform_warnings", {}).get(platform, ()), False
+                items = [i for i in env.items if i.platform == platform] if sum(
+                    p == platform for p, _ in self.keys) == 1 else []
+                if report is None and not items:
+                    continue
+                if report and self.action in ("search", "comments"):
+                    count = sum(entry["evidence_items"] for entry in report.values())
+                    if 0 < count < self.params["limit"] and self.counts[self._identity(key)] == 1:
+                        self.short[key] = dict(returned=count, requested=self.params["limit"], unverified=False)
+            elif not previous:
+                reason = next(iter(sorted(remaining & _RESTRICTED)), "check_access_or_scope")
+                blocked = self.blocked(key) or reason
+                items, warnings, cooldown = (), (), False
             else:
-                candidates.append(row)
+                reason, code, items, blocked, cooldown, warnings = previous
+                if reason in {"title_only", "transcript_unavailable"} and any(i.transcript for i in items):
+                    reason = None
+                    warnings = tuple(w for w in warnings if w != "transcript_unavailable")
+                if remaining - {code}:
+                    blocked = next(iter(sorted(remaining & _RESTRICTED)), "check_access_or_scope")
+                blocked = blocked or self.blocked(key)
+            if reason == "recent_posts_unavailable" and (report or {}).get("account_posts", {}).get("state") == "empty":
+                reason = None
+            if reason:
+                row = dict(input=position, platform=platform, reason=reason)
+                if cooldown:
+                    row["cooldown"] = True
+                if blocked:
+                    row["blocked_by"] = blocked
+                    manual.append(row)
+                else:
+                    candidates.append(row)
+            # Per-input evidence is diagnostic only. It never expands the quoted selection.
+            products = self._products_for(platform)
+            if not products:
+                continue
+            if report is None:
+                report = input_report(products, items, action=self.action, warnings=warnings)
+            missing = [p for p in products if report[p]["state"] in ("missing", "failed")]
+            limited = [p for p in products if report[p]["state"] == "limited"]
+            if missing or limited:
+                product_gaps.append(dict(input=position, platform=platform, missing=missing, limited=limited))
         out = {"candidates": candidates, "manual": manual, "submitted": False, "quoted": False}
+        if product_gaps:
+            out["product_gaps"] = product_gaps
         if candidates and not self.scope_chosen:
             out["scope_required"] = True
             out["notice"] = (f"还有 {len(candidates)} 个账号没查全。付费补查前先明确范围，再重新运行这条免费查询："
@@ -267,7 +318,7 @@ class Review:
                              + _ELIGIBLE + "同意分享这些公开目标后可先免费询价，本次未提交。")
         elif candidates:
             out["notice"] = "可选补查目标超过 100 个，请分组复核。"
-        elif manual or env.errors or self.scope_issue or env.status != "completed" or any(
+        elif manual or product_gaps or env.errors or self.scope_issue or env.status != "completed" or any(
                 not _public_value(self.action, *key) for key in self.keys):
             out["notice"] = "没有适合直接询价的缺口。保留已有结果，核对权限、范围或原始链接。"
         else:

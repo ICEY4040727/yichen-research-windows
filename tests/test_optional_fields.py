@@ -16,6 +16,11 @@ from yichen_research.providers.social_official.adapter import SocialOfficialProv
 from yichen_research.providers.social_sba.adapter import SocialBatchProvider
 from yichen_research.providers.social_tiered.router import TieredSocialProvider
 
+if __package__:
+    from .paid_fixture import preflight, receipt_dir
+else:
+    from paid_fixture import preflight, receipt_dir
+
 
 def json_ok(data):
     return HttpResponse(200, "", {}, json.dumps(data).encode())
@@ -80,8 +85,14 @@ class OptionalFieldsTests(unittest.TestCase):
         data = {"batch": {"status": "completed", "id": "b", "total": 1, "charged_credits": 10},
                 "items": [{"id": "j1", "status": "completed", "platform": "youtube",
                            "result": {"title": "My video"}}]}
-        paid = SocialBatchProvider(api_key="fixture", transport=lambda *_: (200, {}, json.dumps(data).encode()))
-        result = paid.fetch("post", ["https://youtu.be/dQw4w9WgXcQ"], include_transcript=True)
+        responses = (*preflight("post", ["youtube"], 10, transcript=True), (200, data))
+        wire = Mock(side_effect=[(code, {}, json.dumps(payload).encode()) for code, payload in responses])
+        paid = SocialBatchProvider(api_key="fixture", transport=wire, receipt_dir=receipt_dir(self))
+        result = paid.fetch("post", ["https://youtu.be/dQw4w9WgXcQ"], include_transcript=True, max_credits=3010)
+        self.assertEqual(wire.call_count, 3)
+        order = json.loads(wire.call_args.args[3])
+        self.assertEqual(order["max_credits"], 3010)
+        self.assertEqual(order["order_safety"], 1)
         self.assertEqual(result.status, "partial")
         self.assertIn("transcript_unavailable", result.coverage["warnings"])
         self.assertEqual(result.billing["charged_credits"], 10)

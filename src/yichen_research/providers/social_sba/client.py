@@ -6,6 +6,7 @@ Never stores, logs, or prints secret tokens.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -80,11 +81,43 @@ def valid_cursor(token: Any) -> bool:
     return isinstance(token, str) and re.fullmatch(r"pg_[0-9a-f]{32}", token) is not None
 
 
+ARTICLE_PRODUCTS = ("content", "metrics", "comments")
+
+
+def article_products(products):
+    """Use CLI ordering for quotes, wire requests and local purchase identities."""
+    if (not isinstance(products, (list, tuple)) or not products
+            or any(p not in ARTICLE_PRODUCTS for p in products)):
+        raise ValueError("Invalid WeChat product selection.")
+    return [p for p in ARTICLE_PRODUCTS if p in products]
+
+
+def projected_fields(fields):
+    """A projection is a set of dot paths. Accept the REST comma-separated form."""
+    if fields is None:
+        return None
+    if isinstance(fields, str):
+        fields = fields.split(",")
+    if not isinstance(fields, (list, tuple)) or not all(isinstance(f, str) for f in fields):
+        raise ValueError("Fields must be a list of paths or a comma-separated string.")
+    paths = {".".join(part.strip() for part in f.split(".") if part.strip()) for f in fields}
+    return sorted(paths - {""}) or None
+
+
+def order_sort(action, value):
+    default = "popular" if action == "comments" else "relevance"
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError("Invalid sort order.")
+    return value.strip().lower() or default
+
+
 def _set_products(payload: Dict[str, Any], products: Optional[List[str]]) -> None:
     if products is None:
         return
-    if (not products or any(p not in ("content", "metrics", "comments") for p in products)
-            or payload.get("include_transcript") or payload.get("include_posts") is False):
+    products = article_products(products)
+    if payload.get("include_transcript") or payload.get("include_posts") is False:
         raise ValueError("Invalid WeChat product selection.")
     if "targets" in payload:
         if (not 4 <= payload.get("limit", 20) <= 100
@@ -127,6 +160,7 @@ class SocialBatchClient:
         self.api_key = (api_key if api_key is not None else os.environ.get("SOCIALBATCH_API_KEY", "")).strip()
         raw_base = base_url or os.environ.get("SOCIALBATCH_BASE_URL") or DEFAULT_BASE_URL
         self.base_url = raw_base.rstrip("/")
+        self.guarded_orders = False
         self.timeout = timeout
         self._transport = transport or _default_transport
 
@@ -134,16 +168,7 @@ class SocialBatchClient:
     def has_api_key(self) -> bool:
         return bool(self.api_key)
 
-    def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: Optional[Dict[str, Any]] = None,
-        json_body: Optional[Dict[str, Any]] = None,
-        require_auth: bool = False,
-        idempotency_key: Optional[str] = None,
-    ) -> Tuple[int, Dict[str, Any]]:
+    def _check_origin(self, require_auth: bool) -> None:
         if require_auth and not self.api_key:
             raise SocialBatchError(
                 "SOCIALBATCH_API_KEY is not set. Run a zero-cost `quote` or `preview` first, "
@@ -159,6 +184,18 @@ class SocialBatchClient:
                 status_code=400,
                 code="untrusted_base_url",
             )
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        require_auth: bool = False,
+        idempotency_key: Optional[str] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        self._check_origin(require_auth)
         try:
             validate_public_url(self.base_url, enforce_allowlist=True, check_dns=(self._transport is _default_transport))
         except Exception as exc:
@@ -228,6 +265,17 @@ class SocialBatchClient:
         return self._request("POST", "/v1/plan", json_body=body)[1]
 
     def run_plan(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        # This protocol uses the server's plan quote and durable request ID.
+        # A zero cap permits reuse only, never a new charge.
+        cap = body.get("max_credits")
+        budget = body.get("budget_credits")
+        if (type(cap) is not int or cap < 0 or
+                (budget is not None and (type(budget) is not int or budget <= 0 or cap > budget))):
+            raise SocialBatchError("Plan execution requires an approved credit limit.", code="budget_required")
+        if (not isinstance(body.get("plan_id"), str) or not re.fullmatch(r"[a-f0-9]{64}", body["plan_id"])
+                or not isinstance(body.get("request_id"), str)
+                or not re.fullmatch(r"[a-zA-Z0-9_.:-]{8,90}", body["request_id"])):
+            raise SocialBatchError("Use a quoted plan ID and a stable request ID.", code="invalid_plan")
         return self._request("POST", "/v1/plan/run", json_body=body, require_auth=True)[1]
 
     def plan_status(self, run_id: str) -> Dict[str, Any]:
@@ -239,6 +287,9 @@ class SocialBatchClient:
 
     def status(self) -> Dict[str, Any]:
         _, data = self._request("GET", "/v1/status", require_auth=False)
+        caps = data.get("order_safety")
+        self.guarded_orders = (isinstance(caps, dict) and type(caps.get("version")) is int and caps["version"] == 1
+                               and caps.get("lookup") is True and caps.get("durable") is True)
         return data
 
     def quote(
@@ -308,6 +359,64 @@ class SocialBatchClient:
         _, data = self._request("GET", "/v1/account", require_auth=True)
         return data
 
+    @staticmethod
+    def order_body(action: str, targets: list, options: dict) -> dict:
+        """Construct the exact REST request once, before journal reservation."""
+        key = {"post": "urls", "profile": "targets", "comments": "urls", "search": "queries"}[action]
+        body = {key: targets, "wait": bool(options.get("wait", True)),
+                "timeout": int(options.get("timeout", 55)), "format": "json"}
+        if action == "post":
+            body["include_transcript"] = bool(options.get("include_transcript"))
+        else:
+            body["limit"] = int(options.get("limit", 20))
+            if action == "profile":
+                body["include_posts"] = bool(options.get("include_posts", True))
+            else:
+                body["sort"] = order_sort(action, options.get("sort"))
+        if action in ("profile", "post"):
+            _set_products(body, options.get("products"))
+        if action == "profile":
+            _set_page_options(body, options.get("history_only", False), options.get("cursor"))
+        fields = projected_fields(options.get("fields"))
+        if fields:
+            body["fields"] = fields
+        return body
+
+    @staticmethod
+    def request_hash(action: str, body: dict) -> str:
+        data = json.dumps({"entry": "rest", "action": action, "body": body},
+                          sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    def submit_order(self, action, body, key):
+        """Legacy raw writes cannot prove a quote or reserve a durable receipt."""
+        self._check_origin(True)
+        raise SocialBatchError("Use SocialBatchProvider.fetch or .search with an approved max_credits budget.",
+                               code="budget_required")
+
+    def _submit_order(self, action, body, key):
+        """For the provider only, after quote validation and journal reservation."""
+        cap = body.get("max_credits" if body.get("order_safety") else "max_new_hold_credits")
+        if type(cap) is not int or cap <= 0 or not key:
+            raise SocialBatchError("Missing approved cap or submission key.", code="budget_required")
+        path = {"post": "/v1/posts", "profile": "/v1/profiles",
+                "comments": "/v1/comments", "search": "/v1/search"}[action]
+        return self._request("POST", path, json_body=body, require_auth=True, idempotency_key=key)
+
+    def close_unsubmitted(self, key, request_hash):
+        return self._request("POST", "/v1/batches/close-unsubmitted", require_auth=True,
+                             idempotency_key=key, json_body={"request_hash": request_hash})[1]
+
+    def lookup_order(self, key):
+        """Only this specific authenticated negative response can mean unseen."""
+        try:
+            return self._request("GET", "/v1/batches/by-idempotency", require_auth=True,
+                                 idempotency_key=key)[1]
+        except SocialBatchError as exc:
+            if exc.status_code == 404 and exc.code == "idempotency_not_found":
+                return None
+            raise
+
     def posts(
         self,
         urls: List[str],
@@ -319,23 +428,8 @@ class SocialBatchClient:
         timeout: int = 55,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        payload: Dict[str, Any] = {
-            "urls": urls,
-            "include_transcript": bool(include_transcript),
-            "wait": bool(wait),
-            "timeout": int(timeout),
-            "format": "json",
-        }
-        _set_products(payload, products)
-        if fields:
-            payload["fields"] = fields
-        return self._request(
-            "POST",
-            "/v1/posts",
-            json_body=payload,
-            require_auth=True,
-            idempotency_key=idempotency_key or f"yrs-post-{uuid.uuid4().hex[:16]}",
-        )
+        body = self.order_body("post", urls, locals())
+        return self.submit_order("post", body, idempotency_key or f"yrs-post-{uuid.uuid4().hex[:16]}")
 
     def profiles(
         self,
@@ -351,25 +445,8 @@ class SocialBatchClient:
         timeout: int = 55,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        payload: Dict[str, Any] = {
-            "targets": targets,
-            "include_posts": bool(include_posts),
-            "limit": int(limit),
-            "wait": bool(wait),
-            "timeout": int(timeout),
-            "format": "json",
-        }
-        _set_products(payload, products)
-        _set_page_options(payload, history_only, cursor)
-        if fields:
-            payload["fields"] = fields
-        return self._request(
-            "POST",
-            "/v1/profiles",
-            json_body=payload,
-            require_auth=True,
-            idempotency_key=idempotency_key or f"yrs-prof-{uuid.uuid4().hex[:16]}",
-        )
+        body = self.order_body("profile", targets, locals())
+        return self.submit_order("profile", body, idempotency_key or f"yrs-prof-{uuid.uuid4().hex[:16]}")
 
     def comments(
         self,
@@ -382,23 +459,8 @@ class SocialBatchClient:
         timeout: int = 55,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        payload: Dict[str, Any] = {
-            "urls": urls,
-            "limit": int(limit),
-            "sort": sort,
-            "wait": bool(wait),
-            "timeout": int(timeout),
-            "format": "json",
-        }
-        if fields:
-            payload["fields"] = fields
-        return self._request(
-            "POST",
-            "/v1/comments",
-            json_body=payload,
-            require_auth=True,
-            idempotency_key=idempotency_key or f"yrs-comm-{uuid.uuid4().hex[:16]}",
-        )
+        body = self.order_body("comments", urls, locals())
+        return self.submit_order("comments", body, idempotency_key or f"yrs-comm-{uuid.uuid4().hex[:16]}")
 
     def search(
         self,
@@ -411,23 +473,8 @@ class SocialBatchClient:
         timeout: int = 55,
         idempotency_key: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        payload: Dict[str, Any] = {
-            "queries": queries,
-            "limit": int(limit),
-            "sort": sort,
-            "wait": bool(wait),
-            "timeout": int(timeout),
-            "format": "json",
-        }
-        if fields:
-            payload["fields"] = fields
-        return self._request(
-            "POST",
-            "/v1/search",
-            json_body=payload,
-            require_auth=True,
-            idempotency_key=idempotency_key or f"yrs-srch-{uuid.uuid4().hex[:16]}",
-        )
+        body = self.order_body("search", queries, locals())
+        return self.submit_order("search", body, idempotency_key or f"yrs-srch-{uuid.uuid4().hex[:16]}")
 
     def get_batch(
         self,

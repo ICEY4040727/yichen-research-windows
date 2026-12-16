@@ -9,6 +9,8 @@ completely source-agnostic.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -179,8 +181,21 @@ class ProviderCapabilities:
     docs_url: Optional[str] = None
     pricing_url: Optional[str] = None
 
+    @property
+    def products(self) -> List[str]:
+        """Declared products, independent of credential presence or endpoint health."""
+        from ..providers.social_free.catalog import PLATFORM_FUNCTION_MATRIX
+        from .products import PRODUCTS, PAID_PRODUCTS
+        if self.provider_id == "social_tiered":
+            return list(PRODUCTS)
+        if self.provider_id == "social_sba":
+            return [k for k, action in PAID_PRODUCTS.items() if action]
+        layer = {"social_local": "local", "social_free": "free", "social_official": "official"}.get(self.provider_id)
+        return [k for k in PRODUCTS if layer and any(row["products"][k][layer] != "unsupported"
+                                                    for row in PLATFORM_FUNCTION_MATRIX.values())]
+
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return dict(asdict(self), products=self.products)
 
 
 @dataclass
@@ -458,6 +473,8 @@ class NormalizedItem:
             "embedded_channels_cards",
         }
         pub_extra = {k: v for k, v in self.extra.items() if k in _PUBLIC_EXTRA_KEYS and v not in (None, "", [], {})}
+        if self.provider_id == "social_free" and self.extra.get("_collection_member") is True:
+            pub_extra["collection_member"] = True
         pub_extra.update(self.public_evidence())
         if pub_extra:
             out["extra"] = pub_extra
@@ -473,7 +490,7 @@ class ResearchEnvelope:
     action: str
     status: str  # completed | queued | partial | failed | preview
     items: List[NormalizedItem] = field(default_factory=list)
-    coverage: Dict[str, Any] = field(default_factory=dict)
+    coverage: Dict[str, Any] = field(default_factory=dict, repr=False)
     billing: Dict[str, Any] = field(default_factory=dict)
     hygiene: Dict[str, Any] = field(default_factory=dict)
     errors: List[Dict[str, Any]] = field(default_factory=list)
@@ -490,7 +507,7 @@ class ResearchEnvelope:
             "status": self.status,
             "batch_id": self.batch_id,
             "fetched_at": self.fetched_at,
-            "coverage": self.coverage,
+            "coverage": {k: v for k, v in self.coverage.items() if k != "_jobs"},
             "billing": self.billing,
             "hygiene": self.hygiene,
             "errors": self.errors,
@@ -526,6 +543,10 @@ class ResearchEnvelope:
                 b_out.setdefault("charged_credits", None)
                 b_out["settlement"] = "pending"
             out["billing"] = b_out
+        if self.coverage.get("product_delivery"):
+            out["product_delivery"] = self.coverage["product_delivery"]
+        if self.coverage.get("input_delivery"):
+            out["input_delivery"] = self.coverage["input_delivery"]
         if self.coverage.get("resume_offset"):
             out["resume_offset"] = self.coverage["resume_offset"]
         if self.coverage.get("warnings"):
@@ -576,12 +597,46 @@ class ResearchEnvelope:
         return out
 
 
+@dataclass(repr=False)
+class _DeliveryTrace:
+    inputs: dict = field(default_factory=dict)
+    paid: Optional[list] = None
+    fallbacks: dict = field(default_factory=dict)
+
+
+delivery_trace = ContextVar("delivery_trace", default=None)
+
+
+@contextmanager
+def capture_inputs():
+    """Keep lookup keys and in-flight item references local to one request."""
+    trace = _DeliveryTrace()
+    token = delivery_trace.set(trace)
+    try:
+        yield trace
+    finally:
+        delivery_trace.reset(token)
+
+
 class ResearchProvider(ABC):
     """Abstract base class for pluggable data source providers."""
 
     provider_id: str
     domain: str
     display_name: str
+
+    def record_input(self, platform, value, items, warnings=()):
+        trace = delivery_trace.get()
+        if trace is None:
+            return
+        slots = trace.inputs.setdefault((platform, value), [])
+        # Equal input values are distinct occurrences. A later tier visits only
+        # unsuccessful positions, in their original order. Keep empty slots.
+        for index, (records, _, visited) in enumerate(slots):
+            if not records and self.provider_id not in visited:
+                slots[index] = (items, tuple(warnings), visited | {self.provider_id})
+                return
+        slots.append((items, tuple(warnings), {self.provider_id}))
 
     @abstractmethod
     def capabilities(self, refresh: bool = False) -> ProviderCapabilities:

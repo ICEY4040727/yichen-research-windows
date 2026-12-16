@@ -184,6 +184,7 @@ class SocialLocalExtProvider(ResearchProvider):
         backends: List[str] = []
 
         for raw_q in queries:
+            first_item = len(all_items)
             if isinstance(raw_q, dict):
                 plat = normalize_platform(raw_q.get("platform") or default_platform)
                 qtext = str(raw_q.get("query") or "").strip()
@@ -210,6 +211,8 @@ class SocialLocalExtProvider(ResearchProvider):
                 backends.append(f"{plat}:{meta['backend']}")
             except Exception as exc:
                 errors.append({"platform": plat, "query": qtext, "code": "local_ext_failed", "message": redact_secrets(exc)})
+            finally:
+                self.record_input(plat, qtext, all_items[first_item:])
 
         status = "completed" if all_items and not errors else ("partial" if all_items else "failed")
         return ResearchEnvelope(
@@ -242,6 +245,7 @@ class SocialLocalExtProvider(ResearchProvider):
         backends: List[str] = []
 
         for tgt in targets:
+            first_item, first_warning = len(all_items), len(warnings)
             plat, val = parse_target_with_platform(tgt, default_platform=default_platform)
             if not plat and val.startswith(("http://", "https://")):
                 plat = detect_platform_from_url(val)
@@ -285,6 +289,8 @@ class SocialLocalExtProvider(ResearchProvider):
                 backends.append(f"{plat}:{meta['backend']}")
             except Exception as exc:
                 errors.append({"platform": plat, "target": tgt, "code": "local_ext_failed", "message": redact_secrets(exc)})
+            finally:
+                self.record_input(plat, val, all_items[first_item:], warnings[first_warning:])
 
         status = "completed" if all_items and not errors and not warnings else ("partial" if all_items else "failed")
         return ResearchEnvelope(

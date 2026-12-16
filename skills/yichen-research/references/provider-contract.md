@@ -36,6 +36,8 @@ Development paths such as `_template/` and `scripts/test_offline.py` refer to th
 
 ## Routing and live status
 
+Use `core/products.py` for the nine product IDs, order, requested scopes and wire actions. Declare each source in `providers/social_free/product_sources.py` only when its output can satisfy that product. Leave unsupported cells empty in the source map. `catalog.py` derives the 16 × 9 matrix and the compatibility action lists. Keep the base transport and scope separate. Add data checks in `core/delivery.py`, exercise the public CLI, and verify the difference between missing evidence and eligibility to offer an optional supplement. Never include private supplier prices, credentials or local archive details in the public catalog.
+
 `setup` lists public sources and official prerequisites offline. When adding an operation, keep the catalog, examples and access instructions in sync. Regenerate the bundled [access guide](access-guide.md) from the repository root and run the offline tests.
 
 ```sh
@@ -51,7 +53,22 @@ Private adapters can run first when explicitly enabled. `--tier local` confines 
 
 For [public recovery](agent-data-spec.md#public-recovery), preserve the original filter and zero-charge boundary. Only public work may use the keyless reserve. Treat index summaries, RSS, known-source matches and historical links as distinct evidence. Normalize candidates through the same platform and identity checks as search. Never attach raw responses, request headers or query strings to an attempt record. Test anonymous search failure, complete index isolation, malformed inputs and cross-process cooldowns. An injected test transport must not touch production state.
 
-The CLI enables preflight and a local SQLite receipt journal by default. Python callers should set `receipt_dir` and supply an approved positive integer `max_credits` for every paid operation. Low-level transports are protocol adapters. Applications supplying their own transport must enforce their own spending policy. Never expose a raw client as an agent tool.
+## Paid requests from Python and the CLI
+
+Use the provider for paid reads. A custom HTTP transport supplies I/O only. It never conveys consent. Direct paid reads require a positive integer `max_credits`, a credential and an explicit scope. For a profile specify `include_posts=False` for the profile alone or `include_posts=True` to include works. Select a directory, article products or cursor explicitly when requesting those scopes. Obtain permission to share targets before quoting and confirm the budget before submitting. A quote alone does not authorize a purchase.
+
+The CLI and Python providers use the same SQLite receipt journal. Pass a stable directory to `default_registry(receipt_dir=...)`, `TieredSocialProvider(receipt_dir=...)` or `SocialBatchProvider(receipt_dir=...)`. Without an explicit directory the provider uses `YICHEN_RESEARCH_STATE_DIR` or the working directory's `.research-state`. If injecting an existing paid provider, configure the journal on that provider. Never register the raw REST client as an agent tool.
+
+```python
+from pathlib import Path
+from yichen_research.core import default_registry
+
+# Configure this directory once for all processes serving the same request.
+registry = default_registry(receipt_dir=Path(".research-state").resolve())
+social = registry.get("social")
+```
+
+Retain the original account, API key, directory, targets, options and any caller-provided idempotency key after a timeout. The local account identifier is the API key digest. Reconcile open purchases before rotating it. The provider orders article products and field projections deterministically and resolves null sorts before fingerprinting. Old unconfirmed receipts with unverifiable scope block a new purchase until reconciled. An unresolved receipt is a reason to recover or reconcile. Do not silently switch accounts, reset the directory or submit a new key. A new request after successful delivery can incur a new charge. See [order recovery](agent-data-spec.md#order-recovery) for supported recovery operations.
 
 Bind a budgeted auto request and its paid subset to one pending operation in the same transaction. Check the original fingerprint before re-routing. If known, read only the existing batch. If unconfirmed, stop for reconciliation. Preserve the first free results separately. A `202` with a batch ID and null items can be polled. Never accept a null item list as a completed page.
 

@@ -33,7 +33,7 @@ yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --
 
 ### 获得预算后才提交
 
-1. 报告 `supplement_inputs`、逐项 `estimates`、预计积分、预留和本机保守上限 `ceiling_credits`。预留与预估相同时可合并表示。若有时长计费，请说明字幕与语音识别差异。服务端未锁价，不能承诺实际结算上限。
+1. 报告 `supplement_inputs`、逐项 `estimates`、预计积分、预留和本机保守上限 `ceiling_credits`。预留与预估相同时可合并表示。若有时长计费，请说明字幕与语音识别差异。单独询价不锁价。实际提交仍须重新核价并带上用户批准的上限。
 2. `signup_bonus_credits` 是报价当天的新人赠额，无法推断此用户能领多少、还剩多少。官网 `signup_bonus_coverage` 按新户条件计算，`ceiling_within_signup_bonus` 仅比较保守上限和名义赠额。两者可能不同。缺少金额时查[公开价目](https://socialbatchapi.com/v1/pricing)，不编造数字。用户只接受赠额而当前账户不能确保只用赠额时，停在报价，提供[控制台](https://socialbatchapi.com/zh/console)供本人核对。
 3. 用户同意向官网分享、已配置密钥、拥有赠额、询过价都不能单独作为支付许可。仅在用户已经确认这组目标及正数积分上限、授权使用对应账户时执行一次。密钥通过受信环境配置，不在对话中索要、输出或写入命令。原请求中有任何目标、有效数量、价格或范围变化时，停止并重新核对。
 
@@ -48,7 +48,7 @@ yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --
 ### 异步回读
 
 - 询价、执行时移除免费来源参数。遗留的 `--allow-monid` 或 `--free-source monid` 不触发第三方调用。YouTube 公开作品和评论支持平台前缀加 11 位视频 ID。
-- `--no-wait` 或等待中断后，用同一账号、同一工作目录或同一 `YICHEN_RESEARCH_STATE_DIR` 运行 `yichen-research batch "$BATCH_ID" --wait`，保存完整 JSON。不要用分页片段合并。批次绑定按账号密钥散列隔离，本地保留批次号、摘要和编号。重复确认相同计划及选项会回读旧批。同一请求的另一份确认码，只要签发时那一批还没交付，也只回读该批，不再下单。回读的结果带 `batch_lookup`，本次新增花费为 0，不能据此声称取得了最新资料。确需刷新时单独征得新预算，使用普通独立订单。同一份确认码无论在哪个目录重跑都用同一个幂等键，服务端只建一单。提示 `reconcile_required` 时，先用 `batch "$BATCH_ID" --wait` 读完提示里列出的旧批次，再重新询价。提示 `quote_expired` 时重新询价。
+- `--no-wait` 或等待中断后，用同一账号、同一工作目录或同一 `YICHEN_RESEARCH_STATE_DIR` 运行 `yichen-research batch "$BATCH_ID" --wait`，保存完整 JSON。不要用分页片段合并。批次绑定按账号密钥散列隔离，本地保留批次号、摘要和编号。重复使用同一确认码会回读旧批。同一请求的另一份确认码，只要签发时那一批还没交付，也只回读该批，不再下单。回读的结果带 `batch_lookup`，本次新增花费为 0，不能据此声称取得了最新资料。确需刷新时单独征得新预算，使用普通独立订单。同一份确认码无论在哪个目录重跑都用同一个幂等键，服务端只建一单。提示 `reconcile_required` 时，先用 `batch "$BATCH_ID" --wait` 读完提示里列出的旧批次，再重新询价。提示 `quote_expired` 时重新询价。
 - 如果报 `submission_unconfirmed`，先到控制台核对。明确原批次号后在原提交命令加 `--recover-batch "$BATCH_ID"`，只读取、核对和关联，不下单。原报价过期也能核对。不能确定对应批次时停下，禁止清空记录重试。
 - 旧版回读缺少计划时使用 `yichen-research merge-gaps free.json readback.json --original-supplement original.json`，只接受对应的原始提交回执。保留未编辑的 JSON。
 
@@ -92,6 +92,10 @@ Raw upstream responses across platforms suffer from inconsistent field names, lo
 - Emits UTC ISO-8601 strings without microseconds (e.g. `2026-12-11T04:00:00+00:00`), or `None` when absent/unparseable.
 
 ## 4. Public CLI results
+
+Read the ordered `products` map for input, command and evidence requirements. Each of the 16 rows in `platforms` has nine `products` entries. `native`, `limited`, `official`, `free` and `paid` arrays on the row are legacy transport views. An official ad search or a community feed can use a transport without satisfying the corresponding post search or collection product.
+
+`product_delivery[platform][product]` counts substantive records in this response in `evidence_items`. The states are `observed`, `limited`, `missing` and `pending`. Counts can overlap across products. Reconcile all targets, warnings and pages. Receipts cannot recover optional requests that are absent from the returned scope. Ads, topics and job searches retain their own semantics. `follow_up.product_gaps` identifies missing or limited products per affected public input. Only the separate, approved supplement selection may be quoted. `step_products` labels explicit plan steps when supplied. It does not establish delivery or change the plan ID.
 
 The CLI emits a compact object from `to_public_dict()`. It includes `status`, `action`, `count`, and `items`. Keep optional `warnings` and `errors`. The Python object can also have internal provider, coverage, hygiene, and missing-field metadata. Public output omits unknown counters and internal backend details.
 
@@ -216,29 +220,42 @@ yichen-research quote --action profile --target wechat_mp:gh_example --history-o
 
 按文章链接读正文用 `posts`，默认包含可用的正文。当前目录和正文分别计费。需要正文时先按链接询价并核对授权，只有内嵌音视频转写才需要加 `--include-transcript`。
 
+## Order recovery
+
+多来源返回时，用 `input_delivery[].input` 核对原输入序号。批次返回顺序看 `batch_input`。同平台、同链接也可能对应多次请求，不要按平台去重或把批次序号当作原输入序号。恢复时原输入与本次回执无法逐项对应的部分仍需核对。保留原始失败、受限和未返回的目标。
+
+在 Python 里使用 [Provider](provider-contract.md#paid-requests-from-python-and-the-cli) 执行付费请求。自定义传输也要显式传入正整数预算。让 CLI 与 Python 使用相同账号和回执目录，中断后先核对原批次。
+
+- 普通下单和补查都先询价，再将批准的上限交给服务端。`status.order_safety` 同时声明版本 1、持久回执和查询支持时，服务端对该批的新预留、追加预留及结算执行同一上限。旧服务只支持 `max_new_hold_credits` 时，限定固定价格、无重复、可确定上界的请求。需要转写或有重复项时停在报价。多步任务继续使用 `run-plan` 的整单上限。
+- 批次号丢失时先用相同参数、相同凭据、原状态目录核对。新版支持通过幂等键和请求摘要找回已受理批次，已受理只回读。原始调用自行指定的幂等键须原样提供。点名 `--recover-batch` 时核对目标、所购内容、条数与排序。旧批范围不明时用 `batch ID --wait` 单独读回，不能拿范围未证实的批次代替原订单。
+- 仅在原消费授权仍然有效且用户已同意重试的情况下，在相同的 `--tier sba` 或 `--fill-gaps` 命令末尾加 `--retry-unconfirmed`。若原请求未受理，这一步可能产生原授权内的费用。未找到相同的待核记录时不下单。旧协议仅限首次尝试后 24 小时内原键、原参数重试。补查的确认码有效期仍为 15 分钟。不得换键、换目录或抬高预算绕过核对。
+- 支持封存的新版服务上，经确认要停止未被受理的请求后，在原命令后加 `--close-unsubmitted`。服务端若已受理，仅查回批次。否则封存原请求，拒绝迟到提交。只有收到服务端匹配的 `closed_unsubmitted` 结果才算封存成功。重新购买须重新询价、重新授权。无法核实的旧单保持待核状态，保留回执并对账。
+- 同一台设备的查重依赖原状态目录。未交付的同一请求换顺序、改幂等键或切换到同范围的补查也会检查在途记录。原批已交付后，普通独立请求可能重新计费。不同设备的同一确认码应使用相同密钥和参数。用户批准过一次，不代表同意购买新数据。
+
+## Verification ledger
+
+先将第一条命令的 JSON 输出保存为 `ledger-0.json`。把一次实际查询的回执保存为 `result.json`，再将第二条命令的输出保存为 `ledger-1.json`。最后一条命令直接查看汇总表。
+
+```sh
+yichen-research matrix --ledger
+yichen-research matrix --history ledger-0.json --record result.json --captured-at 2026-12-16T00:30:00+08:00 --source-version 0.11.0 --route free
+yichen-research matrix --history ledger-1.json --format markdown
+```
+
+示例中的时间、来源和版本须换成实际查询值。记录仅使用显式提供的本机回执，保留原始 JSON 作为核验依据。不要覆盖输入文件。默认按 7 天判断过期，可用 `--fresh-days` 调整。取到样本不能证明全量、可翻页或按时更新。核对 `fields`、`evidence_items`、受限原因 `reasons`、正文范围、发布日期及回执摘要。原始供应商成本、主备配置和订单资料保留在私有端。
+
 ## Paid coverage
 
 所有平台都先按用户原意规划。获准分享后用 `plan` 或带 `--intent` 的 `quote` 免费询价。仅在明确指定原始操作时使用普通报价。付费 profiles 必须明确范围，纯资料用 `--no-posts`，资料和作品都需要才用 `--with-posts`。公众号纯目录用 `--history-only`。遇到不支持、超预算或范围不清，停止并说明，不能自动改走更贵的命令。
 
-2026-12-14 的 [REST 价格快照](https://socialbatchapi.com/v1/pricing)。单位为积分。16 个平台各有作品、主页、评论、搜索四类操作。下表拆开主页选项、字幕与音频费用。价格字段数不能当成接口数。先用 `matrix --live` 看状态，用 `pricing` 看现价，以实际询价为准。
+使用 `matrix --live --rates` 按能力读取[公开状态](https://socialbatchapi.com/v1/status)和[实时价目](https://socialbatchapi.com/v1/pricing)。`paid` 有四种状态。离线或状态不明为 `unknown`，未提供该能力为 `unavailable`，动作已暂停为 `paused`，可请求为 `available`。账号作品随账号接口返回，文字稿随详情接口返回，仍须分开验收。具体计费单位和上限按本次报价核算。仅返回最低估价时不能作为整单上限。
 
-| 平台 | 单作品 | 现成字幕加收 | 仅主页 | 主页带作品/计费单位 | 评论/计费单位 | 搜索/计费单位 | 音频取回/视频 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| TikTok | 30 | 10 | 30 | 60 | 35 | 70 | 0 |
-| Instagram | 25 | 90 | 50 | 55 | 90 | 70 | 0 |
-| YouTube | 30 | 30 | 25 | 60 | 40 | 75 | 0 |
-| Threads | 50 | 50 | 50 | 80 | 55 | 75 | 0 |
-| Facebook | 10 | 90 | 30 | 285 | 260 | 90 | 0 |
-| X (Twitter) | 40 | 45 | 25 | 60 | 30 | 60 | 0 |
-| Reddit | 50 | 40 | 60 | 125 | 85 | 40 | 0 |
-| LinkedIn | 40 | 50 | 40 | 225 | 30 | 560 | 0 |
-| Xiaohongshu | 260 | 310 | 500 | 725 | 500 | 465 | 260 |
-| Bilibili | 30 | 40 | 50 | 55 | 50 | 50 | 0 |
-| Douyin | 50 | 30 | 75 | 100 | 50 | 590 | 0 |
-| Kuaishou | 60 | 50 | 95 | 140 | 85 | 375 | 0 |
-| WeChat Channels | 540 | 50 | 465 | 465 | 580 | 465 | 0 |
-| WeChat Official Account | 260 | 50 | 500 | 840 | 315 | 580 | 0 |
-| Weibo | 40 | 50 | 30 | 65 | 55 | 85 | 0 |
-| Zhihu | 60 | 50 | 50 | 110 | 50 | 60 | 0 |
+```sh
+yichen-research matrix --live --rates --platform wechat --format markdown
+yichen-research matrix --live --rates --product account_posts --format markdown
+```
 
-各平台、操作的计费单位和上限不同，按实时 quote 的 billing_unit_items 和有效数量核算，公众号纯目录按每次最多 30 篇 260 积分预留，成功目标至少按一页结算。音频转写按每开始一分钟 50 积分计，替代固定字幕费。小红书还可能收取视频取回费。最低估价不能当成总额上限。星图、巨量算数和蒲公英后台权限不包含在表内。
+- 列表按每个输入分别核对 `items_per_block` 和 `max_items`。LinkedIn 个人账号另看 `member_max_items`，知乎问题页另看 `question_max_items`。只有返回有效游标才可续页。
+- 公众号正文、互动、留言按篇分别核价。只取目录另看 `directory_credits` 与 `directory_unit_items`。正文价格不能套用互动或目录价格。
+- 文字稿涉及作品价。现成字幕加收字幕费，语音转写按每开始一分钟另计并可能产生媒体取回费。不要重复采购同一作品。
+- 搜账号、指定合集、热榜暂未提供付费批量。星图、巨量算数和蒲公英后台权限不包含在这些能力中。

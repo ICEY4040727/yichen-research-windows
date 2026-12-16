@@ -16,6 +16,7 @@ Planned future domains (drop adapters under ``providers/`` and register here):
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from .interface import ProviderCapabilities, ResearchProvider
@@ -73,8 +74,12 @@ def default_registry(
     base_url: Optional[str] = None,
     *,
     include_local: Optional[bool] = None,
+    receipt_dir: Optional[Path] = None,
 ) -> ProviderRegistry:
     """Build the default registry with the 3-tier social media layer activated.
+
+    Both paid entry points share one journal. Use the same stable directory across
+    processes that may resume one another's work. Discovery creates no state.
 
     When ``include_local=True`` or ``YICHEN_ENABLE_LOCAL_EXT=1`` (personal full-power mode),
     ``social_local`` is also exposed as a top-level provider ID in addition to ``--tier local``.
@@ -88,7 +93,7 @@ def default_registry(
     free_p = SocialFreeProvider()
     official_p = SocialOfficialProvider()
     local_p = SocialLocalExtProvider()
-    sba_p = SocialBatchProvider(api_key=api_key, base_url=base_url)
+    sba_p = SocialBatchProvider(api_key=api_key, base_url=base_url, receipt_dir=receipt_dir)
     tiered_p = TieredSocialProvider(
         free_provider=free_p,
         official_provider=official_p,

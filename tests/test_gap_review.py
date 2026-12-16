@@ -69,17 +69,23 @@ class TestFreeReview(unittest.TestCase):
                        estimated_total_credits=4, reserved_total_credits=4, duplicate_items=0,
                        estimate_is_minimum=False, unexpanded_links=0, signup_bonus_credits=2000, items=[row])
             out.update(self.change)
+        elif path == "/v1/batches/by-idempotency":
+            self.assertEqual(method, "GET")
+            self.assertEqual(headers["Idempotency-Key"], self.posts[0])
+            out = dict(batch_id="sample", action="comments", durable=True, request_hash=self.purchase_hash)
         else:
             self.assertIn(path, ("/v1/comments", "/v1/batches/sample"))
             if path == "/v1/comments":
                 self.assertEqual(data["urls"], [B])
                 self.assertEqual(data["limit"], 4)
                 self.posts.append(headers["Idempotency-Key"])
+                self.purchase_hash = SocialBatchClient.request_hash("comments", data)
                 if self.reply == "timeout":
                     raise OSError("synthetic interruption")
                 if self.reply == "pending":
                     return 202, {}, b'{"batch_id":"sample","batch":{"status":"queued","total":1}}'
-            batch = dict(id="sample", action="comments", total=1, status="completed", charged_credits=4)
+            batch = dict(id="sample", action="comments", total=1, status="completed", charged_credits=4,
+                         scope={"limit": 4, "sort": "popular"})
             if self.reply == "no_id":
                 batch.pop("id")
             if self.reply == "unknown":

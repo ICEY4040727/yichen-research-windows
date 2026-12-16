@@ -6,6 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Any, Dict, List
 
+from .products import requested_products
+from .matrix import matrix_summary
+from .delivery import delivery_report
 from ..providers.social_free.catalog import ALL_SOCIAL_PLATFORMS, PLATFORM_FUNCTION_MATRIX, paid_availability
 from ..providers.social_free.http_utils import HttpTransport, default_http_transport, has_binary
 from .registry import ProviderRegistry
@@ -69,6 +72,8 @@ def _probe(provider: Any, platform: str, action: str, value: str, **options: Any
         result.update(ok=bool(good) and env.status != "failed", status=env.status, items=len(good),
                       warnings=env.coverage.get("warnings", []),
                       types=sorted({it.item_type for it in good}))
+        result["product_delivery"] = delivery_report(requested_products(action, options), env.items,
+                                                     action=action, warnings=result["warnings"])
         if env.coverage.get("attempts"):
             result["attempts"] = env.coverage["attempts"]
         scopes = sorted({it.extra["content_scope"] for it in good if it.extra.get("content_scope")})
@@ -124,7 +129,7 @@ def run_doctor(
               for key, flag in configured.items()}
     paid: Dict[str, Any] = {"configured": client.has_api_key, "authorized": None, "status_ok": None}
     report: Dict[str, Any] = {
-        "ok": True, "live": live, "tier": tier,
+        "ok": True, "live": live, "tier": tier, "matrix": matrix_summary(PLATFORM_FUNCTION_MATRIX),
         "free_tier": {"ready": None, "platforms": len(ALL_SOCIAL_PLATFORMS), "monid_cli": has_binary("monid"), "yt_dlp": has_binary("yt-dlp"),
                       "declared_actions": sum(len(row["free"]) for row in PLATFORM_FUNCTION_MATRIX.values()),
                       "sampled_actions": 0, "index_only": None},
@@ -185,6 +190,7 @@ def run_doctor(
     if tier in {"auto", "sba"}:
         try:
             matrix = paid_availability(client.status())
+            report["matrix"] = matrix_summary(matrix)
             count = sum(len(row["paid_available"] or []) for row in matrix.values())
             paid.update(status_ok=count == sum(len(row["paid"]) for row in matrix.values()), available_actions=count)
         except Exception:
@@ -206,8 +212,12 @@ def render_doctor_markdown(report: Dict[str, Any]) -> str:
         return "未验证" if value is None else "通过" if value else "未通过"
 
     public = f"{ft['passed']}/{ft['platforms']} 个样本有数据，其中 {ft['partial']} 个为部分结果" if ft["ready"] is not None else "未联网实测"
+    summary = report["matrix"]
     lines = [
         "# yichen-research 状态自检", "",
+        f"- {summary['platforms']} 平台 × {summary['products']} 类能力，共 {summary['cells']} 格。"
+        f"公开原生 {summary['free'].get('native', 0)} 格，受限 {summary['free'].get('limited', 0)} 格。"
+        "声明的路径与本次抽查结果分别统计。",
         f"- 免费层覆盖 {ft['platforms']} 个平台，{public}。每个平台只抽测一项操作。",
         f"- 公开层声明 {ft['declared_actions']} 个操作（含预览），本次抽测 {ft['sampled_actions']} 项。"
         + (f"其中 {ft['index_only']} 项仅有索引或摘要。" if ft["index_only"] is not None else ""),

@@ -981,7 +981,7 @@ def _hot_wechat(
                     metrics=metrics,
                     approx_metrics=approx,
                     missing_fields=missing,
-                    extra={"hot_rank": idx},
+                    extra={"hot_rank": idx, "content_scope": "curated_collection"},
                 )
             )
             if len(items) >= limit:

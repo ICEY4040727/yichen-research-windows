@@ -314,6 +314,20 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         "- " + " | ".join(header_bits),
     ]
 
+    from .products import PRODUCTS
+    labels = {"observed": "有实质记录", "limited": "受限", "missing": "缺失", "pending": "等待返回",
+              "failed": "失败", "empty": "已确认空结果"}
+    for platform, report in envelope.coverage.get("product_delivery", {}).items():
+        parts = [f"{PRODUCTS[k].label} {labels[row['state']]}（{row['evidence_items']}）" for k, row in report.items()]
+        lines.append(f"- {platform} · " + "，".join(parts))
+    for row in envelope.coverage.get("input_delivery", []):
+        position = f"#{row['input']}" if "input" in row else f"批内 #{row['batch_input']}"
+        if "input" in row and "batch_input" in row:
+            position += f"（批内 #{row['batch_input']}）"
+        parts = [f"{PRODUCTS[k].label} {labels[v['state']]}（{v['evidence_items']}）"
+                 for k, v in row["products"].items()]
+        suffix = " · 原范围未记录" if row.get("scope_unknown") else ""
+        lines.append(f"- {position} {row['platform']} · " + "，".join(parts) + suffix)
     for page in envelope.coverage.get("history_pages", []):
         line = f"- WeChat input {page['input']} · {page['articles']} articles · history_status `{page['history_status']}`"
         if page.get("next_cursor"):
@@ -329,6 +343,11 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
                 blocked = " · " + row["blocked_by"] if row.get("blocked_by") else ""
                 cooldown = " · 部分来源冷却中" if row.get("cooldown") else ""
                 lines.append(f"- {kind} · #{row['input']} {row['platform']} · {row['reason']}{blocked}{cooldown}")
+        for gap in review.get("product_gaps", []):
+            for state, label in (("missing", "缺失"), ("limited", "受限")):
+                if gap[state]:
+                    lines.append(f"- #{gap['input']} {gap['platform']} · {label}　" +
+                                 "、".join(PRODUCTS[k].label for k in gap[state]))
         if review.get("plan"):
             lines.append("- 询价范围 `" + review["plan"] + "`")
         if review.get("pricing"):

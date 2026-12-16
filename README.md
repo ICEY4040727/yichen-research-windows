@@ -1,6 +1,6 @@
 # yichen-research-skill
 
-[中文文档](README.zh-CN.md) · [Skill guide](skills/yichen-research/SKILL.md) · [Output fields](skills/yichen-research/references/agent-data-spec.md)
+[中文文档](README.zh-CN.md) · [Skill guide](skills/yichen-research/SKILL.md) · [Output fields](skills/yichen-research/references/agent-data-spec.md) · [Architecture (中文)](docs/architecture.md)
 
 Research public content across 16 platforms. Look up posts, profiles, comments, search results and trends. Installation and local analysis are free. For paid data from SocialBatchAPI, review a quote and approve a budget before starting a job.
 
@@ -50,7 +50,7 @@ All three support search, posts, first-page comments and profiles. Reddit also s
 
 ## Free results and optional supplements
 
-The 0.9.1 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.11.1 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -64,7 +64,20 @@ Plan natural language requests first, after sharing approval. Use `plan` for a f
 
 Deliver free results first. With permission to share the public task, request a keyless estimate for the specified targets and scope. For `needs_choice`, compare outputs and prices once, then repeat with the selected option. Use `--fresh` for new data and `--fit-budget` only if reduced coverage is acceptable.
 
-Check `paid_products` in `matrix --live` for current action availability. The offline matrix is a catalog. Confirm specific options and charges with a quote.
+### 16 platforms × 9 products
+
+Every platform has the same nine columns for account search, post search, profiles, account posts, collections, post details, comments, transcripts and trends. Previews share the details column. A creator feed alone cannot establish membership in a specific collection.
+
+```sh
+yichen-research matrix --format markdown
+yichen-research matrix --platform douyin --product transcript
+yichen-research matrix --product collection --format markdown
+yichen-research matrix --live --rates --platform wechat --format markdown
+```
+
+Use `input_delivery` for per-input results and `matrix --ledger` to [verify saved samples](docs/verification.md). Keep missing, failed, empty and pending inputs separate. For an unanswered order keep the original directory and key. Only use `--retry-unconfirmed` with permission to retry the original purchase. See [recovery and closing unaccepted submissions](skills/yichen-research/references/agent-data-spec.md#order-recovery).
+
+The first three commands run offline. The last reads public availability and rates without submitting a job. Use `platforms[platform].products[product]` for public, authorized, local and paid source scope. Check the actual quote before purchase. Inspect `product_delivery` for evidence by platform and product. A returned profile or post can still lack recent works or a transcript.
 
 Both `plan` and `quote --intent` accept `--budget-credits`, `--fit-budget` and `--fresh`. Estimates are anonymous by default. With permission to check this account for reusable results, use `--tier sba plan --check-reuse` and keep `--check-reuse` on execution. Set `APPROVED_CAP` to the approved whole-plan quote, using `reuse_cap_credits` when returned (including zero), otherwise `reserved_credits`. Never substitute a first-step reservation. Stop for new approval if the quote changes.
 
@@ -124,7 +137,7 @@ WeChat Channels exposes share metadata. To retrieve a Kuaishou author card, use 
 
 The [December 13 reliability review (Chinese)](docs/free-sources-2026-12-13.md) covers quota limits, intermittent failures and missing content. See the [request counts by source](docs/free-sources-2026-12-13.csv) for the underlying observations.
 
-The 16 social platforms expose 82 free operations plus 16 previews that reuse post readers. Availability varies with the input, region and upstream quotas. Run `setup PLATFORM --format markdown` to see the prerequisites and source names. The [access guide](skills/yichen-research/references/access-guide.md) is generated from the same data.
+The nine columns distinguish native, limited and unsupported public access. Availability varies with the input, region and upstream quotas. Run `setup PLATFORM --format markdown` to see the prerequisites and source names. The [access guide](skills/yichen-research/references/access-guide.md) is generated from the same data.
 
 ```sh
 yichen-research --tier free comments youtube:dQw4w9WgXcQ --include-replies --limit 5
@@ -211,10 +224,10 @@ yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --in
 ```
 
 1. Check invalid inputs, estimates, reservations and transcription terms. Speech recognition may be charged by the minute. A free-account upper bound applies only to that provider account class. Use the returned quote for the requested page size.
-2. Only with approval for five credits, for example, run `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait`. Before submission the CLI checks availability and price. The required local ceiling rejects an unbounded estimate. The service settles actual charges.
+2. Only with approval for five credits, for example, run `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait`. Before submission the CLI checks availability and price. The CLI passes the approved cap to the service. Versioned orders enforce it at reservation, expansion and settlement. Older servers are limited to bounded fixed-price requests.
 3. Save partial results, including any free items in a mixed request. Resume with `batch <id> --wait` or `batch <id> --offset <next_offset>` for a completed batch. Count batch-level charges once across reads.
 4. The CLI journals unresolved fingerprints, operation IDs and batch IDs under `.research-state/` or `YICHEN_RESEARCH_STATE_DIR`. Keep the same credentials, directory, inputs and idempotency key. A budgeted `auto` retry checks the original receipt before public coverage can change. It reads only the accepted paid batch. If its ID is missing, reconcile the account first. Since 0.8.1 the journal also records when each purchase was delivered. A gap supplement whose confirmation was issued before that delivery, or while the same request is still undelivered, reads that batch back and is not charged again.
-5. Read `charged_credits` as the original batch total and `new_charged_credits` as the cost added by this call. The service may return `Idempotent-Replayed` for the same key within 48 hours. A replay (`idempotent_replayed`) and an existing batch read (`batch_lookup`) add zero credits. A fresh submission after settlement can incur charges.
+5. Read `charged_credits` as the original batch total and `new_charged_credits` as the cost added by this call. Versioned orders keep durable receipts. Legacy idempotency keys have a 48-hour window. A replay (`idempotent_replayed`) and an existing batch read (`batch_lookup`) add zero credits. A fresh submission after settlement can incur charges.
 6. Inspect `status`, `warnings`, `errors` and `extra.content_scope`. Treat `pending` and `unknown` as unsettled. Save JSON when using `aggregate` for analysis.
 
 [MIT License](LICENSE)

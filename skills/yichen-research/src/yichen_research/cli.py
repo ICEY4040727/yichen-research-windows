@@ -16,15 +16,19 @@ from . import gap_quote
 from .gap_review import Review
 from .core.access import render_setup, setup_guide
 from .core.doctor import render_doctor_markdown, run_doctor
-from .core.interface import CHARGE_FIELDS, NormalizedItem, ResearchEnvelope
+from .core.interface import CHARGE_FIELDS, NormalizedItem, ResearchEnvelope, capture_inputs
 from .core.normalize import render_envelope_markdown
 from .core.registry import default_registry
 from .core.state import IncrementalCursorStore, aggregate_for_agent
-from .providers.social_free.catalog import PLATFORM_FUNCTION_MATRIX, paid_availability
+from .core.products import PRODUCTS, requested_products
+from .core.matrix import matrix_view, render_matrix
+from .core.attribution import report_products
+from .providers.social_free.catalog import (PLATFORM_FUNCTION_MATRIX, paid_availability,
+                                             normalize_platform, parse_target_with_platform)
 from .providers.social_free.http_utils import redact_secrets as _redact_secrets
 from .providers.social_free.handoff import load_candidates, plan
 from .providers.social_free.routes import SOURCES
-from .providers.social_sba.client import SocialBatchError
+from .providers.social_sba.client import ARTICLE_PRODUCTS, SocialBatchError
 from .providers.social_sba.receipts import cli_delivery, confirm_delivery
 
 
@@ -75,28 +79,17 @@ def _emit(payload: Any, as_markdown: bool = False, *, full_markdown: bool = Fals
     sys.stdout.write(text)
 
 
-def _render_matrix_markdown(matrix: Dict[str, Any], *, live: bool = False) -> str:
-    paid_header = "Paid (live)" if live else "Paid (catalog only)"
-    lines = [
-        "# 16 Social Platforms — Capability Matrix",
-        "",
-        f"| Platform | Public | Limited | Official (authorization) | {paid_header} | Paused |",
-        "|---|---|---|---|---|---|",
-    ]
-    for slug, row in matrix.items():
-        def cell(key: str) -> str:
-            return "unknown" if row.get(key) is None else ", ".join(row[key]) or "-"
-        paid = "paid_available" if "paid_available" in row else "paid"
-        paused = cell("paid_paused") if "paid_paused" in row else "unchecked"
-        lines.append(f"| `{slug}` ({row['name']}) | {cell('native')} | {cell('limited')} | {cell('official')} | {cell(paid)} | {paused} |")
-    lines.extend(["", "Paid batch products: search posts, profile only, profile with posts, post details, top-level comments and transcripts with posts.",
-                  "Trending, account search and collections are unavailable for paid batches. See paid_products in JSON for each platform.",
-                  "", "Limited results can be excerpts, indexed links or previews. "
-                  "Meta ad search requires explicit ads mode and authorized access. "
-                  "Use doctor --live for per-platform samples.", ""])
-    if not live:
-        lines.extend(["Catalog only. Run `matrix --live` to check current paid availability.", ""])
-    return "\n".join(lines)
+def _report_products(env, args, *, original=None):
+    batch = args.command == "batch"
+    action = env.action if batch else args.command
+    options = vars(args).copy()
+    if action == "profiles":
+        options["include_posts"] = not args.no_posts
+    name = {"search": "query", "profiles": "targets", "posts": "urls", "comments": "urls",
+            "preview": "url", "collection": "target", "hot": "platform"}.get(args.command)
+    raw = options.get(name, [])
+    report_products(env, action, [raw] if isinstance(raw, str) else raw, options,
+                    original=original, batch=batch)
 
 
 def _acknowledge_output() -> None:
@@ -106,8 +99,7 @@ def _acknowledge_output() -> None:
 
 def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
     """Do not mark unseen rows as read or release a batch on interrupted output."""
-    if getattr(args, "_gap_review", None) is not None and not envelope.billing.get("monid_alert"):
-        args._gap_review.finish(envelope)
+    original = envelope.items
     delivered = False
 
     def write(items, skipped):
@@ -116,6 +108,9 @@ def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
             envelope.items = items
             envelope.coverage.update(incremental_stream=args.stream, incremental_skipped_seen=skipped,
                                      incremental_new_items=len(items))
+        _report_products(envelope, args, original=original)
+        if getattr(args, "_gap_review", None) is not None and not envelope.billing.get("monid_alert"):
+            args._gap_review.finish(envelope)
         _emit(envelope, as_markdown=args.format == "markdown", full_markdown=bool(args.state_file or envelope.coverage.get("history_pages")))
         sys.stdout.flush()
         delivered = True
@@ -278,7 +273,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov = sub.add_parser("providers", parents=[shared_opts], help="List active research providers")
     p_prov.add_argument("--offline", action="store_true", help="Skip live capability refresh")
 
-    p_matrix = sub.add_parser("matrix", parents=[shared_opts], help="Show 16-platform capability matrix")
+    p_matrix = sub.add_parser("matrix", parents=[shared_opts], help="Show 16 platforms × 9 products")
+    from .core.verification import add_arguments as add_ledger_arguments
+    add_ledger_arguments(p_matrix)
+    p_matrix.add_argument("--platform", help="Filter by canonical platform or alias")
+    p_matrix.add_argument("--product", choices=tuple(PRODUCTS), help="Show one product")
+    p_matrix.add_argument("--rates", action="store_true", help="With --live, add public rates and per-target limits")
     p_matrix.add_argument("--live", action="store_true", help="Overlay current paid availability from public status")
     sub.add_parser("pricing", parents=[shared_opts], help="Fetch public credit pricing table (no key required)")
     sub.add_parser("status", parents=[shared_opts], help="Fetch platform availability status (no key required)")
@@ -378,6 +378,11 @@ def build_parser() -> argparse.ArgumentParser:
         follow.add_argument("--review-gaps", action="store_true", default=None,
                             help="Group public evidence gaps locally, without quoting or spending")
         command.add_argument("--inputs", action=_Once, help="Eligible input numbers, e.g. 1,3 (quote only)")
+        recover = command.add_mutually_exclusive_group()
+        recover.add_argument("--close-unsubmitted", action="store_true",
+                             help="Seal an unanswered guarded request only if never accepted. Never cancel or submit.")
+        recover.add_argument("--retry-unconfirmed", action="store_true",
+                             help="Retry only a pending request with its original key, body and approved budget")
         command.add_argument("--recover-batch", action=_Once,
                              help="Look up an existing supplement with --fill-gaps, never submit")
         follow.add_argument("--quote-gaps", metavar="PLAN", action=_Once,
@@ -411,7 +416,7 @@ def _require_client(provider: Any, command_name: str) -> Any:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    with cli_delivery():
+    with cli_delivery(), capture_inputs():
         return _run(argv)
 
 
@@ -453,7 +458,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 raise ValueError("Use plan with the complete intent instead of mixing raw options.")
         if getattr(args, "products", None) is not None:
             products = [p.strip() for p in args.products.split(",")]
-            allowed = ("content", "metrics", "comments")
+            allowed = ARTICLE_PRODUCTS
             if any(p not in allowed for p in products):
                 raise ValueError("Choose content, metrics and/or comments for --products.")
             if args.command == "quote":
@@ -495,6 +500,10 @@ def _run(argv: Optional[List[str]] = None) -> int:
             raise ValueError("--inputs requires --quote-gaps.")
         if getattr(args, "recover_batch", None) is not None and not getattr(args, "fill_gaps", None):
             raise ValueError("--recover-batch requires --fill-gaps.")
+        if (getattr(args, "retry_unconfirmed", False) or getattr(args, "close_unsubmitted", False)) and (
+                args.review_gaps or args.quote_gaps or args.recover_batch is not None
+                or not args.max_credits or (not args.fill_gaps and args.tier != "sba")):
+            raise ValueError("Retry requires the original budget and either --tier sba or --fill-gaps.")
         if getattr(args, "quote_gaps", None) or getattr(args, "fill_gaps", None):
             allow_monid = args.allow_monid = False
             if source == "monid":
@@ -508,7 +517,6 @@ def _run(argv: Optional[List[str]] = None) -> int:
                     or getattr(args, "include_media", False) or getattr(args, "include_replies", False)):
                 raise ValueError("Use Monid only for public free reads with default filters and no history or imports.")
         if source == "aihot" or allow_aihot:
-            from .providers.social_free.catalog import parse_target_with_platform
             from .providers.social_free.references import aihot_query
             if (args.tier != "free" or args.command != "search" or (source and allow_aihot)
                     or no_index or offline_plan or supplied is not None or within or cache_hours
@@ -540,7 +548,6 @@ def _run(argv: Optional[List[str]] = None) -> int:
             raise ValueError("cache-hours must be between 0 and 168.")
         recheck = getattr(args, "recheck_cache", False)
         if recheck:
-            from .providers.social_free.catalog import parse_target_with_platform
             from .providers.social_free.handoff import bare_link_supported
             if (args.tier != "free" or not cache_hours or args.read_limit <= 0
                     or not all(bare_link_supported(parse_target_with_platform(q, args.platform)[0], args.search_type)
@@ -557,6 +564,9 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 raise ValueError("Use one recovery mode with default sort order and no history or cursor.")
             schema = plan(args)
             if offline_plan:
+                schema["requested_products"] = requested_products(args.command, vars(args))
+                if (schema["input"]["platform"] == "linkedin" and schema["input"]["mode"] == "content"):
+                    schema["requested_products"] = ()
                 _emit(schema)
                 return 0
             candidates = load_candidates(supplied, schema["input"])
@@ -609,16 +619,23 @@ def _run(argv: Optional[List[str]] = None) -> int:
         if args.tier != "free" and args.command != "aggregate" and (args.command != "matrix" or args.live):
             provider_options = _autoload_dotenv()
         if args.command == "matrix":
+            if args.rates and not args.live:
+                raise ValueError("--rates needs --live to read public prices.")
+            platform = normalize_platform(args.platform)
+            if args.platform is not None and platform not in PLATFORM_FUNCTION_MATRIX:
+                raise ValueError("Unknown platform. Run matrix without --platform to list platforms.")
             matrix = PLATFORM_FUNCTION_MATRIX
             if args.live:
                 if args.tier in {"free", "official", "local"}:
                     raise ValueError("matrix --live reads the paid service's public status. Omit --live for offline use.")
                 client = default_registry(base_url=args.base_url, include_local=False).get("social_sba").client
-                matrix = paid_availability(client.status())
+                matrix = paid_availability(client.status(), client.pricing() if args.rates else None)
+            from .core.verification import apply_ledger
+            view = apply_ledger(matrix_view(matrix, platform, args.product), args, matrix, _item_from_dict)
             if as_md:
-                sys.stdout.write(_render_matrix_markdown(matrix, live=args.live))
+                sys.stdout.write(render_matrix(view, live=args.live))
             else:
-                _emit({"platforms": matrix})
+                _emit(view)
             return 0
 
         if args.command == "aggregate":
@@ -629,7 +646,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
             summary = aggregate_for_agent(items, token_budget=args.token_budget, top_n=args.top_n)
             # Keep evidence gaps and recovery information when shortening a public result.
             source = {key: raw[key] for key in ("status", "batch_id", "next_offset", "warnings", "follow_up",
-                                               "supplement_inputs", "review_required", "history_status",
+                                               "supplement_inputs", "review_required", "history_status", "product_delivery",
+                                               "input_delivery", "product_gaps",
                                                "next_cursor", "has_more", "history_pages", "article_count")
                       if key in raw}
             if isinstance(raw.get("billing"), dict):
@@ -648,7 +666,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
         # Public discovery never exposes optional private local bridge IDs.
         reg = default_registry(base_url=args.base_url, include_local=False, **provider_options)
 
-        reg.get("social_sba").receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state")
+        reg.get("social_sba").receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state").absolute()
         if getattr(args, "fill_gaps", None) is not None:
             return _deliver(gap_quote.fill_gaps(args, reg.get("social_sba")), args)
         if getattr(args, "review_gaps", False):
@@ -686,6 +704,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
                     "provider_id": c.provider_id,
                     "domain": c.domain,
                     "actions": c.actions,
+                    "products": c.products,
                     "configured": c.configured,
                     "requires_api_key": c.requires_api_key,
                     "platforms": c.platforms,
@@ -755,7 +774,10 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 include_posts=(not args.no_posts) if args.action == "profile" else None,
                 **page_options,
             )
-            _emit(q)
+            terms = q.to_public_dict()
+            terms["requested_products"] = requested_products(args.action, dict(page_options,
+                include_transcript=args.include_transcript, include_posts=not args.no_posts))
+            _emit(terms)
             return 0
         if args.command == "hot":
             env = provider.fetch(
@@ -788,6 +810,10 @@ def _run(argv: Optional[List[str]] = None) -> int:
             )
             return _deliver(env, args)
         execution = {"preflight": True, "max_credits": getattr(args, "max_credits", None)}
+        if getattr(args, "retry_unconfirmed", False):
+            execution["_retry"] = True
+        if getattr(args, "close_unsubmitted", False):
+            execution["_close"] = True
         if args.command == "posts":
             env = provider.fetch(
                 "post",

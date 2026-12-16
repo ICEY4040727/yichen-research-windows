@@ -1,20 +1,8 @@
-# yichen-research-skill 0.9.0 · 2026-12-15 · 撤下业务模板和两条免费 MCP，付费补查沿用 0.8.1 的交付记录并补了两处 · 运行 python3 -IB scripts/test_offline.py
-- 本版在 0.8.1 的付费回执逻辑上，撤下业务模板和两条免费 MCP，免费复核逐项列出不足条数。Python 3.9 和 3.12 各 626 项离线通过，网络尝试均为 0。付费仅模拟，不代表线上实扣验证。验收材料在 work/validation/。12-15 独立复审的结论是合并没有引入新的重复扣费或过期下单，复审后补了两处，见下。
-- 复查用 python3 -IB scripts/test_offline.py。修改 src/ 或 LICENSE 后运行 python3 -IB scripts/package_skill.py --sync-skill，再加 --check 复核包内副本。平台能力见 skills/yichen-research/references/access-guide.md。
-- --review-gaps 本地逐项列出搜索和评论的不足条数、待核和受限原因。条数不足不自动加入询价。获准分享后 --quote-gaps 只询缺项，另批正数预算后 --fill-gaps，结算再 merge-gaps。合并保留 sources.free.shortfalls。
-- SocialBatchAPI 只走 REST。已撤下六类业务模板和引导。保留 16 个平台的通用采集、评论处理和公众号读取。analyze-comments 离线处理 csv_items 和 plan-status 结果。原始配置和授权范围仍适用，试用积分不保证覆盖。
-- 付费补查记录每笔的交付时间（receipts.py 的 purchases 表）。同一请求只要还有一笔没交付，或在确认码签发之后才交付，--fill-gaps 只读回那一批，同秒按回读处理，报价过期后仍可读回，查重和预留在同一个事务里。同一笔购买按三种写法识别：目标换了顺序、按发出的原样、按服务端报价解析出的目标，选项不同算另一笔。幂等键按计划码计算，同一份确认码在任何目录重跑都是同一个键，请求体固定不带等待。无批次号先核账，费用分原批与本次新增。账号需 --no-posts 或 --with-posts，公众号账号先 plan。文章补查不接受 --products、--history-only、--cursor，这些选项此前会被丢掉并按默认正文报价下单，选产品请用 plan。用 --recover-batch 点名的批次按与订单相同的名字登记，同一账号的另一种写法也认得出。
-- 旧版本留下的回执一打开就登记。不是补查下的旧订单认不出请求，没读完之前补查提示 reconcile_required 并列出批次号，最多拦两天，还没拿到批次号的最多拦 15 分钟。早于记录起点或早于这类旧订单交付时间签发的确认码提示重新询价。--recover-batch 先核对批次号格式，先登记再读取，另一请求或另一笔提交的批次不能用来了结，没有批次号的提交由发起它的确认码了结，15 分钟后任何确认码都可以。
-- yichen-research setup 平台名 --format markdown 查看条件。--free-source 可手选 23 个来源。Monid 仅授权后加 --allow-monid 补搜，或 --free-source monid 直查，--explain 查看尝试顺序和冷却。自动路径不提交第三方归档。
-- 已删除两条免费 MCP 及其正文补读。通用检索仅匿名直连 AnySearch。--no-primary-index 仅兼容旧命令，--no-index 关闭 AnySearch、Wikidata 和 Hacker News 的 Algolia 搜索。平台接口和 RSS 仍可联网。
-- AIHOT 需显式启用，保留归因。免费限组织内部、个人非商业和公益非商业用途，客户交付、商业产品与再分发等先获书面授权。
-- --plan 离线生成计划。--candidates - 可为 X、三个 Meta 平台的内容和微博、LinkedIn 的搜人导入公开网址。--read-limit 0 禁止补读。--within 限 1 至 3 个目标。
-- --cache-hours 1 至 168 显式保存公开链接，加 --recheck-cache 重读匹配链接且不续期。历史指针、未核实候选、仅标题的作品和单纯数量不计为实质资料。
-- --browser-read 须获准使用浏览器，限公开页面，遇到验证或登录即停。抖音 3 至 60 秒普通话短片可另加 --include-transcript，先查看 setup douyin 的本机依赖。
-- --tier free 跳过 .env。auto 或 sba 可计费，需明确同意及正数预算。原始付费命令只在本地预检，run-plan 由服务端核对上限。公众号按篇 4–100 篇，含目录和翻页。只读目录用 --history-only，--cursor 续页。
-- docs/free-sources-2026-12-13.md 为历史抽测，不能当作新版覆盖率。未复测全部平台。评论分析对请求链接和结果链接分别解析，双方都写明的平台、账号、签名、页码和编号不一致就排除。公众号只有 sn 的链接与完整链接仍算两个作品。
-- Facebook 指定帖只见评论总数 1，对照帖核实 4 条但不能移用。另测知乎同一主页、抖音同视频 51.9 秒本地机器稿，二者均不回填默认分数。
-- LinkedIn 默认查职位。用户同名须回读核实。Reddit 归档限非商业。X 与 Threads 公开样本、推荐流和聚合热榜均不代表全站结果。
-- setup meta 列出广告库及专业账户配置。缺少真实身份、所在地、角色或权限时暂停相关验证。普通帖子搜索不可替代广告检索。修改配置说明后按 provider-contract.md 从 src/yichen_research/core/access.py 重新生成 access-guide.md。后续联网检查先看 --explain，勿清空限流记录。
-- 用 --inputs 选部分目标，原单 batch ID --wait，旧回执合并加 --original-supplement。Monid 费用未知时停止。已知限制，0.8.1 同样存在：估价阶段进程被强制结束或提交时连接失败会留下预留，同一请求之后一直提示未确认，核对后用普通订单加新的幂等键处理。新旧版本不要在同一个状态目录交替或同时下单。0.8.1 及更早版本买下、还没读完的补查，升级后换目标顺序或写法再查会再买一次，升级后先用 batch ID --wait 读完在途批次。--recover-batch 只核对目标，不核对范围和条数，点名成功后计划码一直绑定该批次。没有批次号的提交 15 分钟后可被任何确认码用点名了结，点名的若是另一笔订单的批次，这笔提交会被错记，同一请求之后可能再买，所以只点名本请求自己的批次。后续计划改由服务端幂等键裁决同一请求。
-- 本版不改官方来源顺序。验收补查时请用 tests/test_gap_delivery.py、tests/test_gap_review.py、tests/test_gap_profile_scope.py 的离线样本。真实消费须另获本次授权。
+# Yichen Research 0.11.1
+
+- [中文使用说明](README.zh-CN.md)和[英文说明](README.md)提供安装方法、查询示例和费用边界。
+- 本版统一 16 个平台与 9 类需求。[社媒层架构约定](docs/architecture.md)定义产品、来源、预算、恢复与逐项交付的边界。
+- 通过 `matrix` 查看候选路径。平台开放状态与实测交付需分开核对，参考[验证说明](docs/verification.md)。
+- 付费查询先核价、确认范围并设置预算。响应中断后沿用原密钥与状态目录查原单，参阅[订单恢复](skills/yichen-research/references/agent-data-spec.md#order-recovery)。
+- 修改源码后先运行 `python3 -IB scripts/package_skill.py --sync-skill`，然后运行 `python3 -IB scripts/package_skill.py --check` 和 `python3 -IB scripts/test_offline.py`。
+- 本版支持 Python 3.9 及以上。通过 `python3 -IB skills/yichen-research/scripts/run.py --version` 复核内置命令行版本。

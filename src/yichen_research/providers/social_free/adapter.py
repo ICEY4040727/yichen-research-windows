@@ -165,6 +165,7 @@ class SocialFreeProvider(ResearchProvider):
 
         warnings: List[str] = []
         traces: List[dict] = []
+        platform_warnings = {}
         leads: List[NormalizedItem] = []
         options["_browser_stops"] = {}
         for index, raw_q in enumerate(queries):
@@ -302,6 +303,7 @@ class SocialFreeProvider(ResearchProvider):
                 if self.allow_monid:
                     monid.supplement(self.cmd_runner, plat, qtext, limit, options,
                                      all_items, errors, warnings, first_item, first_error)
+                self.record_input(plat, qtext, all_items[first_item:], warnings[first_warning:])
                 if self.gap_review is not None:
                     self.gap_review.observe(plat, qtext, all_items[first_item:], errors[first_error:],
                                             warnings[first_warning:], attempts)
@@ -311,6 +313,8 @@ class SocialFreeProvider(ResearchProvider):
                         for a in attempts):
                     options["_weibo_stopped"] = True
                 self._report(traces, attempts, options, index, plat, warnings)
+                if len(warnings) > first_warning:
+                    platform_warnings.setdefault(plat, []).extend(warnings[first_warning:])
 
         incomplete = any(w in {"public_read_limited", "body_unavailable", "profile_unavailable", "fresh_share_required",
                                "exact_user_only", "query_match_unconfirmed", "feed_only", "exact_topic_only",
@@ -334,6 +338,7 @@ class SocialFreeProvider(ResearchProvider):
                 "total_queries": len(queries),
                 "attempts": traces, "leads": [item.to_public_dict() for item in leads[:20]],
                 "warnings": list(dict.fromkeys(warnings)),
+                "platform_warnings": platform_warnings,
                 "returned_items": len(all_items),
             },
             billing=billing,
@@ -586,6 +591,7 @@ class SocialFreeProvider(ResearchProvider):
         errors: List[Dict[str, Any]] = []
 
         traces: List[dict] = []
+        platform_warnings = {}
         options["_browser_stops"] = {}
         for index, target in enumerate(targets):
             attempts: List[dict] = []
@@ -636,6 +642,20 @@ class SocialFreeProvider(ResearchProvider):
                     items = [it for it in items if it.item_type == "comment" and (it.text or it.title or it.extra.get("image_urls"))][:limit]
                 elif act == "collection":
                     items = [it for it in items if it.item_type != "profile"][:limit]
+                    # This command also accepts creator feeds. Only the requested list
+                    # proves membership. Filtered channel feeds use synthetic playlist IDs.
+                    backend = meta.get("backend")
+                    member = backend in {"bilibili_season", "wechat_appmsgalbum_json",
+                                         "zhihu_column_latest_10_full_html", "x_syndication_timeline_list"}
+                    if backend == "youtube_atom_rss":
+                        playlist = val if val.startswith(("PL", "UU", "OLAK")) else ""
+                        requested = re.search(r"[?&]list=([A-Za-z0-9_-]+)", val)
+                        if requested:
+                            playlist = requested[1]
+                        member = bool(playlist and raw.get("rss_url", "").endswith("?playlist_id=" + playlist))
+                    if member:
+                        for item in items:
+                            item.extra["_collection_member"] = True
                 if items and act == "profile":
                     profile = next((it for it in items if it.item_type == "profile" and (
                         it.title or it.author_name or it.text or any(v is not None for v in it.metrics.values()))), None)
@@ -672,10 +692,13 @@ class SocialFreeProvider(ResearchProvider):
                     record(attempts, "direct", code, wait=getattr(exc, "delay", None) or 0)
                 errors.append({"platform": plat, "target": target, "code": code, "message": redact_secrets(exc)})
             finally:
+                self.record_input(plat, val, all_items[first_item:], warnings[first_warning:])
                 if self.gap_review is not None:
                     self.gap_review.observe(plat, val, all_items[first_item:], errors[first_error:],
                                             warnings[first_warning:], attempts)
                 self._report(traces, attempts, options, index, plat, warnings)
+                if len(warnings) > first_warning:
+                    platform_warnings.setdefault(plat, []).extend(warnings[first_warning:])
 
         status = "partial" if all_items else "failed"
         if all_items and not errors and not warnings:
@@ -692,6 +715,7 @@ class SocialFreeProvider(ResearchProvider):
             coverage={
                 "total_targets": len(targets), "attempts": traces,
                 "warnings": list(dict.fromkeys(warnings)),
+                "platform_warnings": platform_warnings,
                 "completed_targets": len(targets) - len(errors),
                 "failed_targets": len(errors),
                 "returned_items": len(all_items),

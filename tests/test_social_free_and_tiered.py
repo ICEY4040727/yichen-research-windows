@@ -34,6 +34,11 @@ from yichen_research.providers.social_official.adapter import SocialOfficialProv
 from yichen_research.providers.social_sba.adapter import SocialBatchProvider
 from yichen_research.providers.social_tiered.router import TieredSocialProvider
 
+if __package__:
+    from .paid_fixture import preflight, receipt_dir
+else:
+    from paid_fixture import preflight, receipt_dir
+
 
 RouteHandler = Callable[[str, str, Dict[str, str], Optional[bytes], bool], HttpResponse]
 
@@ -795,22 +800,23 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         self.assertEqual(len(sba_tr.calls), 0)
 
     def test_tiered_router_seamless_escalation_and_free_first_for_any_batch_size(self) -> None:
-        # 1. Free fails on XHS (missing xsec_token), SBA is configured -> escalates cleanly to SBA
+        # 1. Free fails on XHS (missing xsec_token), SBA has an explicit budget -> escalates cleanly to SBA
         sba_ok = {
             "batch": {"id": "bat_esc", "status": "completed", "total": 1, "completed": 1, "failed": 0, "charged_credits": 10, "charged_usd": 0.001},
             "items": [{"id": "j1", "status": "completed", "platform": "xiaohongshu", "target": "https://www.xiaohongshu.com/explore/65f012345678901234567890", "result": {"id": "65f0", "title": "Escalated XHS"}}],
         }
-        sba_tr = _MockSbaTransport([(200, sba_ok)])
+        sba_tr = _MockSbaTransport([*preflight("post", ["xiaohongshu"], 10), (200, sba_ok)])
         router = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
-            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_tr),
+            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_tr, receipt_dir=receipt_dir(self)),
         )
-        esc = router.fetch("post", ["https://www.xiaohongshu.com/explore/65f012345678901234567890"])
+        esc = router.fetch("post", ["https://www.xiaohongshu.com/explore/65f012345678901234567890"], max_credits=10)
         self.assertEqual(esc.status, "completed")
         self.assertEqual(esc.items[0].title, "Escalated XHS")
         self.assertEqual(esc.billing["charged_credits"], 10)
-        self.assertEqual(len(sba_tr.calls), 1)
+        self.assertEqual(len(sba_tr.calls), 3)
+        self.assertEqual(sba_tr.calls[2]["body"]["max_new_hold_credits"], 10)
 
         # 2. Updated per Astra BLOCKER #3: even >5 URLs in `auto` mode tries free first to save credits!
         free_6_tr = _RouteTransport(
@@ -820,10 +826,10 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         router_free_6 = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=free_6_tr),
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
-            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_unused_6),
+            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_unused_6, receipt_dir=receipt_dir(self)),
         )
         urls_6 = [f"https://x.com/u/status/{i}" for i in range(1, 7)]
-        b_env = router_free_6.fetch("post", urls_6)
+        b_env = router_free_6.fetch("post", urls_6, max_credits=60)
         self.assertEqual(b_env.status, "completed")
         self.assertEqual(len(b_env.items), 6)
         self.assertEqual({item.canonical_url for item in b_env.items}, set(urls_6))
@@ -837,9 +843,9 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
         router_t2 = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=_RouteTransport(lambda *args: _text_resp("", status=503))),
             official_provider=SocialOfficialProvider(threads_token="th_tok", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin="", transport=off_tr),
-            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_unused),
+            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_unused, receipt_dir=receipt_dir(self)),
         )
-        t2_env = router_t2.search(["threads:agents"])
+        t2_env = router_t2.search(["threads:agents"], max_credits=10)
         self.assertEqual(t2_env.status, "completed")
         self.assertEqual(t2_env.billing["charged_credits"], 0)
         self.assertEqual(t2_env.coverage["tier_items"], {"official": 1})
@@ -859,15 +865,20 @@ class TestTier2OfficialAndTieredLadder(unittest.TestCase):
             self.assertNotIn(competitor, err_dump)
 
         # 5. Explicit --tier sba override forces SBA batch directly
-        sba_force = _MockSbaTransport([(200, sba_ok)])
+        forced_url = "https://x.com/u/status/1"
+        forced_item = dict(sba_ok["items"][0], platform="x", target=forced_url)
+        forced_batch = dict(sba_ok, items=[forced_item])
+        sba_force = _MockSbaTransport([*preflight("post", ["x"], 10), (200, forced_batch)])
         router_force = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: (_ for _ in ()).throw(AssertionError("Free must be bypassed on --tier sba")))),
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
-            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_force),
+            sba_provider=SocialBatchProvider(api_key="live_sba_key", transport=sba_force, receipt_dir=receipt_dir(self)),
         )
-        f_env = router_force.fetch("post", ["https://x.com/u/status/1"], tier="sba")
+        f_env = router_force.fetch("post", [forced_url], tier="sba", max_credits=10)
         self.assertEqual(f_env.provider_id, "social_sba")
-        self.assertEqual(len(sba_force.calls), 1)
+        self.assertEqual(f_env.status, "completed")
+        self.assertEqual(len(sba_force.calls), 3)
+        self.assertTrue(sba_force.calls[2]["url"].endswith("/v1/posts"))
 
 
 class TestUpgradedCLI(unittest.TestCase):
@@ -1419,17 +1430,21 @@ class TestAstraReleaseGates(unittest.TestCase):
         from yichen_research.core.normalize import render_envelope_markdown
 
         # 1. --no-wait (wait=False) returns 202 queued immediately without polling, preserves batch_id & pending credits, forwards idempotency_key & wechat_mp
-        tr_q = _MockSbaTransport([(202, {"batch_id": "bat_q99", "batch": {"id": "bat_q99", "status": "queued", "total": 1}})])
-        sba_q = SocialBatchProvider(api_key="k", transport=tr_q)
+        tr_q = _MockSbaTransport([
+            *preflight("search", ["wechat_mp"], 10),
+            (202, {"batch_id": "bat_q99", "batch": {"id": "bat_q99", "status": "queued", "total": 1}}),
+        ])
+        sba_q = SocialBatchProvider(api_key="k", transport=tr_q, receipt_dir=receipt_dir(self))
         router_q = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
             sba_provider=sba_q,
         )
-        q_env = router_q.search(["wechat:大模型"], tier="sba", wait=False, idempotency_key="idem-fixed-1")
-        self.assertEqual(len(tr_q.calls), 1)
-        self.assertEqual(tr_q.calls[0]["headers"]["Idempotency-Key"], "idem-fixed-1")
-        self.assertEqual(tr_q.calls[0]["body"]["queries"], [{"platform": "wechat_mp", "query": "大模型"}])
+        q_env = router_q.search(["wechat:大模型"], tier="sba", wait=False, idempotency_key="idem-fixed-1", max_credits=10)
+        self.assertEqual(len(tr_q.calls), 3)
+        self.assertTrue(tr_q.calls[2]["url"].endswith("/v1/search"))
+        self.assertEqual(tr_q.calls[2]["headers"]["Idempotency-Key"], "idem-fixed-1")
+        self.assertEqual(tr_q.calls[2]["body"]["queries"], [{"platform": "wechat_mp", "query": "大模型"}])
         self.assertEqual(q_env.status, "queued")
         self.assertEqual(q_env.batch_id, "bat_q99")
         self.assertIsNone(q_env.billing["charged_credits"])
@@ -1445,12 +1460,14 @@ class TestAstraReleaseGates(unittest.TestCase):
         ]
         tr_201 = _MockSbaTransport(
             [
+                *preflight("post", ["wechat_mp"], 1.25),
                 (200, {"batch": {"id": "bat_201", "status": "completed", "total": 201, "completed": 201, "failed": 0, "charged_credits": 1.25, "charged_usd": 0.000125}, "items": page1_items}),
                 (200, {"batch": {"id": "bat_201", "status": "completed", "total": 201}, "items": page2_items}),
             ]
         )
-        router_201 = TieredSocialProvider(sba_provider=SocialBatchProvider(api_key="k", transport=tr_201))
-        env_201 = router_201.fetch("post", ["https://mp.weixin.qq.com/s/1"], tier="sba")
+        sba_201 = SocialBatchProvider(api_key="k", transport=tr_201, receipt_dir=receipt_dir(self))
+        router_201 = TieredSocialProvider(sba_provider=sba_201)
+        env_201 = router_201.fetch("post", ["https://mp.weixin.qq.com/s/1"], tier="sba", max_credits=2)
         self.assertEqual(len(env_201.items), 201)
         self.assertEqual(env_201.items[0].platform, "wechat")
         self.assertEqual(env_201.billing["charged_credits"], 1.25)
@@ -1513,6 +1530,7 @@ class TestAstraReleaseGates(unittest.TestCase):
 
         tr_leak = _MockSbaTransport(
             [
+                *preflight("post", ["xiaohongshu"], 10),
                 (
                     200,
                     {
@@ -1530,7 +1548,9 @@ class TestAstraReleaseGates(unittest.TestCase):
                 )
             ]
         )
-        leak_env = SocialBatchProvider(api_key="k", transport=tr_leak).fetch("post", ["https://www.xiaohongshu.com/explore/1"])
+        sba_leak = SocialBatchProvider(api_key="k", transport=tr_leak, receipt_dir=receipt_dir(self))
+        leak_env = sba_leak.fetch("post", ["https://www.xiaohongshu.com/explore/1"], max_credits=10)
+        self.assertEqual(leak_env.errors[0]["code"], "upstream_err")
         for secret in ("SEC_XSEC", "SEC_AT", "SEC_BEARER_999"):
             self.assertNotIn(secret, json.dumps(leak_env.to_public_dict()))
             self.assertNotIn(secret, render_envelope_markdown(leak_env))
@@ -1557,30 +1577,38 @@ class TestAstraReleaseGates(unittest.TestCase):
             free_provider=SocialFreeProvider(transport=_RouteTransport(free_x_handler)),
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
             local_provider=SocialLocalExtProvider(auto_enabled=False, disabled=True),
-            sba_provider=SocialBatchProvider(api_key="mock_key_configured", transport=sba_tr_auto),
+            sba_provider=SocialBatchProvider(api_key="mock_key_configured", transport=sba_tr_auto, receipt_dir=receipt_dir(self)),
         )
-        auto_x_env = router_auto_x.search(["x:AI Agent"])
+        auto_x_env = router_auto_x.search(["x:AI Agent"], max_credits=10)
         self.assertEqual(auto_x_env.status, "completed")
         self.assertEqual(auto_x_env.items[0].extra["match_fields"], ["text"])
         self.assertGreaterEqual(free_calls[0], 1)
         self.assertEqual(len(sba_tr_auto.calls), 0)
 
-        # R2-4: 202 with batch id + total=5 and NO status field under wait=False makes exactly 1 call
-        tr_202_nostat = _MockSbaTransport([(202, {"batch": {"id": "bat_ns", "total": 5}})])
-        ns_env = SocialBatchProvider(api_key="k", transport=tr_202_nostat).fetch("post", ["https://x.com/u/status/1"], wait=False)
-        self.assertEqual(len(tr_202_nostat.calls), 1)
+        # R2-4: 202 without a status field under wait=False makes one submission and no poll.
+        tr_202_nostat = _MockSbaTransport([
+            *preflight("post", ["x"], 10), (202, {"batch": {"id": "bat_ns", "total": 5}}),
+        ])
+        sba_ns = SocialBatchProvider(api_key="k", transport=tr_202_nostat, receipt_dir=receipt_dir(self))
+        ns_env = sba_ns.fetch("post", ["https://x.com/u/status/1"], wait=False, max_credits=10)
+        self.assertEqual(len(tr_202_nostat.calls), 3)
+        self.assertTrue(tr_202_nostat.calls[2]["url"].endswith("/v1/posts"))
         self.assertEqual(ns_env.status, "queued")
 
         # R2-5: Short-read pagination (empty page 2 or duplicate job_199 on page 2) -> partial + next_offset=200 propagated by router
         p1 = [{"id": f"job_{i}", "status": "completed", "platform": "x", "target": f"https://x.com/u/status/{i}", "result": {"id": str(i), "text": "ok"}} for i in range(200)]
         for p2 in ([], [p1[-1]]):
-            tr_short = _MockSbaTransport([(200, {"batch": {"id": "bat_sh", "status": "completed", "total": 201}, "items": p1}), (200, {"batch": {"id": "bat_sh", "status": "completed", "total": 201}, "items": p2})])
+            tr_short = _MockSbaTransport([
+                *preflight("post", ["x"], 10),
+                (200, {"batch": {"id": "bat_sh", "status": "completed", "total": 201}, "items": p1}),
+                (200, {"batch": {"id": "bat_sh", "status": "completed", "total": 201}, "items": p2}),
+            ])
             r_short = TieredSocialProvider(
                 free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
                 official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
-                sba_provider=SocialBatchProvider(api_key="k", transport=tr_short),
+                sba_provider=SocialBatchProvider(api_key="k", transport=tr_short, receipt_dir=receipt_dir(self)),
             )
-            sh_env = r_short.fetch("post", ["https://x.com/u/status/1"])
+            sh_env = r_short.fetch("post", ["https://x.com/u/status/1"], max_credits=10)
             self.assertEqual(sh_env.status, "partial")
             self.assertEqual(len(sh_env.items), 200)
             self.assertEqual(sh_env.to_public_dict().get("next_offset"), 200)
@@ -1589,27 +1617,40 @@ class TestAstraReleaseGates(unittest.TestCase):
         tr_prec = _MockSbaTransport(
             [
                 (200, {"total_items": 1, "valid_items": 1, "invalid_items": 0, "estimated_total_credits": 1}),
+                *preflight("profile", ["wechat_mp"], 1),
                 (200, {"batch": {"id": "b_p", "status": "completed", "total": 1, "charged_credits": 0.12345, "charged_usd": 0.000012345}, "items": [{"id": "j1", "status": "completed", "platform": "wechat_mp", "target": "wechat_mp:@sample", "result": {"id": "wx1", "name": "Sample OA"}}]}),
             ]
         )
-        sba_prec = SocialBatchProvider(api_key="k", transport=tr_prec)
-        sba_prec.quote("profile", ["wechat:@sample"])
+        sba_prec = SocialBatchProvider(api_key="k", transport=tr_prec, receipt_dir=receipt_dir(self))
+        sba_prec.quote("profile", ["wechat:@sample"], include_posts=False)
         self.assertEqual(tr_prec.calls[0]["body"]["targets"], ["wechat_mp:@sample"])
         r_prec = TieredSocialProvider(sba_provider=sba_prec)
-        prof_env = r_prec.fetch("profile", ["wechat:@sample"], tier="sba")
+        prof_env = r_prec.fetch("profile", ["wechat:@sample"], tier="sba", include_posts=False, max_credits=1)
         merged_prec = r_prec._merge_envelopes("profile", [("paid", prof_env)])
         self.assertEqual(merged_prec.billing["charged_credits"], 0.12345)
-        self.assertEqual(tr_prec.calls[1]["body"]["targets"], ["wechat_mp:@sample"])
+        self.assertEqual(len(tr_prec.calls), 4)
+        for request in tr_prec.calls[2:]:
+            self.assertEqual(request["body"]["targets"], ["wechat_mp:@sample"])
+            self.assertIs(request["body"]["include_posts"], False)
+
+        before_reset = _MockSbaTransport(list(preflight("post", ["x"], 10)))
+        submitted = []
 
         def boom_transport(m: str, u: str, h: Dict[str, str], b: Optional[bytes], t: float) -> Tuple[int, Dict[str, str], bytes]:
+            if before_reset.responses:
+                return before_reset(m, u, h, b, t)
+            submitted.append((m, u))
             raise SocialBatchError("Connection reset after POST", status_code=502, code="network_reset")
 
         r_boom = TieredSocialProvider(
             free_provider=SocialFreeProvider(transport=_RouteTransport(lambda m, u, h, b, f: _text_resp("", status=500))),
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
-            sba_provider=SocialBatchProvider(api_key="k", transport=boom_transport),
+            sba_provider=SocialBatchProvider(api_key="k", transport=boom_transport, receipt_dir=receipt_dir(self)),
         )
-        boom_env = r_boom.fetch("post", ["https://x.com/u/status/1"])
+        boom_env = r_boom.fetch("post", ["https://x.com/u/status/1"], max_credits=10)
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0][0], "POST")
+        self.assertTrue(submitted[0][1].endswith("/v1/posts"))
         self.assertIsNone(boom_env.billing["charged_credits"])
         self.assertEqual(boom_env.to_public_dict()["billing"]["settlement"], "unknown")
 

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+import re
+import time
 from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,9 +23,11 @@ from ...core.normalize import (
     extract_metrics,
     normalize_timestamp,
 )
-from ..social_free.catalog import normalize_platform, to_sba_platform
+from ...core.products import requested_products
+from ..social_free.catalog import normalize_platform, to_sba_platform, paid_availability, paid_supported
 from ..social_free.http_utils import redact_secrets, sanitize_public_target
-from .client import SocialBatchClient, SocialBatchError, TransportFn, _default_transport, valid_cursor
+from .client import (SocialBatchClient, SocialBatchError, TransportFn, article_products,
+                     order_sort, projected_fields, valid_cursor)
 from .free_preview import preview_single_url
 from .receipts import ReceiptStore, Unrecorded
 
@@ -39,13 +44,14 @@ class SocialBatchProvider(ResearchProvider):
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         transport: Optional[TransportFn] = None,
+        receipt_dir: Optional[Path] = None,
     ) -> None:
         self.client = SocialBatchClient(api_key=api_key, base_url=base_url, transport=transport)
-        # A standalone protocol integration owns its policy only when it supplies
-        # both the transport and the credential. Never inherit this from the environment.
-        self._external_client = bool(api_key and transport and transport is not _default_transport)
         self._cached_caps: Optional[ProviderCapabilities] = None
-        self.receipt_dir: Optional[Path] = None
+        # Share the CLI journal by default, including across Python processes.
+        if receipt_dir is None:
+            receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state")
+        self.receipt_dir = Path(receipt_dir).absolute()
 
     def capabilities(self, refresh: bool = False) -> ProviderCapabilities:
         if self._cached_caps is not None and not refresh:
@@ -89,6 +95,9 @@ class SocialBatchProvider(ResearchProvider):
 
     def quote(self, action: str, targets: List[Any], **options: Any) -> QuoteResult:
         act = action.strip().lower()
+        self._check_filters(act, options)
+        if act not in {"search", "post", "posts", "profile", "profiles", "comments"}:
+            raise SocialBatchError("No paid quote for this product.", code="unsupported_filter")
         if act == "search":
             queries = _coerce_search_queries(targets, default_platform=options.get("platform"))
             raw = self.client.quote("search", queries=queries, limit=options.get("limit"))
@@ -124,8 +133,6 @@ class SocialBatchProvider(ResearchProvider):
         )
 
     def budget_allowed(self, options: Dict[str, Any]) -> bool:
-        if self._external_client and "max_credits" not in options:
-            return True
         limit = options.get("max_credits")
         return type(limit) is int and limit > 0
 
@@ -159,7 +166,8 @@ class SocialBatchProvider(ResearchProvider):
     def checked_quote(self, action: str, targets: List[Any], params: Dict[str, Any]) -> QuoteResult:
         """Validate availability and a complete quote without submitting a job."""
         try:
-            live = {normalize_platform(r["platform"]): r for r in self.client.status().get("platforms", [])}
+            live = paid_availability(self.client.status())
+            products = requested_products(action, params)
             q = self.quote(action, targets, **params)
         except (SocialBatchError, KeyError, ValueError, TypeError, AttributeError) as exc:
             raise SocialBatchError("Preflight failed before submission. " + redact_secrets(exc),
@@ -173,10 +181,14 @@ class SocialBatchProvider(ResearchProvider):
             if params.get("products") and (item.get("billing_unit") != "article"
                     or set(item.get("product_credits") or {}) != set(params["products"])):
                 raise SocialBatchError("This server did not quote the requested WeChat products.", code="invalid_quote")
-            row = live.get(normalize_platform(item.get("platform")))
-            if (not row or row.get("available") is False or action not in (row.get("actions") or [])
-                    or action in (row.get("paused_actions") or [])
-                    or row.get("status") in {"paused", "offline", "unavailable", "down"}):
+            # A WeChat article bundle prices comments/metrics on the actual post
+            # or account endpoint. It does not call the standalone comment API.
+            required = products
+            if params.get("products"):
+                if normalize_platform(item.get("platform")) != "wechat":
+                    raise SocialBatchError("Article products require WeChat.", code="invalid_quote")
+                required = ("account_posts",) if action == "profile" else ("post",)
+            if not paid_supported(item.get("platform"), required, matrix=live):
                 raise SocialBatchError(f"{item.get('platform')} {action} is unavailable.", code="action_unavailable")
         reserve = q.reserved_credits if q.reserved_credits is not None else 0
         if not all(type(value) in (float, int) and math.isfinite(value) and value >= 0
@@ -223,6 +235,12 @@ class SocialBatchProvider(ResearchProvider):
             raise ValueError(f"Unsupported social fetch action: {action!r}")
         self._check_filters(act, options)
         if act == "profile":
+            if ("include_posts" in options and type(options["include_posts"]) is not bool) or (
+                "include_posts" not in options and options.get("history_only") is not True
+                and not options.get("products") and not valid_cursor(options.get("cursor"))
+            ):
+                raise SocialBatchError("Choose include_posts=True or False before purchasing a profile.",
+                                       code="scope_required")
             targets = _coerce_sba_profile_targets(targets, default_platform=options.get("platform"))
         return self._submit(act, targets, options)
 
@@ -232,7 +250,7 @@ class SocialBatchProvider(ResearchProvider):
             billing={"charged_credits": None, "charged_usd": None, "settlement_unknown": True},
             errors=[{"code": "submission_unconfirmed",
                      "message": "Submission unconfirmed. Check your account before retrying. "
-                                "Use batch <id> for known work, or a new explicit idempotency key only after reconciliation."}],
+                                "Use batch <id> for known work, or retry the exact request with --retry-unconfirmed after authorization."}],
         )
 
     def _receipts(self) -> Optional[ReceiptStore]:
@@ -241,14 +259,19 @@ class SocialBatchProvider(ResearchProvider):
         return None
 
     @staticmethod
-    def _submission_params(action: str, options: Dict[str, Any]) -> Dict[str, Any]:
+    def _submission_params(action: str, options: Dict[str, Any], *, legacy=False) -> Dict[str, Any]:
+        # The pre-normalization representation is read-only, for finding old receipts.
         params: Dict[str, Any] = {
-            "fields": options.get("fields"), "wait": bool(options.get("wait", True)),
+            "fields": options.get("fields") or None, "wait": bool(options.get("wait", True)),
             "timeout": int(options.get("timeout", 55)),
             "idempotency_key": options.get("idempotency_key"),
         }
-        if "products" in options:
-            params["products"] = options["products"]
+        if options.get("products") is not None:
+            if action not in ("post", "profile"):
+                raise SocialBatchError("Article products require a post or profile.", code="unsupported_filter")
+            params["products"] = options["products"] if legacy else article_products(options["products"])
+        if not legacy:
+            params["fields"] = projected_fields(options.get("fields"))
         if action == "post":
             params["include_transcript"] = bool(options.get("include_transcript"))
         else:
@@ -262,7 +285,8 @@ class SocialBatchProvider(ResearchProvider):
                 if options.get("cursor") is not None:
                     params["cursor"] = options["cursor"]
             else:
-                params["sort"] = options.get("sort", "relevance" if action == "search" else "popular")
+                params["sort"] = (options.get("sort", "relevance" if action == "search" else "popular")
+                                  if legacy else order_sort(action, options.get("sort")))
         return params
 
     def request_identity(self, action: str, targets: List[Any], options: Dict[str, Any]) -> Optional[str]:
@@ -309,11 +333,34 @@ class SocialBatchProvider(ResearchProvider):
         identity = self.request_identity(action, targets, options) if store else None
         if not identity:
             return None, None
-        active = store.lookup(identity)
+        # A different POST key must not bypass an unanswered mixed request.
+        # The paid subset may change each time we try the free sources. Keep
+        # reading receipts written with explicit caller keys by older releases.
+        keyed = identity
+        names = self.purchase_names(action, targets, options)
+        identity = names[0]
+        try:
+            active = store.lookup(identity)
+            if not active and keyed != identity:
+                active = store.lookup(keyed)
+        except (OSError, sqlite3.Error):
+            raise SocialBatchError("Cannot check prior orders. Nothing sent.", code="receipt_unavailable") from None
         if not active or options.get("_identity_only"):
             return identity, None
         if not active[1]:
-            return identity, self._unconfirmed(action)
+            if options.get("_retry"):
+                return identity, None  # _submit must verify the exact body and key
+            sent = store.dispatch(active[0], options.get("idempotency_key"))
+            bid = (self.recover_dispatch(store, active[0], action, options.get("idempotency_key"))
+                   if sent and sent["guarded"] else None)
+            old_gap = options.get("_legacy_gap")
+            if (not bid and old_gap and not sent and store.made(active[0], options.get("_approval"))):
+                wire = _coerce_sba_profile_targets(targets) if action == "profile" else targets
+                old_body = self.client.order_body(action, wire, dict(options, wait=False))
+                bid = self.recover_dispatch(store, active[0], action, old_gap["key"], legacy_body=old_body, gap=old_gap)
+            if not bid:
+                return identity, self._unconfirmed(action)
+            active = (active[0], bid)
         wait = bool(options.get("poll", options.get("wait", True)))
         env = self.fetch_batch(active[1], action_hint=action, wait=wait, match=options.get("_match_batch"))
         if str(env.coverage.get("total_targets")) != str(len(targets)):
@@ -322,74 +369,170 @@ class SocialBatchProvider(ResearchProvider):
                 env.status = "partial"
         return identity, env
 
-    def _submit(self, action: str, targets: List[Any], options: Dict[str, Any]) -> ResearchEnvelope:
-        params = self._submission_params(action, options)
-        poll = bool(options.get("poll", params["wait"]))
-        submit = {"post": self.client.posts, "profile": self.client.profiles,
-                  "comments": self.client.comments, "search": self.client.search}[action]
+    def recover_dispatch(self, store, operation, action, supplied=None, *, required_batch=None,
+                         read_only=False, legacy_body=None, gap=None):
+        """A lookup never submits work. Bind only proof from this exact key and request body."""
+        sent = store.dispatch(operation, supplied)
+        if not sent:
+            # Pre-0.11 receipts can still be matched by the complete old REST
+            # body, using their original key, never by naming an arbitrary batch.
+            if not legacy_body or store.has_dispatch(operation):
+                return None
+            sent = dict(key=supplied or operation, body_hash=self.client.request_hash(action, legacy_body),
+                        guarded=False, gap=gap)
+        try:
+            proof = self.client.lookup_order(sent["key"])
+        except SocialBatchError:
+            return None
+        if proof is None:
+            return None
+        batch = proof.get("batch_id")
+        if (not isinstance(batch, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", batch)
+                or proof.get("action") != action or proof.get("request_hash") != sent["body_hash"]
+                or (sent["guarded"] and proof.get("durable") is not True)
+                or (required_batch and batch != required_batch)):
+            raise SocialBatchError("The server receipt does not match this submission.", code="receipt_conflict")
+        if not read_only:
+            store.acknowledge(operation, batch, sent["gap"])
+        return batch
 
+    def _submit(self, action: str, targets: List[Any], options: Dict[str, Any]) -> ResearchEnvelope:
+        started = options.get("_started", time.time())
+        params = self._submission_params(action, options)
+        prior = self._submission_params(action, options, legacy=True)
+        poll = bool(options.get("poll", params["wait"]))
+        if not self.client.has_api_key:
+            raise SocialBatchError("Missing SocialBatchAPI key.", code="missing_api_key", status_code=401)
         store = self._receipts()
-        operation = None
-        if store:
+        if store is None:
+            raise SocialBatchError("A persistent receipt directory is required.", code="receipt_unavailable")
+        retry = options.get("_retry")
+        close = options.get("_close")
+        gap = options.get("_gap")
+        limit = options["max_credits"]
+        canonical = None
+
+        def reserve(**kwargs):
             try:
-                operation, known, created = store.reserve(
-                    action, targets, params, original=options.get("_auto_receipt"), gap=options.get("_gap"),
-                    issued=options.get("_issued"), approval=options.get("_approval"))
+                return store.reserve(action, targets, params, original=options.get("_auto_receipt"), gap=gap,
+                                     prior=prior if prior != params else None,
+                                     issued=options.get("_issued"), approval=options.get("_approval"),
+                                     canonical=canonical, started=started, **kwargs)
             except Unrecorded as exc:
                 raise SocialBatchError(str(exc), code=exc.code) from None
+            except (OSError, sqlite3.Error):
+                raise SocialBatchError("Cannot record the order locally. Nothing sent.",
+                                       code="receipt_unavailable") from None
+
+        def read(known):
+            found = self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"))
+            if any(e.get("code") == "supplement_target_mismatch" for e in found.errors):
+                try:
+                    store.forget(known, store.names(action, targets, params, (gap or {}).get("expected")))
+                except (OSError, sqlite3.Error):
+                    pass
+            return found
+
+        sent = None
+        # No hold during the quote. Recheck and reserve atomically *after* the last network call.
+        operation, known, _ = reserve(inspect_only=True)
+        if known:
+            return read(known)
+        if operation:
+            sent = store.dispatch(operation, params.get("idempotency_key"))
+            if close:
+                if (not sent or not sent["guarded"]
+                        or (gap and (not store.made(operation, options.get("_approval")) or sent["gap"] != gap))
+                        or (not gap and sent["gap"])):
+                    raise SocialBatchError("Cannot verify the original guarded submission.", code="reconcile_required")
+                reply = self.client.close_unsubmitted(sent["key"], sent["body_hash"])
+                if (reply.get("closed") is True and reply.get("request_hash") == sent["body_hash"]
+                        and not reply.get("batch_id")):
+                    store.resolve(operation=operation)
+                    return ResearchEnvelope(self.provider_id, self.domain, action, "failed",
+                                            errors=[{"code": "closed_unsubmitted",
+                                                     "message": "Sealed without an order. Obtain a fresh approval."}],
+                                            billing={"new_charged_credits": 0, "charged_credits": 0})
+                if reply.get("closed") is not False:
+                    return self._unconfirmed(action)
+            if sent and sent["guarded"]:
+                known = self.recover_dispatch(store, operation, action, params.get("idempotency_key"))
+                if known:
+                    return read(known)
+            if not sent and not gap and not store.has_dispatch(operation):
+                key = params.get("idempotency_key") or operation
+                legacy = self.client.order_body(action, targets, params)
+                known = self.recover_dispatch(store, operation, action, key, legacy_body=legacy)
+                if known:
+                    return read(known)
+            if not retry or not sent:
+                return self._unconfirmed(action)
+        if close or (retry and not sent):
+            raise SocialBatchError("No matching unanswered submission. Nothing sent.", code="retry_not_found")
+
+        body = self.client.order_body(action, targets, params)
+        q = self.checked_quote(action, targets, params)
+        if not gap and q.items and all(isinstance(row.get("canonical"), str) and row["canonical"].strip()
+                                       and row.get("platform") for row in q.items):
+            from ...gap_review import digest as gap_digest
+            canonical = gap_digest(sorted((normalize_platform(row["platform"]), row["canonical"]) for row in q.items))
+        ceiling = self.quote_ceiling(q, params)
+        if ceiling > limit:
+            raise SocialBatchError(f"Conservative ceiling {ceiling} exceeds budget {limit}.",
+                                   code="budget_exceeded")
+        if options.get("_review_quote"):
+            options["_review_quote"](q, ceiling)
+        # Only explicitly versioned servers can enforce extra holds (speech, duplicate
+        # promotion). The current fixed-price API atomically limits initial reservations.
+        guarded = sent["guarded"] if sent else self.client.guarded_orders
+        if options.get("_guarded") and not guarded:
+            raise SocialBatchError("The server no longer supports this approval.", code="order_safety_required")
+        if guarded:
+            body.update(order_safety=1, max_credits=limit)
+        else:
+            if (body.get("include_transcript") or q.raw.get("duplicate_items")
+                    or any("duplicate_of" in row for row in q.items)):
+                raise SocialBatchError("This order requires server settlement limits. Nothing sent.",
+                                       code="order_safety_required")
+            body["max_new_hold_credits"] = limit
+
+        digest = self.client.request_hash(action, body)
+        key = params.get("idempotency_key")
+        if sent:
+            # An explicit retry may never promote an unrelated request or switch protocols.
+            if (digest != sent["body_hash"] or (key and key != sent["key"])
+                    or (gap and (not store.made(operation, options.get("_approval")) or sent["gap"] != gap))
+                    or (not sent["guarded"] and not 0 <= time.time() - sent["created"] < 86400)):
+                return self._unconfirmed(action)
+            key = sent["key"]
+        else:
+            operation, known, created = reserve(dispatch={"body_hash": digest, "guarded": "order_safety" in body})
             if known:
-                found = self.fetch_batch(known, action_hint=action, wait=poll, match=options.get("_match_batch"))
-                if any(e.get("code") == "supplement_target_mismatch" for e in found.errors):
-                    try:  # a batch someone only named for this request, and its rows say otherwise
-                        store.forget(known, store.names(action, targets, params, (options.get("_gap") or {}).get("expected")))
-                    except (OSError, sqlite3.Error):
-                        pass
-                return found
+                return read(known)
             if not created:
                 return self._unconfirmed(action)
-            if not params["idempotency_key"]:
-                params["idempotency_key"] = operation
-
-        if options.get("preflight") or options.get("max_credits") is not None:
-            try:
-                if not self.client.has_api_key:
-                    raise SocialBatchError("Missing SocialBatchAPI key.", code="missing_api_key", status_code=401)
-                q = self.checked_quote(action, targets, params)
-                limit = options.get("max_credits")
-                if limit is not None:
-                    ceiling = self.quote_ceiling(q, params)
-                    if ceiling > limit:
-                        raise SocialBatchError(f"Conservative ceiling {ceiling} exceeds budget {limit}.",
-                                               code="budget_exceeded")
-                    if options.get("_review_quote"):
-                        options["_review_quote"](q, ceiling)
-            except BaseException:  # an interrupt too: nothing was sent, so the reservation must not outlive it
-                if store:
-                    store.resolve(operation=operation)
-                raise
+            key = key or operation
 
         try:
-            status_code, payload = submit(targets, **params)
+            status_code, payload = self.client._submit_order(action, body, key)
         except SocialBatchError as exc:
-            if exc.status_code and 400 <= exc.status_code < 500 and exc.status_code not in {408, 409}:
-                if store:
-                    store.resolve(operation=operation)
+            if not sent and exc.status_code and ((400 <= exc.status_code < 500 and exc.status_code not in {408, 409})
+                                                  or (exc.status_code == 409 and exc.code in {"quote_changed","idempotency_closed"})):
+                store.resolve(operation=operation)
                 raise
             return self._unconfirmed(action)
 
         replayed = payload.pop("_idempotent_replayed", False)
         bid = _extract_batch_id(payload)
-        if not (bid or "").strip() and (store is not None or options.get("_match_batch")
-                                        or status_code == 202 or not payload.get("items") and not payload.get("result")):
+        if not (bid or "").strip():
             return self._unconfirmed(action)
-        if status_code == 202 and bid and payload.get("items") is None:
+        if status_code == 202 and payload.get("items") is None:
             payload["items"] = []
         saved = True
-        if store and bid:
-            try:
-                store.acknowledge(operation, bid, options.get("_gap"))
-            except (OSError, sqlite3.Error):
-                saved = False
+        try:
+            store.acknowledge(operation, bid, options.get("_gap"))
+        except (OSError, sqlite3.Error):
+            saved = False
         if not isinstance(payload.get("batch", {}), dict) or not isinstance(payload.get("items", []), list):
             payload = {"batch_id": bid, "_poll_interrupted": "Invalid response after submission."}
         result = self._read_result(action, payload, status_code, poll, options, store if saved else None, operation)
@@ -431,13 +574,18 @@ class SocialBatchProvider(ResearchProvider):
         match = options.get("_match_batch")
         if match:
             env.coverage.pop("history_pages", None)
-            if (env.billing.get("settlement_pending") or payload.get("_poll_interrupted")
+            expected_scope = getattr(match, "scope", None)
+            scope = batch.get("scope")
+            wrong_scope = (expected_scope is not None and "scope" in batch and (
+                not isinstance(scope, dict) or scope.keys() != expected_scope.keys()
+                or any(type(scope[k]) is not type(v) or scope[k] != v for k, v in expected_scope.items())))
+            if not wrong_scope and (env.billing.get("settlement_pending") or payload.get("_poll_interrupted")
                     or payload.get("_pagination_interrupted_offset") is not None):
                 # Partial pages cannot establish the identity of every approved input, for or against.
                 env.items = []
                 env.coverage["normalized_items"] = 0
                 return env
-            if not match(payload, bid):
+            if wrong_scope or not match(payload, bid):
                 env.items = []
                 env.coverage["normalized_items"] = 0
                 env.status = "failed"
@@ -485,7 +633,8 @@ class SocialBatchProvider(ResearchProvider):
 
             def match(data, bid):
                 return (not offset and (not original or original(data, bid))
-                        and _match_batch(action_hint, len(info["inputs"]), info["expected"], data, bid))
+                        and _match_batch(action_hint, len(info["inputs"]), info["expected"], data, bid, scope=info.get("scope")))
+            match.scope = getattr(original, "scope", None) or info.get("scope")
         if match and _extract_batch_id(payload) not in (None, "", batch_id):
             raise SocialBatchError("Batch ID mismatch.", code="supplement_target_mismatch")
         payload["batch_id"] = batch_id
@@ -497,6 +646,8 @@ class SocialBatchProvider(ResearchProvider):
         return result
 
     def _to_envelope(self, action: str, payload: Dict[str, Any], status_code: int) -> ResearchEnvelope:
+        from ...core.delivery import confirmed_empty_comments
+
         batch = payload.get("batch") or {}
         batch_id = _extract_batch_id(payload)
         raw_items = payload.get("items") or []
@@ -507,13 +658,29 @@ class SocialBatchProvider(ResearchProvider):
         errors: List[Dict[str, Any]] = []
 
         pages = []
+        # Capture the job boundaries before flattening and preserve jobs with
+        # no records. Positions refer to this response, never to a guessed URL.
+        jobs = []
+        scope = batch.get("scope")
+        # Some pre-scope search receipts identify the mode on the result only.
+        accounts = action == "search" and (
+            (isinstance(scope, dict) and scope.get("search_type") == "accounts")
+            or (not isinstance(scope, dict) and any(
+                isinstance(r, dict) and isinstance(r.get("result"), dict)
+                and r["result"].get("search_type") == "accounts" for r in raw_items)))
+        pending_platforms = set()
         for position, entry in enumerate(raw_items, 1):
             if not isinstance(entry, dict):
                 continue
             item_status = str(entry.get("status") or "completed").lower()
             platform = normalize_platform(str(entry.get("platform") or "unknown").lower()) or "unknown"
             target = entry.get("target") or entry.get("url")
-            if item_status == "failed" or entry.get("error"):
+            job = dict(platform=platform, start=len(normalized), stop=len(normalized), state="completed")
+            original = target or entry.get("query") or entry.get("input")
+            job["_target"] = original if isinstance(original, str) else ""
+            jobs.append(job)
+            if item_status in {"failed", "cancelled", "canceled"} or entry.get("error") or entry.get("error_code"):
+                job["state"] = "failed"
                 raw_err = entry.get("error")
                 err_code = raw_err.get("code") if isinstance(raw_err, dict) else entry.get("error_code") or "upstream_failed"
                 err_msg = raw_err.get("message") if isinstance(raw_err, dict) else str(raw_err or "failed")
@@ -530,8 +697,27 @@ class SocialBatchProvider(ResearchProvider):
 
             result = entry.get("result")
             if item_status in {"queued", "processing"}:
+                job["state"] = "pending"
+                job["processing"] = item_status == "processing"
+                pending_platforms.add(platform)
                 continue
+            if isinstance(result, dict):
+                if (result.get("platform") and
+                        normalize_platform(str(result["platform"])) != platform):
+                    job["state"] = "failed"
+                    errors.append({"platform": platform, "code": "result_platform_mismatch",
+                                   "message": "The returned platform did not match the job."})
+                    continue
+                if action == "comments" and confirmed_empty_comments(result):
+                    job["state"] = "empty"
+                    continue
+                if platform == "wechat":
+                    fields = (scope.get("products") if isinstance(scope, dict) else None) or result.get("products")
+                    if isinstance(fields, list) and all(k in ("content", "metrics", "comments") for k in fields):
+                        job["article_fields"] = fields
             try:
+                if accounts and isinstance(result, dict) and "search_type" not in result:
+                    result = dict(result, search_type="accounts")
                 records = self._normalize_result(action, platform, target, result) if isinstance(result, dict) else []
                 records = [item for item in records if (
                     item.title or item.text or item.transcript or item.author_name or item.author_handle
@@ -539,6 +725,11 @@ class SocialBatchProvider(ResearchProvider):
                 )]
             except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
                 records = []
+            if any(i.platform != platform for i in records):
+                job["state"] = "failed"
+                errors.append({"platform": platform, "code": "result_platform_mismatch",
+                               "message": "The returned platform did not match the job."})
+                continue
             if records:
                 if any(item.extra.get("article_products", {}).get("failed") for item in records):
                     errors.append({"code": "partial_products", "message": "Some article products failed. Check the per-article delivery breakdown."})
@@ -554,10 +745,12 @@ class SocialBatchProvider(ResearchProvider):
                         page["next_cursor"] = token
                     pages.append(page)
                 normalized.extend(records)
+                job["stop"] = len(normalized)
             else:
                 errors.append({"platform": platform, "code": "empty_result",
                                "message": "Finished job returned no usable records."})
 
+        has_results = bool(normalized) or any(j["state"] == "empty" for j in jobs)
         batch_status = str(batch.get("status") or ("queued" if status_code == 202 else "completed")).lower()
         if payload.get("_poll_interrupted"):
             batch_status = "partial"
@@ -570,22 +763,37 @@ class SocialBatchProvider(ResearchProvider):
                     "message": f"Batch read stopped at offset {payload['_pagination_interrupted_offset']}: {payload.get('_pagination_error')}",
                 }
             )
-        elif batch_status == "completed" and not normalized and not errors:
+        elif batch_status == "completed" and not has_results and not errors:
             batch_status = "failed"
             errors.append({"code": "empty_result", "message": "Batch finished without usable records in this range."})
-        elif errors and normalized and batch_status == "completed":
+        elif errors and has_results and batch_status == "completed":
             batch_status = "partial"
-        elif errors and not normalized and batch_status not in {"queued", "processing"}:
+        elif errors and not has_results and batch_status not in {"queued", "processing"}:
             batch_status = "failed"
 
         coverage: Dict[str, Any] = {
             "total_targets": batch.get("total", len(raw_items)),
-            "completed_targets": batch.get("completed", max(0, len(raw_items) - len(errors))),
-            "failed_targets": batch.get("failed", len(errors)),
-            "queued_targets": batch.get("queued", 0),
-            "processing_targets": batch.get("processing", 0),
+            "completed_targets": batch.get("completed", sum(j["state"] == "empty" or j["stop"] > j["start"] for j in jobs)),
+            "failed_targets": batch.get("failed", sum(j["state"] == "failed" for j in jobs)),
+            "queued_targets": batch.get("queued", sum(j.get("processing") is False for j in jobs)),
+            "processing_targets": batch.get("processing", sum(j.get("processing") is True for j in jobs)),
             "normalized_items": len(normalized),
         }
+        if jobs:
+            coverage["_jobs"] = jobs
+        if accounts:
+            coverage["_batch_products"] = ("search_accounts",)
+        elif isinstance(scope, dict):
+            # Never echo a raw scope (including cursors or any future fields).
+            keys = ("include_posts", "include_transcript", "history_only")
+            fields = scope.get("products", [])
+            if (all(type(scope[k]) is bool for k in keys if k in scope)
+                    and isinstance(fields, list) and all(k in ("content", "comments", "metrics") for k in fields)
+                    and (action != "post" or "include_transcript" in scope or fields)
+                    and (action != "profile" or "include_posts" in scope or fields or scope.get("history_only"))):
+                coverage["_batch_products"] = requested_products(action, scope)
+        if pending_platforms:
+            coverage["pending_platforms"] = sorted(pending_platforms)
         if pages:
             coverage["history_pages"] = pages
         if payload.get("_pagination_interrupted_offset") is not None:
@@ -597,7 +805,7 @@ class SocialBatchProvider(ResearchProvider):
         }
         if payload.get("_poll_interrupted"):
             billing["settlement_unknown"] = True
-        elif batch_status in {"queued", "processing"} or batch.get("queued") or batch.get("processing"):
+        elif pending_platforms or batch_status in {"queued", "processing"} or batch.get("queued") or batch.get("processing"):
             billing["settlement_pending"] = True
         elif batch_id and (type(billing["charged_credits"]) not in (int, float)
                            or not math.isfinite(billing["charged_credits"]) or billing["charged_credits"] < 0):
@@ -617,8 +825,9 @@ class SocialBatchProvider(ResearchProvider):
             errors=errors,
         )
 
+    @classmethod
     def _normalize_result(
-        self,
+        cls,
         action: str,
         platform: str,
         target: Any,
@@ -630,12 +839,17 @@ class SocialBatchProvider(ResearchProvider):
             for row in result["articles"]:
                 article = row.get("content") or {}
                 url = row["url"]
-                obj = dict(article, url=url, author_name=article.get("author"))
-                item = self._normalize_post_dict(platform, obj)
+                # Directory metadata belongs to the account list even when
+                # only metrics or comments were bought for each article.
+                obj = dict(article, url=url, title=article.get("title") or row.get("title"),
+                           author_name=article.get("author") or row.get("author"),
+                           published_at=article.get("published_at") or row.get("published_at"))
+                item = cls._normalize_post_dict(platform, obj)
                 item.extra["article_products"] = {
                     "delivered": row.get("delivered", []), "failed": row.get("failed", []),
                     "charged_credits": row.get("charged_credits", 0),
-                    "comment_count_returned": len(row.get("comments") or []),
+                    "comment_count_returned": (len(row["comments"]) if isinstance(row.get("comments"), list)
+                                               else None),
                 }
                 if article.get("images"):
                     item.extra["image_urls"] = article["images"]
@@ -644,10 +858,10 @@ class SocialBatchProvider(ResearchProvider):
                     item.missing_fields = []
                 out.append(item)
                 if row.get("comments"):
-                    out.extend(self._normalize_result("comments", platform, url, row))
+                    out.extend(cls._normalize_result("comments", platform, url, row))
             return out
         if action == "post":
-            out.append(self._normalize_post_dict(platform, result, fallback_url=str(target or "")))
+            out.append(cls._normalize_post_dict(platform, result, fallback_url=str(target or "")))
             return out
 
         if action == "profile":
@@ -656,8 +870,8 @@ class SocialBatchProvider(ResearchProvider):
             metrics, approx, missing = extract_metrics(stats)
             out.append(
                 NormalizedItem(
-                    source_domain=self.domain,
-                    provider_id=self.provider_id,
+                    source_domain=cls.domain,
+                    provider_id=cls.provider_id,
                     platform=normalize_platform(str(prof.get("platform") or platform).lower()) or platform,
                     item_type="profile",
                     canonical_url=clean_text(prof.get("url") or target),
@@ -677,7 +891,7 @@ class SocialBatchProvider(ResearchProvider):
             recent = result.get("recent_posts") or result.get("posts") or []
             for post_obj in recent:
                 if isinstance(post_obj, dict):
-                    out.append(self._normalize_post_dict(platform, post_obj))
+                    out.append(cls._normalize_post_dict(platform, post_obj))
             return out
 
         if action == "comments":
@@ -690,8 +904,8 @@ class SocialBatchProvider(ResearchProvider):
                 metrics, approx, missing = extract_metrics(stats)
                 out.append(
                     NormalizedItem(
-                        source_domain=self.domain,
-                        provider_id=self.provider_id,
+                        source_domain=cls.domain,
+                        provider_id=cls.provider_id,
                         platform=platform,
                         item_type="comment",
                         canonical_url=clean_text(comm.get("url") or target),
@@ -712,15 +926,19 @@ class SocialBatchProvider(ResearchProvider):
             hit_list = result.get("items") or result.get("results") or []
             for hit in hit_list:
                 if isinstance(hit, dict):
-                    item = self._normalize_post_dict(platform, hit)
+                    if result.get("search_type") == "accounts":
+                        out.extend(cls._normalize_result("profile", platform, None, {"profile": hit}))
+                        continue
+                    item = cls._normalize_post_dict(platform, hit)
                     item.item_type = "search_hit"
                     out.append(item)
             return out
 
         return out
 
+    @classmethod
     def _normalize_post_dict(
-        self,
+        cls,
         platform: str,
         obj: Dict[str, Any],
         fallback_url: Optional[str] = None,
@@ -736,8 +954,8 @@ class SocialBatchProvider(ResearchProvider):
             transcript_text = clean_text(transcript_raw)
 
         return NormalizedItem(
-            source_domain=self.domain,
-            provider_id=self.provider_id,
+            source_domain=cls.domain,
+            provider_id=cls.provider_id,
             platform=normalize_platform(str(obj.get("platform") or platform).lower()) or platform,
             item_type="post",
             canonical_url=clean_text(obj.get("url") or obj.get("canonical_url") or fallback_url),

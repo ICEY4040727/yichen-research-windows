@@ -11,11 +11,18 @@ Routing ladder (``tier="auto"``, default):
 
 from __future__ import annotations
 
+import time
+
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from ...core.attribution import record_fallback, report_products
+from ...core.products import requested_products
 from ...core.interface import (
     CHARGE_FIELDS,
+    capture_inputs,
+    delivery_trace,
     NormalizedItem,
     ProviderCapabilities,
     QuoteResult,
@@ -25,7 +32,7 @@ from ...core.interface import (
 from ..social_free.adapter import SocialFreeProvider
 from ..social_free.catalog import (
     ALL_SOCIAL_PLATFORMS,
-    PLATFORM_TIER_COVERAGE,
+    PLATFORM_FUNCTION_MATRIX, paid_supported,
     normalize_platform,
     parse_target_with_platform,
 )
@@ -45,6 +52,14 @@ _NO_AUTO_CHARGE = frozenset({
 })
 
 
+def _source(platform, product_ids, tier):
+    cells = PLATFORM_FUNCTION_MATRIX.get(platform, {}).get("products", {})
+    levels = [cells.get(k, {}).get(tier, "unsupported") for k in product_ids]
+    if not levels or "unsupported" in levels:
+        return "unsupported"
+    return "limited" if "limited" in levels else levels[0]
+
+
 class TieredSocialProvider(ResearchProvider):
     """Default ``domain='social'`` provider orchestrating Free, Official, and Paid tiers."""
 
@@ -61,11 +76,14 @@ class TieredSocialProvider(ResearchProvider):
         sba_provider: Optional[SocialBatchProvider] = None,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
+        receipt_dir: Optional[Path] = None,
     ) -> None:
+        if sba_provider is not None and receipt_dir is not None:
+            raise ValueError("Set receipt_dir on the supplied sba_provider.")
         self.free = free_provider or SocialFreeProvider()
         self.official = official_provider or SocialOfficialProvider()
         self.local = local_provider or SocialLocalExtProvider()
-        self.sba = sba_provider or SocialBatchProvider(api_key=api_key, base_url=base_url)
+        self.sba = sba_provider or SocialBatchProvider(api_key=api_key, base_url=base_url, receipt_dir=receipt_dir)
         self.client = self.sba.client
 
     def capabilities(self, refresh: bool = False) -> ProviderCapabilities:
@@ -95,9 +113,29 @@ class TieredSocialProvider(ResearchProvider):
         return self.sba.quote(action, targets, **options)
 
     def fetch_batch(self, batch_id: str, action_hint: str = "batch", **options: Any) -> ResearchEnvelope:
-        return self.sba.fetch_batch(batch_id, action_hint=action_hint, **options)
+        env = self.sba.fetch_batch(batch_id, action_hint=action_hint, **options)
+        if delivery_trace.get() is None:
+            report_products(env, env.action, (), options, batch=True)
+        return env
 
     def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
+        return self._deliver("search", queries, options, lambda: self._search(queries, **options))
+
+    def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
+        return self._deliver(action.strip().lower(), targets, options, lambda: self._fetch(action, targets, **options))
+
+    @staticmethod
+    def _deliver(action, targets, options, read):
+        if delivery_trace.get() is not None:
+            # The CLI reports after applying the incremental cursor.
+            return read()
+        with capture_inputs():
+            env = read()
+            options.setdefault("include_posts", True)
+            report_products(env, action, targets, options)
+            return env
+
+    def _search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
         tier = str(options.get("tier", "auto")).strip().lower()
         if tier == "free":
             return self.free.search(queries, **options)
@@ -110,9 +148,31 @@ class TieredSocialProvider(ResearchProvider):
 
         default_platform = normalize_platform(options.get("platform"))
         search_type = str(options.get("search_type", "content")).lower()
+        products = requested_products("search", options)
+
+        def purchasable(platform):
+            # LinkedIn defaults to jobs here. The paid keyword API sells posts.
+            return (platform != "linkedin" and search_type == "content"
+                    and paid_supported(platform, products))
+
+        def public_route(platform):
+            # A disabled adapter or unavailable native route can narrow the catalog.
+            op = "search_user" if products == ("search_accounts",) else "search"
+            level = _source(platform, products, "free")
+            if not self.free.can_handle_free(platform, op):
+                return "unsupported"
+            if level == "native" and not self.free.can_handle_natively(platform, op):
+                return "limited"
+            return level
+
+        def authorized(platform):
+            return (_source(platform, products, "official") != "unsupported"
+                    and self.official.can_handle(platform, "search", search_type=search_type))
+
         identity = None
-        sba_ready = self.sba.client.has_api_key and self.sba.budget_allowed(options)
+        sba_ready = search_type == "content" and self.sba.client.has_api_key and self.sba.budget_allowed(options)
         if sba_ready:
+            options["_started"] = time.time()
             identity, pending = self.sba.auto_receipt("search", queries, options)
             if pending is not None:
                 return self._merge_envelopes("search", [("paid", pending)])
@@ -135,13 +195,14 @@ class TieredSocialProvider(ResearchProvider):
             if not plat or not qtext:
                 invalid_errs.append(
                     {
-                        "query": sanitize_public_target(raw_q),
+                        "platform": plat,
+                        "query": sanitize_public_target(qtext if plat else raw_q),
                         "code": "missing_platform" if not plat else "invalid_query",
                         "message": "Specify platform via 'platform:keyword' or --platform.",
                     }
                 )
                 continue
-            cov = PLATFORM_TIER_COVERAGE.get(plat)
+            public = public_route(plat)
             if (options.get("location") and (plat != "linkedin" or search_type != "content")) or (
                 options.get("region") and search_type != "ads"
             ):
@@ -153,18 +214,17 @@ class TieredSocialProvider(ResearchProvider):
                 else:
                     invalid_errs.append({"platform": plat, "query": qtext, "code": "official_required",
                                          "message": "Ads require authorized Meta Ad Library access on Facebook or Instagram. See yichen-research setup meta --format markdown."})
-            elif search_type == "content" and self.local.can_handle(plat, "search", require_auto=True):
+            elif (search_type == "content" and _source(plat, products, "local") != "unsupported"
+                  and self.local.can_handle(plat, "search", require_auto=True)):
                 local_qs.append(raw_q)
-            elif (search_type == "content" and self.free.can_handle_free(plat, "search")
-                  and not self.free.can_handle_natively(plat, "search")
-                  and self.official.can_handle(plat, "search", search_type=search_type)):
+            elif search_type == "content" and public == "limited" and authorized(plat):
                 official_first.add((plat, qtext))
                 off_qs.append(raw_q)
-            elif self.free.can_handle_free(plat, "search"):
+            elif public != "unsupported" or not products:
                 free_qs.append(raw_q)
-            elif self.official.can_handle(plat, "search", search_type=search_type):
+            elif authorized(plat):
                 off_qs.append(raw_q)
-            elif sba_ready and (cov is None or cov.tier3_sba_live):
+            elif sba_ready and purchasable(plat):
                 sba_qs.append(raw_q)
             else:
                 fallback_free_qs.append(raw_q)
@@ -190,11 +250,11 @@ class TieredSocialProvider(ResearchProvider):
                     ep = normalize_platform(err.get("platform"))
                     eq = str(err.get("query") or "")
                     if ep and eq:
-                        if self.free.can_handle_free(ep, "search"):
+                        if public_route(ep) != "unsupported":
                             free_qs.append({"platform": ep, "query": eq})
-                        elif self.official.can_handle(ep, "search", search_type=search_type):
+                        elif authorized(ep):
                             off_qs.append({"platform": ep, "query": eq})
-                        elif sba_ready:
+                        elif sba_ready and purchasable(ep):
                             sba_qs.append({"platform": ep, "query": eq})
                         else:
                             fallback_free_qs.append({"platform": ep, "query": eq})
@@ -208,17 +268,19 @@ class TieredSocialProvider(ResearchProvider):
                 for err in f_env.errors:
                     ep = normalize_platform(err.get("platform"))
                     eq = str(err.get("query") or "")
-                    cov = PLATFORM_TIER_COVERAGE.get(ep)
                     if err.get("code") in _NO_AUTO_CHARGE or options.get("location"):
                         no_charge_queries.add((ep, eq))
                     if err.get("code") == "unsupported_filter":
+                        record_fallback(err, paid=False)
                         rem_f_errs.append(err)
-                    elif ep and eq and self.official.can_handle(ep, "search", search_type=search_type):
+                    elif ep and eq and authorized(ep):
                         off_qs.append({"platform": ep, "query": eq})
-                    elif (ep and eq and sba_ready and search_type == "content" and (cov is None or cov.tier3_sba_live)
+                    elif (ep and eq and sba_ready and search_type == "content" and purchasable(ep)
                           and (ep, eq) not in no_charge_queries):
+                        record_fallback(err, paid=True)
                         sba_qs.append({"platform": ep, "query": eq})
                     else:
+                        record_fallback(err, paid=False)
                         rem_f_errs.append(err)
                 f_env.errors = rem_f_errs
             envelopes.append(("free", f_env))
@@ -230,14 +292,15 @@ class TieredSocialProvider(ResearchProvider):
                 for err in o_env.errors:
                     ep = normalize_platform(err.get("platform"))
                     eq = str(err.get("query") or "")
-                    cov = PLATFORM_TIER_COVERAGE.get(ep)
                     if (ep, eq) in official_first:
                         fallback_free_qs.append({"platform": ep, "query": eq})
                     elif (ep and eq and sba_ready and search_type == "content" and (ep, eq) not in no_charge_queries
                             and err.get("code") not in {"empty_result", "unsupported_filter", "official_quota_unavailable"}
-                            and (cov is None or cov.tier3_sba_live)):
+                            and purchasable(ep)):
+                        record_fallback(err, paid=True)
                         sba_qs.append({"platform": ep, "query": eq})
                     else:
+                        record_fallback(err, paid=False)
                         rem_o_errs.append(err)
                 o_env.errors = rem_o_errs
             envelopes.append(("official", o_env))
@@ -250,7 +313,7 @@ class TieredSocialProvider(ResearchProvider):
 
         return self._merge_envelopes("search", envelopes)
 
-    def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
+    def _fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
         tier = str(options.get("tier", "auto")).strip().lower()
         act = action.strip().lower()
         if act == "preview" and tier == "auto":
@@ -264,21 +327,30 @@ class TieredSocialProvider(ResearchProvider):
         if tier == "sba":
             return self.sba.fetch(action, targets, **options)
 
+        products = requested_products(act, dict(options, include_posts=options.get("include_posts", True)))
+
+        def authorized(platform, *, parent_only=False):
+            scope = products[:1] if parent_only else products
+            return (_source(platform, scope, "official") != "unsupported"
+                    and self.official.can_handle(platform, act))
+
         if act == "hot":
             plat = normalize_platform(targets[0]) if targets else ""
-            if self.free.can_handle_natively(plat, "hot"):
+            if _source(plat, products, "free") == "native" and self.free.can_handle_natively(plat, act):
                 f_hot = self.free.fetch("hot", targets, **options)
-                if f_hot.status != "failed" or options.get("board", "all") != "all" or not self.official.can_handle(plat, "hot"):
+                if f_hot.status != "failed" or options.get("board", "all") != "all" or not authorized(plat):
                     return f_hot
                 return self.official.fetch("hot", targets, **options)
-            if self.official.can_handle(plat, "hot"):
+            if authorized(plat):
                 return self.official.fetch("hot", targets, **options)
             return self.free.fetch("hot", targets, **options)
 
         default_platform = normalize_platform(options.get("platform"))
         identity = None
-        sba_ready = self.sba.client.has_api_key and self.sba.budget_allowed(options)
+        sba_ready = (act not in {"collection", "collections"} and self.sba.client.has_api_key
+                     and self.sba.budget_allowed(options))
         if sba_ready:
+            options["_started"] = time.time()
             identity, pending = self.sba.auto_receipt(act, targets, options)
             if pending is not None:
                 return self._merge_envelopes(act, [("paid", pending)])
@@ -303,10 +375,17 @@ class TieredSocialProvider(ResearchProvider):
                     }
                 )
                 continue
-            cov = PLATFORM_TIER_COVERAGE.get(plat)
+            # A missing add-on does not authorize a purchase. Retain the free parent
+            # and report missing fields unless an authorized source can supply both.
+            public = _source(plat, products, "free")
+            partial = (self.free.can_handle_free(plat, act)
+                       and _source(plat, products[:1], "free") != "unsupported")
+            if public == "native" and not self.free.can_handle_natively(plat, act):
+                public = "limited"
 
             use_local = False
-            if self.local.can_handle(plat, act, require_auto=True):
+            if ((_source(plat, products[:1], "local") != "unsupported" or act in ("collection", "collections"))
+                    and self.local.can_handle(plat, act, require_auto=True)):
                 if plat == "x" and act in {"profile", "profiles", "post", "posts"}:
                     use_local = True
                 elif plat == "wechat_channels" and act in {"post", "posts"}:
@@ -319,16 +398,15 @@ class TieredSocialProvider(ResearchProvider):
                                      "message": "Archive lookups require a local archive and --tier local."})
             elif use_local:
                 local_t.append(tgt)
-            elif (not (plat == "douyin" and act == "post")
-                  and self.free.can_handle_free(plat, act) and not self.free.can_handle_natively(plat, act)
-                  and self.official.can_handle(plat, act)):
+            elif (not (plat == "douyin" and act in {"post", "posts"})
+                  and partial and public != "native" and authorized(plat)):
                 official_first.add(tgt)
                 off_t.append(tgt)
-            elif self.free.can_handle_free(plat, act):
+            elif partial or act in ("collection", "collections"):
                 free_t.append(tgt)
-            elif self.official.can_handle(plat, act):
+            elif authorized(plat):
                 off_t.append(tgt)
-            elif sba_ready and act not in {"collection", "collections"} and (cov is None or cov.tier3_sba_live):
+            elif sba_ready and paid_supported(plat, products):
                 sba_t.append(tgt)
             else:
                 fallback_free_t.append(tgt)
@@ -363,7 +441,7 @@ class TieredSocialProvider(ResearchProvider):
         if free_t:
             f_env = self.free.fetch(action, free_t, **options)
             if (act in {"post", "posts"} and options.get("include_transcript")
-                    and self.official.can_handle("douyin", "post")):
+                    and authorized("douyin")):
                 for item in f_env.items:
                     if item.platform != "douyin" or item.transcript or not item.item_id:
                         continue
@@ -383,17 +461,23 @@ class TieredSocialProvider(ResearchProvider):
                 rem_f_errs: List[Dict[str, Any]] = []
                 for err in f_env.errors:
                     ep = normalize_platform(err.get("platform"))
-                    cov = PLATFORM_TIER_COVERAGE.get(ep)
                     et = err.get("target")
                     if err.get("code") in _NO_AUTO_CHARGE:
                         no_charge_targets.add(et)
                     if err.get("code") == "unsupported_filter":
+                        record_fallback(err, paid=False)
                         rem_f_errs.append(err)
-                    elif et and ep and self.official.can_handle(ep, act):
+                    elif et and ep and authorized(ep, parent_only=True):
+                        if not authorized(ep):
+                            # Official profiles without a timeline still provide useful
+                            # metadata. Never turn this reduced scope into a paid retry.
+                            no_charge_targets.add(et)
                         off_t.append(str(et))
-                    elif et and sba_ready and et not in no_charge_targets and act not in {"collection", "collections"} and (cov is None or cov.tier3_sba_live):
+                    elif et and sba_ready and et not in no_charge_targets and paid_supported(ep, products):
+                        record_fallback(err, paid=True)
                         sba_t.append(str(et))
                     else:
+                        record_fallback(err, paid=False)
                         rem_f_errs.append(err)
                 f_env.errors = rem_f_errs
             envelopes.append(("free", f_env))
@@ -404,16 +488,17 @@ class TieredSocialProvider(ResearchProvider):
                 rem_o_errs: List[Dict[str, Any]] = []
                 for err in o_env.errors:
                     ep = normalize_platform(err.get("platform"))
-                    cov = PLATFORM_TIER_COVERAGE.get(ep)
                     et = err.get("target")
                     if et in official_first:
                         fallback_free_t.append(et)
-                    elif (et and sba_ready and act not in {"collection", "collections"}
+                    elif (et and sba_ready
                             and et not in no_charge_targets and err.get("code") not in {"empty_result", "unsupported_filter", "official_quota_unavailable"}
-                            and (cov is None or cov.tier3_sba_live)
+                            and paid_supported(ep, products)
                             and not (ep == "douyin" and options.get("include_transcript"))):
+                        record_fallback(err, paid=True)
                         sba_t.append(str(et))
                     else:
+                        record_fallback(err, paid=False)
                         rem_o_errs.append(err)
                 o_env.errors = rem_o_errs
             envelopes.append(("official", o_env))
@@ -427,6 +512,9 @@ class TieredSocialProvider(ResearchProvider):
         return self._merge_envelopes(act, envelopes)
 
     def _safe_sba_call(self, action_or_search: str, targets_or_queries: List[Any], options: Dict[str, Any]) -> ResearchEnvelope:
+        trace = delivery_trace.get()
+        if trace is not None:
+            trace.paid = list(targets_or_queries)
         try:
             if action_or_search == "search":
                 return self.sba.search(targets_or_queries, **options)
@@ -442,7 +530,7 @@ class TieredSocialProvider(ResearchProvider):
                     errs.append({"target": str(t), "code": code, "message": msg})
             rejected = code in {
                 "unsupported_filter", "action_unavailable", "invalid_quote", "budget_exceeded",
-                "budget_unknown", "budget_required", "tier_conflict", "missing_api_key", "preflight_failed",
+                "scope_required", "receipt_unavailable", "budget_unknown", "budget_required", "tier_conflict", "missing_api_key", "preflight_failed",
             }
             return ResearchEnvelope(
                 provider_id=self.sba.provider_id,
@@ -474,11 +562,23 @@ class TieredSocialProvider(ResearchProvider):
         next_offset: Optional[int] = None
 
         warnings: List[str] = []
+        platform_warnings = {}
+        pending_platforms = set()
+        jobs = []
+        resume_offset = 0
         for label, env in envelopes:
             # An empty free envelope with no remaining error has handed every target
             # to a later tier. Its transport retries do not reduce that tier's coverage.
             if label != "free" or env.items or env.errors:
-                warnings.extend(env.coverage.get("warnings") or [])
+                current = env.coverage.get("warnings") or []
+                warnings.extend(current)
+                for platform, flags in env.coverage.get("platform_warnings", {}).items():
+                    platform_warnings.setdefault(platform, []).extend(f for f in flags if f in current)
+            pending_platforms.update(env.coverage.get("pending_platforms", []))
+            if label == "paid":
+                resume_offset = env.coverage.get("resume_offset", 0)
+                jobs.extend(dict(j, start=j["start"] + len(items), stop=j["stop"] + len(items))
+                            for j in env.coverage.get("_jobs", []))
             items.extend(env.items)
             errors.extend(env.errors)
             if env.items:
@@ -524,15 +624,16 @@ class TieredSocialProvider(ResearchProvider):
         else:
             final_usd = float(charged_usd_sum.normalize())
 
+        has_results = bool(items) or any(j["state"] == "empty" for j in jobs)
         if settlement_unknown and batch_id:
             status = "partial"
         elif has_pending_batch:
-            status = "partial" if (items or errors) else "queued"
+            status = "partial" if (has_results or errors) else "queued"
         elif next_offset is not None:
-            status = "partial" if items else "failed"
-        elif items and not errors and not warnings:
+            status = "partial" if has_results else "failed"
+        elif has_results and not errors and not warnings:
             status = "completed"
-        elif items:
+        elif has_results:
             status = "partial"
         else:
             status = "failed"
@@ -541,6 +642,14 @@ class TieredSocialProvider(ResearchProvider):
             "tier_items": tier_counts,
             "returned_items": len(items),
         }
+        if jobs:
+            merged_coverage["_jobs"] = jobs
+        if resume_offset:
+            merged_coverage["resume_offset"] = resume_offset
+        if platform_warnings:
+            merged_coverage["platform_warnings"] = platform_warnings
+        if pending_platforms:
+            merged_coverage["pending_platforms"] = sorted(pending_platforms)
         if warnings:
             merged_coverage["warnings"] = list(dict.fromkeys(warnings))
         if next_offset is not None:

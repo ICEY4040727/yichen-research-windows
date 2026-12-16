@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from .products import PRODUCTS
+from .matrix import channel_markers
 from ..providers.social_free.catalog import (
     ALL_SOCIAL_PLATFORMS, PLATFORM_DISPLAY_NAMES, PLATFORM_FUNCTION_MATRIX, normalize_platform,
 )
@@ -17,7 +19,7 @@ _PUBLIC = {
         "hot bilibili --board popular --limit 3"),
     "weibo": (
         "微博热搜、社会榜、移动检索、公开主页、照片墙、长文、评论与网页索引。综合榜可回退 NewsNow、TopHub。",
-        "作者合集需要数字 UID。先从照片墙取去重后的编号，最多补读五条并核对作者。photo_posts 只含带图作品，缺失时可能只有索引。"
+        "作者照片墙需要数字 UID。先从照片墙取去重后的编号，最多补读五条并核对作者。photo_posts 只含带图作品，缺失时可能只有索引。"
         "可用 profiles weibo:@个性域名 --no-posts 核对账号。按昵称查用户时先尝试精确匹配，核对名称和 UID，失败后再查索引。exact_user_only 仅覆盖单个账号，verified_profile 表示已核对公开主页。--read-limit 0 关闭昵称回读。"
         "社会榜用 --board social，主站需要登录时只尝试同名的 TopHub 社会榜。"
         "要看综合榜请另查 --board all。主页没有公开作品时可用 --no-posts 只取资料。",
@@ -244,6 +246,7 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
         data[p] = {
             "name": PLATFORM_DISPLAY_NAMES[p], "sources": sources, "limits": limits,
             "free_actions": PLATFORM_FUNCTION_MATRIX[p]["free"],
+            "products": PLATFORM_FUNCTION_MATRIX[p]["products"],
             "native": PLATFORM_FUNCTION_MATRIX[p]["native"],
             "limited": PLATFORM_FUNCTION_MATRIX[p]["limited"],
             "example": "yichen-research --tier free " + example,
@@ -256,6 +259,7 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
     return {
         "platforms": data,
         "instructions": [
+            "每个平台使用相同的九类能力。公为公开，官为官方授权，本为本地，限表示受限，付? 表示待核实付费状态，— 表示没有对应路径。预览属于作品详情。",
             "付费批量支持搜作品、账号资料、账号作品、作品详情、一级评论、文字稿。热榜、搜人和指定合集暂未开放付费批量。星图、巨量算数和蒲公英后台不在范围内。用 matrix --live 和 pricing 查看状态与现价。",
             "列表按每个目标实际交付量向上取整。每 20 条一档时交付 21 条算两档。单次上限按目标算，只有提供续页游标的列表能接着取。公众号留言按篇计。",
             "账号作品已含账号资料。文字稿随作品请求，现成字幕收作品价和字幕加价，音频转写收作品价、适用的媒体费和每开始一分钟的转写费。先看报价，避免另买相同作品。",
@@ -324,14 +328,14 @@ def render_setup(guide: Dict[str, Any]) -> str:
         lines += ["", "## Facebook 和 Instagram 广告库", "",
                   "两者均需 `META_GRAPH_ACCESS_TOKEN`。", "", ads[0]["instructions"], "",
                   "```sh", *(op["example"] for op in ads), "```"]
-    operations = {"search": "搜索", "search_user": "搜人", "hot": "热榜", "profile": "主页",
-                  "collection": "合集", "comments": "评论", "post": "单条详情", "preview": "预览"}
     for key, row in rows.items():
         lines.extend(["", f"## {row['name']} · `{key}`", "",
                       row["sources"], "", row["limits"], ""])
-        for group, label in (("native", "公开入口"), ("limited", "受限入口")):
-            if row[group]:
-                lines.append(f"- **{label}**　" + "、".join(operations[a] for a in row[group]))
+        lines.extend(["| 能力 | 公开入口、受限入口及其他渠道 | 输入与限制 |", "|---|---|---|"])
+        for k, spec in PRODUCTS.items():
+            cell = row["products"][k]
+            lines.append(f"| {spec.label} | {channel_markers(cell)} | {cell['note'] or spec.input} |")
+        lines.append("")
         examples = [row["example"]]
         if row["supplement_example"]:
             examples.append(row["supplement_example"])

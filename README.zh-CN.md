@@ -1,6 +1,6 @@
 # yichen-research-skill
 
-[English](README.md) · [Skill 使用说明](skills/yichen-research/SKILL.md) · [输出字段](skills/yichen-research/references/agent-data-spec.md)
+[English](README.md) · [Skill 使用说明](skills/yichen-research/SKILL.md) · [输出字段](skills/yichen-research/references/agent-data-spec.md) · [社媒层架构](docs/architecture.md)
 
 查询 16 个平台的公开帖子、作者资料、评论、搜索结果和热榜。安装和本地分析免费。需要通过 SocialBatchAPI 批量取数时，先看报价，确认预算后再执行。
 
@@ -55,7 +55,7 @@ Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。Y
 
 ## 免费结果与按需补查
 
-0.9.1 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.11.1 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -69,7 +69,20 @@ CLI 只在加上 `--review-gaps` 时输出 `follow_up`。它在本机逐项列�
 
 优先交付免费结果。仅在用户同意分享公开目标和需求后，用 `plan` 按目标、范围和数量免费询价。按用户语义选择，遇到 `needs_choice` 时列出交付差异和积分，只问一次，选定后重新询价。明确要求最新时加 `--fresh`。预算用 `--budget-credits`，只在用户接受缩小范围时加 `--fit-budget`。核对实际覆盖量和预留。
 
-默认矩阵只列目录。`matrix --live` 的 `paid_products` 显示当前操作可用性，具体选项和费用以报价为准。
+### 16 个平台 × 9 类需求
+
+搜账号、搜作品、账号资料、账号作品、合集、作品详情、评论、文字稿、热榜共用 144 格。预览归入作品详情。每格独立列出公开、官方、本地和付费路径。指定合集要求有成员归属证据，推荐流和近期动态按原范围使用。
+
+```sh
+yichen-research matrix --format markdown
+yichen-research matrix --platform 抖音 --product transcript
+yichen-research matrix --product collection --format markdown
+yichen-research matrix --live --rates --platform wechat --format markdown
+```
+
+前三条命令离线运行。最后一条只读公开状态和价目，不提交订单。查看 `platforms[平台].products[能力]`。付费状态仅代表相应接口，具体范围和费用以询价为准。结果按平台列出 `product_delivery`。即使账号资料或详情读取成功，也要单独核对账号作品和文字稿。
+
+用 `input_delivery` 逐项核对失败、受限、处理中和明确为空的目标。用 `matrix --ledger` 建立本地验收记录，按[样本导入说明](docs/verification.md)保留时间、字段、受限原因和回执摘要。无批次号的请求先按原键核对。只有原授权仍有效且明确同意重试时才用 `--retry-unconfirmed`。参见[订单恢复和封存](skills/yichen-research/references/agent-data-spec.md#order-recovery)。
 
 `quote --intent` 与 `plan` 共用上述预算和时效选项，默认匿名询价。获准检查本账号可复用结果后，用 `--tier sba plan --check-reuse`，执行时保留 `--check-reuse`。将 `APPROVED_CAP` 设为用户批准的整单上限。认证报价返回 `reuse_cap_credits` 时使用该值（含 0），否则使用 `reserved_credits`。不能用首步预留代替整单上限，报价变化须重新确认。
 
@@ -129,7 +142,7 @@ yichen-research --tier free search --query 'wechat_channels:腾讯' --read-limit
 
 [查看 12 月 13 日的接口稳定性记录](docs/free-sources-2026-12-13.md)，按服务区分限额、访问限制和内容不足。另有[分批传输明细](docs/free-sources-2026-12-13.csv)。
 
-16 个社媒平台共声明 82 项独立操作，另有 16 项复用详情的预览。适用范围、来源名、配置与示例见[接入指南](skills/yichen-research/references/access-guide.md)，也可用 `setup 平台名 --format markdown` 离线查询。接口能否取到资料取决于样本、地区和实时额度。
+公开层按同一张九列矩阵区分原生、受限和暂无路径。适用范围、来源名、配置与示例见[接入指南](skills/yichen-research/references/access-guide.md)，也可用 `setup 平台名 --format markdown` 离线查询。接口能否取到资料取决于样本、地区和实时额度。
 
 ```sh
 yichen-research --tier free comments youtube:dQw4w9WgXcQ --include-replies --limit 5
@@ -228,7 +241,7 @@ yichen-research quote --action post --target 'https://youtu.be/dQw4w9WgXcQ' --in
 ```
 
 - 先检查无效项、估算下限、预留和字幕附加费用。无原生字幕时，识别语音可能按分钟计费。免费账户的上限仅适用于该服务对应账户档位。分页以实际报价为准。
-- 明确同意消费后，才执行类似 `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait` 的命令。提交前会再检查服务状态与报价。`--max-credits` 是每次调用的本地预算检查，无法估算上限时拒绝提交。最终费用以服务端结算为准。
+- 明确同意消费后，才执行类似 `yichen-research --tier sba search --query 'youtube:3blue1brown' --limit 2 --max-credits 5 --no-wait` 的命令。提交前会再检查服务状态与报价。`--max-credits` 同时用于本地核价与服务端限额。新版服务覆盖追加预留和结算。旧服务仅允许可确定上界的固定价请求。最终费用以服务端结算为准。
 - 收到批次号后，用 `batch <id> --wait` 查询。翻页中断时保留已有数据，按 `batch <id> --offset <next_offset>` 续读。重查同一批的总费用只计算一次。混合请求需同时保存首次返回的免费结果。
 - 命令行在 `.research-state/` 或 `YICHEN_RESEARCH_STATE_DIR` 记录未完成请求的指纹、操作编号和批次号。保持相同凭据、目录、请求内容和幂等键。带预算的 `auto` 重跑先查原始请求的回执，只续读已受理的付费批次，不因免费来源变化另下单。没有批次号时先对账。0.8.1 起还记录每笔付费的交付时间：同一请求还有一笔没交付，或在确认码签发之后才交付时，补查只读回那一批，不再扣积分。
 - `charged_credits` 是原批次费用，`new_charged_credits` 是本次新增。48 小时内同键可能重放，服务端以 `Idempotent-Replayed` 标明。重放时 `idempotent_replayed` 为真，查原单时 `batch_lookup` 为真，两种情况均无新增扣费。已结算后重新提交仍可能产生新费用。

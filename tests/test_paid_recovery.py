@@ -11,12 +11,21 @@ from yichen_research.providers.social_sba.adapter import SocialBatchProvider
 from yichen_research.providers.social_sba.client import SocialBatchError
 from yichen_research.providers.social_tiered.router import TieredSocialProvider
 
+if __package__:
+    from .paid_fixture import preflight, receipt_dir
+else:
+    from paid_fixture import preflight, receipt_dir
+
 
 class FakeBatch:
-    """POST acknowledged, followed by controlled GET results."""
+    """Replay the expected preflight, submission and polling responses in order."""
     def __init__(self, *pages):
         self.pages = list(pages)
         self.calls = []
+
+    @property
+    def requests(self):
+        return [(method, url.path) for method, url, _ in self.calls]
 
     def __call__(self, method, url, headers, body, timeout):
         self.calls.append((method, urlparse(url), headers.get("Idempotency-Key")))
@@ -41,6 +50,9 @@ def page(n, *ids):
 ACCEPTED = 202, {"batch_id": "batch_known", "batch": {"status": "queued", "id": "batch_known"}}
 UNAVAILABLE = 503, {"error": {"message": "retry later"}}
 URL = "https://x.com/example/status/1"
+PREFLIGHT = [("GET", "/v1/status"), ("POST", "/v1/quote")]
+POST = ("POST", "/v1/posts")
+POLL = ("GET", "/v1/batches/batch_known")
 
 
 class RecoveryTests(unittest.TestCase):
@@ -48,22 +60,25 @@ class RecoveryTests(unittest.TestCase):
         for action in ("post", "search"):
             for failure in (UNAVAILABLE, TimeoutError("read timed out"), OSError("disconnect")):
                 with self.subTest(action=action, failure=failure):
-                    tr = FakeBatch(ACCEPTED, failure)
-                    p = SocialBatchProvider(api_key="example", transport=tr)
-                    e = p.search(["x:ai"]) if action == "search" else p.fetch(action, [URL])
+                    tr = FakeBatch(*preflight(action, ["x"], 3), ACCEPTED, failure)
+                    p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
+                    e = p.search(["x:ai"], max_credits=3) if action == "search" else p.fetch(action, [URL], max_credits=3)
                     self.assertEqual(e.batch_id, "batch_known")
                     self.assertEqual(e.status, "partial")
                     self.assertEqual(e.errors[0]["code"], "poll_interrupted")
                     self.assertEqual(e.to_public_dict()["billing"]["settlement"], "unknown")
                     self.assertIn("batch_known", render_envelope_markdown(e))
-                    self.assertEqual([v[0] for v in tr.calls], ["POST", "GET"])
+                    order = ("POST", "/v1/search") if action == "search" else POST
+                    self.assertEqual(tr.requests, [*PREFLIGHT, order, POLL])
 
     def test_second_page_interrupt_preserves_data_and_money(self):
         for failure in (UNAVAILABLE, TimeoutError("read timed out"), ConnectionResetError()):
             with self.subTest(failure=failure):
-                tr = FakeBatch(ACCEPTED, page(201, *range(200)), failure, page(201, 200))
-                p = SocialBatchProvider(api_key="example", transport=tr)
-                e = p.fetch("post", [f"https://x.com/example/status/{i}" for i in range(201)])
+                tr = FakeBatch(*preflight("post", ["x"] * 201, 603), ACCEPTED,
+                               page(201, *range(200)), failure, page(201, 200))
+                p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
+                urls = [f"https://x.com/example/status/{i}" for i in range(201)]
+                e = p.fetch("post", urls, max_credits=603)
                 self.assertEqual((e.status, e.batch_id, len(e.items)), ("partial", "batch_known", 200))
                 self.assertEqual(e.coverage["next_offset"], 200)
                 self.assertEqual(e.billing["charged_credits"], 603)
@@ -71,11 +86,12 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(resumed.status, "completed")
                 self.assertEqual([i.item_id for i in resumed.items], ["200"])
                 self.assertEqual(parse_qs(tr.calls[-1][1].query)["offset"], ["200"])
-                self.assertEqual(sum(v[0] == "POST" for v in tr.calls), 1)
+                self.assertEqual(tr.requests, [*PREFLIGHT, POST, POLL, POLL, POLL])
 
     def test_duplicate_job_on_first_page_does_not_falsely_complete(self):
-        p = SocialBatchProvider(api_key="example", transport=FakeBatch(page(2, 1, 1)))
-        e = p.fetch("post", [URL])
+        tr = FakeBatch(*preflight("post", ["x"], 6), page(2, 1, 1))
+        p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
+        e = p.fetch("post", [URL], max_credits=6)
         self.assertEqual((len(e.items), e.status, e.coverage["next_offset"]), (1, "partial", 1))
 
     def test_pending_mixed_free_and_paid(self):
@@ -91,38 +107,37 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("pending", render_envelope_markdown(e))
 
     def test_restart_reuses_accepted_batch_instead_of_reposting(self):
-        tr = FakeBatch(ACCEPTED, UNAVAILABLE, page(1, 1), page(1, 2))
+        tr = FakeBatch(*preflight("post", ["x"], 3), ACCEPTED, UNAVAILABLE, page(1, 1),
+                       *preflight("post", ["x"], 3), page(1, 2))
         with tempfile.TemporaryDirectory() as d:
             for n in range(3):
-                p = SocialBatchProvider(api_key="example", transport=tr)
-                p.receipt_dir = Path(d)
-                result = p.fetch("post", [URL])
+                p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=Path(d))
+                result = p.fetch("post", [URL], max_credits=3)
                 self.assertEqual(result.status, "partial" if n == 0 else "completed")
                 if n == 1:
                     self.assertEqual(result.items[0].item_id, "1")
-            self.assertEqual([v[0] for v in tr.calls], ["POST", "GET", "GET", "POST"])
+            self.assertEqual(tr.requests, [*PREFLIGHT, POST, POLL, POLL, *PREFLIGHT, POST])
             for path in Path(d).iterdir():
                 self.assertNotIn(URL.encode(), path.read_bytes())
                 self.assertNotIn(b"example", path.read_bytes())
 
     def test_uncertain_submission_does_not_blindly_repost(self):
-        tr = FakeBatch(TimeoutError("read timed out"))
+        tr = FakeBatch(*preflight("post", ["x"], 3), TimeoutError("read timed out"))
         with tempfile.TemporaryDirectory() as d:
-            p = SocialBatchProvider(api_key="example", transport=tr)
-            p.receipt_dir = Path(d)
-            first = p.fetch("post", [URL])
+            p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=Path(d))
+            first = p.fetch("post", [URL], max_credits=3)
             self.assertEqual(first.to_public_dict()["billing"]["settlement"], "unknown")
-            second = p.fetch("post", [URL])
+            second = p.fetch("post", [URL], max_credits=3)
             self.assertEqual(second.errors[0]["code"], "submission_unconfirmed")
-            self.assertEqual(len(tr.calls), 1)
+            self.assertEqual(tr.requests, [*PREFLIGHT, POST])
 
     def test_reject_unavailable_search_filters_without_spending(self):
         for opts in [{"search_type":"ads"}, {"search_type":"user"}, {"search_type":"company"},
                      {"location":"Taipei"}, {"region":"TW"}]:
             tr = FakeBatch()
-            p = SocialBatchProvider(api_key="example", transport=tr)
+            p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
             with self.assertRaises(SocialBatchError) as ctx:
-                p.search(["linkedin:test"], **opts)
+                p.search(["linkedin:test"], max_credits=3, **opts)
             self.assertEqual(ctx.exception.code, "unsupported_filter")
             self.assertFalse(tr.calls)
 
@@ -147,7 +162,7 @@ class RecoveryTests(unittest.TestCase):
             tr = FakeBatch((200, {"platforms": [{"platform": "x", "actions": ["post"], "paused_actions": paused}]}),
                            (200, {"action":"post", "total_items":1, "valid_items":1, "estimated_total_credits":10,
                                   "reserved_total_credits":10, "items":[{"platform":"x","valid":True}]}))
-            p = SocialBatchProvider(api_key="example", transport=tr)
+            p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
             with self.assertRaises(SocialBatchError) as ctx:
                 p.fetch("post", [URL], preflight=True, max_credits=5)
             self.assertEqual(ctx.exception.code, "action_unavailable" if paused else "budget_exceeded")
@@ -160,7 +175,7 @@ class RecoveryTests(unittest.TestCase):
                               "transcript_pricing":{"paid_tier_max_minutes_per_item":60,
                                                     "speech_to_text_per_minute_credits":50},
                               "items":[{"platform":"youtube","valid":True}]}))
-        p = SocialBatchProvider(api_key="example", transport=tr)
+        p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
         with self.assertRaises(SocialBatchError) as err:
             p.fetch("post", ["https://youtu.be/dQw4w9WgXcQ"], include_transcript=True, max_credits=260)
         self.assertEqual(err.exception.code,"budget_exceeded")
@@ -173,42 +188,44 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(e.errors[0]["code"], "batch_unavailable")
 
     def test_no_result_on_invalid_lookup_never_completed(self):
-        p = SocialBatchProvider(api_key="example", transport=FakeBatch((200,{})))
+        p = SocialBatchProvider(api_key="example", transport=FakeBatch((200, {})), receipt_dir=receipt_dir(self))
         e = p.fetch_batch("batch_known")
         self.assertNotEqual(e.status, "completed")
         self.assertIn("unknown", str(e.to_public_dict()))
 
     def test_preflight_timeout_zero_charge_and_unlock(self):
-        tr = FakeBatch(TimeoutError("before POST"), page(1,1))
-        p = SocialBatchProvider(api_key="fixture", transport=tr)
+        tr = FakeBatch(TimeoutError("before POST"), *preflight("post", ["x"], 3), page(1, 1))
         with tempfile.TemporaryDirectory() as d:
-            p.receipt_dir = Path(d)
+            p = SocialBatchProvider(api_key="fixture", transport=tr, receipt_dir=Path(d))
             tiered = TieredSocialProvider(sba_provider=p)
-            e=tiered._safe_sba_call("post", [URL], {"preflight":True})
+            e = tiered._safe_sba_call("post", [URL], {"preflight": True, "max_credits": 3})
             self.assertEqual(e.billing["charged_credits"],0)
             self.assertEqual(e.errors[0]["code"],"preflight_failed")
-            self.assertEqual(p.fetch("post",[URL]).status,"completed")
+            self.assertEqual(p.fetch("post", [URL], max_credits=3).status, "completed")
+            self.assertEqual(tr.requests, [("GET", "/v1/status"), *PREFLIGHT, POST])
 
     def test_post_poll_corrupt_page_keeps_last_snapshot(self):
         first = page(2,1)[1]
         first["batch"]["status"] = "processing"
-        tr = FakeBatch((202,first), (200, {"batch": "unreadable"}))
-        p = SocialBatchProvider(api_key="example", transport=tr)
-        e = p.fetch("post",[URL])
+        tr = FakeBatch(*preflight("post", ["x"], 6), (202, first), (200, {"batch": "unreadable"}))
+        p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
+        e = p.fetch("post", [URL], max_credits=6)
         self.assertEqual((e.status,len(e.items),e.batch_id),("partial",1,"batch_known"))
         self.assertTrue(e.billing["settlement_unknown"])
 
     def test_later_page_malformed_job_is_recoverable(self):
         for broken in ({"batch": []}, {"items": "not records"}, {"batch": "invalid"}, {"items": [None]}):
-            p = SocialBatchProvider(api_key="example", transport=FakeBatch(page(2,1), (200,broken)))
-            e = p.fetch("post",[URL])
+            tr = FakeBatch(*preflight("post", ["x"], 6), page(2, 1), (200, broken))
+            p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
+            e = p.fetch("post", [URL], max_credits=6)
             self.assertEqual((e.status,len(e.items),e.coverage["next_offset"]), ("partial",1,1))
 
     def test_first_response_malformed_total_keeps_batch_and_valid_rows(self):
         status, data = page(1, 1)
         data["batch"]["total"] = "unknown"
-        p = SocialBatchProvider(api_key="example", transport=FakeBatch((status, data)))
-        e = p.fetch("post", [URL])
+        tr = FakeBatch(*preflight("post", ["x"], 3), (status, data))
+        p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
+        e = p.fetch("post", [URL], max_credits=6)
         self.assertEqual((e.batch_id, e.status, len(e.items)), ("batch_known", "partial", 1))
         self.assertEqual(e.to_public_dict()["billing"], {"charged_credits": None, "settlement": "unknown"})
         self.assertIn("unknown", render_envelope_markdown(e))
@@ -217,16 +234,18 @@ class RecoveryTests(unittest.TestCase):
         status, data = page(1, 1)
         data["batch"].pop("charged_credits")
         data["batch"].pop("charged_usd")
-        p = SocialBatchProvider(api_key="example", transport=FakeBatch((status, data)))
-        result = p.fetch("post", [URL])
+        tr = FakeBatch(*preflight("post", ["x"], 3), (status, data))
+        p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=receipt_dir(self))
+        result = p.fetch("post", [URL], max_credits=3)
         self.assertEqual(result.to_public_dict()["billing"]["settlement"], "unknown")
 
     def test_empty_completed_job_does_not_fabricate_a_profile(self):
         status, data = page(1, 1)
         data["batch"]["action"] = "profile"
         data["items"][0]["result"] = {"profile": {}}
-        p = SocialBatchProvider(api_key="fixture", transport=FakeBatch((status, data)))
-        result = p.fetch("profile", ["x:@example"])
+        tr = FakeBatch(*preflight("profile", ["x"], 3), (status, data))
+        p = SocialBatchProvider(api_key="fixture", transport=tr, receipt_dir=receipt_dir(self))
+        result = p.fetch("profile", ["x:@example"], include_posts=False, max_credits=3)
         self.assertEqual((result.status, result.items, result.errors[0]["code"]), ("failed", [], "empty_result"))
         self.assertEqual(result.billing["charged_credits"], 3)
 
@@ -234,11 +253,12 @@ class RecoveryTests(unittest.TestCase):
         from unittest.mock import patch
         early = page(2, 1)[1]
         early["batch"]["status"] = "processing"
-        tr = FakeBatch((202, early), (200, {"batch": {"id": "batch_known", "status": "processing"}}),
+        tr = FakeBatch(*preflight("post", ["x"], 6), (202, early),
+                       (200, {"batch": {"id": "batch_known", "status": "processing"}}),
                        ConnectionResetError())
-        p = SocialBatchProvider(api_key="fixture", transport=tr)
+        p = SocialBatchProvider(api_key="fixture", transport=tr, receipt_dir=receipt_dir(self))
         with patch("yichen_research.providers.social_sba.client.time.sleep"):
-            result = p.fetch("post", [URL])
+            result = p.fetch("post", [URL], max_credits=6)
         self.assertEqual([x.item_id for x in result.items], ["1"])
         self.assertEqual((result.batch_id, result.status), ("batch_known", "partial"))
 
@@ -247,17 +267,17 @@ class RecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, patch(
                 "yichen_research.providers.social_sba.receipts.ReceiptStore.acknowledge",
                 side_effect=OSError("read only")):
-            p = SocialBatchProvider(api_key="example", transport=FakeBatch(ACCEPTED))
-            p.receipt_dir=Path(d)
-            e=p.fetch("post",[URL],wait=False)
+            tr = FakeBatch(*preflight("post", ["x"], 3), ACCEPTED)
+            p = SocialBatchProvider(api_key="example", transport=tr, receipt_dir=Path(d))
+            e = p.fetch("post", [URL], wait=False, max_credits=3)
             self.assertEqual(e.batch_id,"batch_known")
             self.assertIn("receipt_write_failed", e.coverage["warnings"])
 
     def test_local_no_submit_for_incomplete_quote(self):
-        p = SocialBatchProvider(api_key="example", transport=FakeBatch(
+        p = SocialBatchProvider(api_key="example", receipt_dir=receipt_dir(self), transport=FakeBatch(
             (200, {"platforms":[{"platform":"x","actions":["post"]}]}),
             (200, {"total_items":2,"valid_items":1,"invalid_items":0,"estimated_total_credits":3,
                    "items":[{"platform":"x","valid":True}]})))
         with self.assertRaises(SocialBatchError) as err:
-            p.fetch("post",[URL,URL+"1"],preflight=True)
+            p.fetch("post", [URL, URL+"1"], preflight=True, max_credits=6)
         self.assertEqual(err.exception.code, "invalid_quote")

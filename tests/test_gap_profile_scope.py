@@ -65,6 +65,13 @@ class ProfileSupplementScope(unittest.TestCase):
                 out["requested_limit"] = data["limit"]
                 for row in rows:
                     row["effective_limit"] = data["limit"]
+        elif path == "/v1/batches/by-idempotency":
+            self.assertEqual(method, "GET")
+            row = self.kept.get((headers["Authorization"], headers["Idempotency-Key"]))
+            if not row:
+                return 404, {}, b'{"error":{"code":"idempotency_not_found"}}'
+            out = dict(batch_id=row[1], action="profile", durable=True,
+                       request_hash=SocialBatchClient.request_hash("profile", json.loads(row[0])))
         elif path == "/v1/profiles":
             # As the service does: one order per key. The same key with the same body is answered with that order.
             key, body, replayed = (headers["Authorization"], headers["Idempotency-Key"]), json.dumps(data, sort_keys=True), {}
@@ -95,6 +102,9 @@ class ProfileSupplementScope(unittest.TestCase):
                                      charged_credits=60 * len(targets)),
                        "items": [dict(status="completed", platform=self.owner[0], target=t,
                                       result={"profile": {"name": "Fixture", "handle": "fixture"}}) for t in targets]}
+            order = next((json.loads(saved) for saved, batch in self.kept.values() if batch == name), {})
+            out["batch"]["scope"] = ({"include_posts": True, "limit": order.get("limit", 20)}
+                                     if order.get("include_posts", True) else {"include_posts": False})
         return 200, {}, json.dumps(out).encode()
 
     @staticmethod
@@ -588,8 +598,8 @@ class ProfileSupplementScope(unittest.TestCase):
             again = self.fill([*BASE, "--with-posts"], self.approve("--with-posts"))
         self.assertEqual(([e["code"] for e in again["errors"]], len(self.orders)), (["submission_unconfirmed"], 2))
 
-    def test_an_order_that_lost_its_answer_long_ago_is_settled_by_whoever_names_its_batch(self):
-        """Fifteen minutes on it cannot be in flight any more. Until then only its own confirmation may close it."""
+    def test_unrelated_approval_cannot_close_an_order_even_after_fifteen_minutes(self):
+        """A timeout never authorizes a different approval to settle an unknown submission."""
         with patch("time.time", return_value=1800000000):
             code = self.approve("--with-posts")
             self.lost = True
@@ -599,9 +609,9 @@ class ProfileSupplementScope(unittest.TestCase):
             named = [*BASE, "--with-posts", "--fill-gaps", code, "--max-credits", "60", "--recover-batch", "sample1"]
             self.assertEqual((self.run_cli(named)["batch_id"], self.journal("SELECT count(*) FROM pending")), ("sample1", [(1,)]))
         with patch("time.time", return_value=1800000000 + 901):
-            self.assertEqual((self.run_cli(named)["batch_id"], self.journal("SELECT count(*) FROM pending")), ("sample1", [(0,)]))
+            self.assertEqual((self.run_cli(named)["batch_id"], self.journal("SELECT count(*) FROM pending")), ("sample1", [(1,)]))
             again = self.run_cli(["--tier", "sba", *BASE, "--with-posts", "--max-credits", "60"])
-        self.assertEqual((again["batch_id"], len(self.orders)), ("sample2", 2))  # an ordinary order is free to buy again
+        self.assertEqual((again["errors"][0]["code"], len(self.orders)), ("submission_unconfirmed", 1))
 
     def test_naming_an_old_batch_never_settles_another_approval_in_flight(self):
         """A submission without a batch yet belongs to the approval that made it. Nobody else may close its receipt."""
@@ -696,8 +706,8 @@ class ProfileSupplementScope(unittest.TestCase):
             refused = self.fill([*BASE, "--with-posts"], code)
         self.assertEqual((refused.get("code"), len(self.orders)), ("reconcile_required", 1))
 
-    def test_an_order_of_an_earlier_release_without_a_batch_yet_holds_purchases_for_a_quarter_hour(self):
-        """Accepted under the caller's key, its batch never written down. It may still be answered: wait, then ask again."""
+    def test_legacy_unknown_requires_proof_even_after_a_quarter_hour(self):
+        """Accepted under the caller's key, its batch never written down. A timeout is never proof that it was not accepted."""
         with patch("time.time", return_value=1800000000):
             code = self.approve("--with-posts")
             self.lost = True
@@ -711,15 +721,19 @@ class ProfileSupplementScope(unittest.TestCase):
             waiting = self.approve("--with-posts")
         with patch("time.time", return_value=1800000000 + 901):
             # Issued while that order could still be answered: it cannot be ruled out for this approval.
-            self.assertEqual((self.fill([*BASE, "--with-posts"], waiting).get("code"), len(self.orders)), ("quote_expired", 1))
+            self.assertEqual((self.fill([*BASE, "--with-posts"], waiting).get("code"), len(self.orders)), ("reconcile_required", 1))
             fresh = self.fill([*BASE, "--with-posts"], self.approve("--with-posts"))
-        self.assertEqual((fresh["batch_id"], len(self.orders)), ("sample2", 2))
+        self.assertEqual((fresh["code"], len(self.orders)), ("reconcile_required", 1))
 
-    def test_an_unread_order_of_an_earlier_release_stops_purchases_for_two_days_at_most(self):
+    def test_unread_legacy_order_requires_delivery_even_after_two_days(self):
         with patch("time.time", return_value=1800000000):
             self.unread_order_of_an_earlier_release("--with-posts")
             self.assertEqual(self.fill([*BASE, "--with-posts"], self.approve("--with-posts")).get("code"), "reconcile_required")
         with patch("time.time", return_value=1800000000 + 2 * 86400 + 1):
+            self.assertEqual(self.fill([*BASE, "--with-posts"], self.approve("--with-posts"))["code"], "reconcile_required")
+            self.assertEqual(len(self.orders), 1)
+            self.run_cli(["batch","sample1","--wait"])
+        with patch("time.time", return_value=1800000000 + 2 * 86400 + 2):
             self.assertEqual(self.fill([*BASE, "--with-posts"], self.approve("--with-posts"))["batch_id"], "sample2")
 
     def test_a_receipt_of_an_earlier_release_that_names_its_request_stops_nothing_else(self):

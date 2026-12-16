@@ -1,11 +1,4 @@
-"""Canonical catalog of all 16 closed social platforms, URL/target parsers, and F01-F12 capability matrix.
-
-Key design invariants:
-- Xiaohongshu (`xiaohongshu`) unifies both domestic `xiaohongshu.com` / `xhslink.com`
-  and international `rednote.com` endpoints under one canonical platform slug.
-- Every platform declares explicit coverage across F01-F12 for Tier-1 (zero-config free),
-  Tier-2 (official free BYOK), and Tier-3 (SocialBatchAPI paid slot).
-"""
+"""Canonical social platform and product catalog, plus transport compatibility views."""
 
 from __future__ import annotations
 
@@ -13,6 +6,10 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+from copy import deepcopy
+
+from ...core.products import PRODUCTS, PAID_PRODUCTS, rate_details
+from .product_sources import source_info
 
 
 CN_PLATFORMS: Tuple[str, ...] = (
@@ -102,6 +99,7 @@ PLATFORM_ALIASES: Dict[str, str] = {
     "threads.com": "threads",
 }
 
+# Legacy imports only. Never use these codes to decide coverage.
 FUNCTION_CODES: Dict[str, str] = {
     "F01": "Keyword search (posts/videos/articles/jobs)",
     "F02": "Account/creator/topic search",
@@ -146,7 +144,7 @@ SITE_QUERY_TEMPLATES: Dict[str, Dict[str, str]] = {
     "threads": {"default": "site:threads.com", "profile": "site:threads.com/@"},
 }
 
-# Supported CLI actions mapped to function codes for automatic tier routing.
+# Legacy classifications retained for callers predating the product catalog.
 ACTION_TO_FUNCTION: Dict[str, str] = {
     "search": "F01",
     "search_user": "F02",
@@ -171,176 +169,108 @@ class PlatformTierCoverage:
     tier1_native: Tuple[str, ...]  # High-signal native zero-config actions (prefer Tier-1 over paid!)
     tier1_limited: Tuple[str, ...]  # Partial / first-page / fallback-only actions in Tier-1
     tier2_official: Tuple[str, ...]  # Actions unlocked or boosted by official free BYOK
-    tier3_sba_live: bool  # Whether SocialBatchAPI currently has live paid endpoints
+    tier3_sba_live: bool  # Has a paid transport mapping, not live authorization
     notes: str = ""
     non_commercial_tier1: bool = False  # True for Reddit Arctic Shift公益库
 
 
-# Master 16-platform tier routing table (truth source for TieredSocialProvider).
-PLATFORM_TIER_COVERAGE: Dict[str, PlatformTierCoverage] = {
-    "bilibili": PlatformTierCoverage(
-        platform="bilibili",
-        tier1_native=("hot", "search", "search_user", "profile", "post", "preview", "comments"),
-        tier1_limited=("collection",),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "weibo": PlatformTierCoverage(
-        platform="weibo",
-        tier1_native=("hot", "post", "preview", "comments"),
-        tier1_limited=("search", "search_user", "profile", "collection"),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "wechat": PlatformTierCoverage(
-        platform="wechat",
-        tier1_native=("hot", "collection", "post", "preview"),
-        tier1_limited=("search",),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "zhihu": PlatformTierCoverage(
-        platform="zhihu",
-        tier1_native=("hot", "profile", "collection"),
-        tier1_limited=("post", "preview", "search", "comments"),
-        tier2_official=("search",),
-        tier3_sba_live=True,
-    ),
-    "douyin": PlatformTierCoverage(
-        platform="douyin",
-        tier1_native=("hot",),
-        tier1_limited=("post", "preview", "search", "profile"),
-        tier2_official=("post",),
-        tier3_sba_live=True,
-    ),
-    "xiaohongshu": PlatformTierCoverage(
-        platform="xiaohongshu",
-        tier1_native=("hot", "profile", "collection", "post", "preview"),
-        tier1_limited=("search",),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "wechat_channels": PlatformTierCoverage(
-        platform="wechat_channels",
-        tier1_native=("post", "preview"),
-        tier1_limited=("search",),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "kuaishou": PlatformTierCoverage(
-        platform="kuaishou",
-        tier1_native=("hot", "collection", "post", "preview"),
-        tier1_limited=("profile", "search"),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "youtube": PlatformTierCoverage(
-        platform="youtube",
-        tier1_native=("search", "profile", "post", "preview", "collection"),
-        tier1_limited=("comments",),
-        tier2_official=("hot", "profile", "comments", "search"),
-        tier3_sba_live=True,
-    ),
-    "reddit": PlatformTierCoverage(
-        platform="reddit",
-        tier1_native=("post", "preview", "comments", "collection"),
-        tier1_limited=("search", "profile", "search_user"),
-        tier2_official=("search", "hot", "profile", "comments"),
-        tier3_sba_live=True,
-        non_commercial_tier1=True,
-    ),
-    "x": PlatformTierCoverage(
-        platform="x",
-        tier1_native=("hot", "profile", "post", "preview", "comments", "collection"),
-        tier1_limited=("search",),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "tiktok": PlatformTierCoverage(
-        platform="tiktok",
-        tier1_native=("hot", "search_user", "post", "preview", "comments", "profile"),
-        tier1_limited=("search", "collection"),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "linkedin": PlatformTierCoverage(
-        platform="linkedin",
-        tier1_native=("search", "post", "preview", "profile"),
-        tier1_limited=("comments", "search_user"),
-        tier2_official=(),
-        tier3_sba_live=True,
-    ),
-    "instagram": PlatformTierCoverage(
-        platform="instagram",
-        tier1_native=("post", "preview", "profile"),
-        tier1_limited=("comments", "search"),
-        tier2_official=("profile", "search"),
-        tier3_sba_live=True,
-    ),
-    "facebook": PlatformTierCoverage(
-        platform="facebook",
-        tier1_native=("post", "preview", "profile"),
-        tier1_limited=("comments", "search"),
-        tier2_official=("search",),
-        tier3_sba_live=True,
-    ),
-    "threads": PlatformTierCoverage(
-        platform="threads",
-        tier1_native=("post", "preview", "profile", "collection"),
-        tier1_limited=("comments", "search"),
-        tier2_official=("search", "hot", "profile"),
-        tier3_sba_live=True,
-    ),
-}
-
-# Product availability is derived from transport actions, never from free sources.
-PAID_PRODUCTS = {
-    "trending": None, "search_posts": "search", "search_accounts": None,
-    "profile": "profile", "account_posts": "profile", "post": "post", "comments": "comments",
-    "collection": None, "transcript": "post",
-}
+def _cells(platform: str) -> dict:
+    result = {}
+    for product, spec in PRODUCTS.items():
+        cell = dict(source_info(platform, product))
+        cell["paid"] = "unknown" if spec.paid_action else "unavailable"
+        if platform == "linkedin" and product == "search_posts":
+            cell["free_command"] = "search --search-type posts --query"
+        if product in ("comments", "account_posts", "search_posts", "collection", "trending"):
+            cell["paid_pagination"] = ("unavailable" if not spec.paid_action else
+                                       "if_cursor" if platform == "wechat" and product == "account_posts"
+                                       else "single_request")
+        result[product] = cell
+    return result
 
 
-def _product_states(actions, paused=()):
+def _transport(platform: str, cells: dict) -> PlatformTierCoverage:
+    """Project compatibility commands from product coverage. A feed is not a named collection."""
+    keys = {"hot": "trending", "search": "search_posts", "search_user": "search_accounts",
+            "profile": "profile", "post": "post", "preview": "post",
+            "comments": "comments", "collection": "collection"}
+    public = {act: cells[k]["free"] for act, k in keys.items()}
+    # Legacy collection also accepts communities, media timelines and discovery feeds.
+    if platform in ("reddit", "threads", "xiaohongshu", "kuaishou", "x", "zhihu", "youtube"):
+        public["collection"] = "native"
+    elif platform in ("tiktok", "weibo"):
+        public["collection"] = "limited"
+    if platform == "linkedin":
+        public["search"] = "native"  # default job search, not a public post search
+    official = [act for act, k in keys.items() if act != "preview" and cells[k]["official"] != "unsupported"]
+    if platform in ("instagram", "facebook") and "search" not in official:
+        official.append("search")  # explicit ads only
+    return PlatformTierCoverage(platform, tuple(k for k, v in public.items() if v == "native"),
+                                tuple(k for k, v in public.items() if v == "limited"),
+                                tuple(official), any(c["paid"] != "unavailable" for c in cells.values()),
+                                non_commercial_tier1=platform == "reddit")
+
+
+def _row(platform: str, cells: dict, cov: PlatformTierCoverage) -> dict:
     return {
-        key: ("unavailable" if not route else "unknown" if actions is None else
-              "paused" if route in paused else "available" if route in actions else "unknown")
-        for key, route in PAID_PRODUCTS.items()
-    }
-
-
-# Clean public capability matrix per platform for `yichen-research matrix` (zero internal notes).
-PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, Any]] = {
-    plat: {
-        "name": PLATFORM_DISPLAY_NAMES[plat],
-        "native": list(cov.tier1_native),
-        "limited": list(cov.tier1_limited),
-        "free": list(dict.fromkeys(cov.tier1_native + cov.tier1_limited)),
+        "name": PLATFORM_DISPLAY_NAMES[platform],
+        "products": cells,
+        "native": list(cov.tier1_native), "limited": list(cov.tier1_limited),
+        "free": list(cov.tier1_native + cov.tier1_limited),
         "official": list(cov.tier2_official),
-        "paid_products": _product_states(None),
-        "paid": ["post", "profile", "comments", "search"] if cov.tier3_sba_live else [],
+        "paid_products": {k: c["paid"] for k, c in cells.items()},
+        "paid": [a for a in ("post", "profile", "comments", "search") if a in PAID_PRODUCTS.values()],
     }
-    for plat, cov in PLATFORM_TIER_COVERAGE.items()
+
+
+_CELLS = {p: _cells(p) for p in ALL_SOCIAL_PLATFORMS}
+PLATFORM_TIER_COVERAGE = {p: _transport(p, cells) for p, cells in _CELLS.items()}
+PLATFORM_FUNCTION_MATRIX: Dict[str, Dict[str, Any]] = {
+    p: _row(p, cells, PLATFORM_TIER_COVERAGE[p]) for p, cells in _CELLS.items()
 }
 
 
-def paid_availability(status: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Overlay current paid routes on a fresh copy, preserving unknown vs. paused."""
-    rows = {normalize_platform(p["platform"]): p for p in status.get("platforms") or [] if p.get("platform")}
+def paid_supported(platform: str, product_ids, *, matrix=None) -> bool:
+    """Offline eligibility authorizes no purchase. Live checks require explicit availability."""
+    rows = PLATFORM_FUNCTION_MATRIX if matrix is None else matrix
+    cells = rows.get(normalize_platform(platform), {}).get("products", {})
+    allowed = {"unknown", "available"} if matrix is None else {"available"}
+    return bool(product_ids) and all(cells.get(k, {}).get("paid") in allowed for k in product_ids)
+
+
+def paid_availability(status: Dict[str, Any], pricing: Optional[dict] = None) -> Dict[str, Dict[str, Any]]:
+    """Overlay status and optional public prices. Endpoint health never proves delivery."""
+    rows = {normalize_platform(p["platform"]): p for p in status.get("platforms") or []
+            if isinstance(p, dict) and isinstance(p.get("platform"), str)}
     if not rows:
         raise ValueError("The paid status response contained no platforms.")
-    matrix = {name: dict(entry) for name, entry in PLATFORM_FUNCTION_MATRIX.items()}
+    prices = pricing or {}
+    rates = {normalize_platform(r["platform"]): r for r in prices.get("platforms") or []
+             if isinstance(r, dict) and isinstance(r.get("platform"), str)}
+    matrix = deepcopy(PLATFORM_FUNCTION_MATRIX)
     for platform, entry in matrix.items():
-        data = rows.get(platform)
-        if not data or not isinstance(data.get("actions"), list):
-            entry.update(paid_available=None, paid_paused=None, paid_products=_product_states(None))
+        data = rows.get(platform) or {}
+        actions = data.get("actions")
+        paused = data.get("paused_actions", [])
+        if not isinstance(actions, list) or not isinstance(paused, list):
+            entry.update(paid_available=None, paid_paused=None)
             continue
-        paused = set(data.get("paused_actions") or [])
+        paused = set(x for x in paused if isinstance(x, str))
         if data.get("available") is False or data.get("status") in {"paused", "offline", "unavailable", "down"}:
             paused.update(entry["paid"])
-        entry["paid_available"] = [act for act in entry["paid"] if act in data["actions"] and act not in paused]
+        entry["paid_available"] = [a for a in entry["paid"] if a in actions and a not in paused]
         entry["paid_paused"] = sorted(paused)
-        entry["paid_products"] = _product_states(entry["paid_available"], paused)
+        for k, route in PAID_PRODUCTS.items():
+            if route is None:
+                continue
+            cell = entry["products"][k]
+            if cell["paid"] in {"unavailable", "paused"}:
+                entry["paid_products"][k] = cell["paid"]
+                continue
+            state = "paused" if route in paused else "available" if route in actions else "unknown"
+            cell["paid"] = entry["paid_products"][k] = state
+            if platform in rates:
+                cell["rate"] = rate_details(k, rates[platform], prices.get("stt_per_minute_credits"))
     return matrix
 
 

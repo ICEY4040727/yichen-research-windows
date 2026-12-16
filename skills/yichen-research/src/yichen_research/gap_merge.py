@@ -1,6 +1,7 @@
 """Offline combination only. Neither input document can initiate a request."""
 from __future__ import annotations
 
+from collections import Counter
 import math
 import re
 
@@ -24,6 +25,44 @@ def _identity(item):
     if kind in {"post", "profile"} and isinstance(url, str) and url.startswith("https://"):
         return item["platform"], kind, "url", url
     return None
+
+
+def _remaining_gaps(follow, supplement):
+    """Never guess a batch's order after reuse with reordered inputs."""
+    gaps = follow.get("product_gaps", [])
+    jobs = supplement.get("input_delivery") or []
+    selected = supplement["supplement_inputs"]
+    if not isinstance(gaps, list) or not isinstance(follow.get("candidates", []), list):
+        raise ValueError("Check the original gap diagnostics.")
+    if any(not isinstance(g, dict) or type(g.get("input")) is not int or not isinstance(g.get("platform"), str)
+            or any(not isinstance(g.get(name), list) or not all(isinstance(k, str) for k in g[name])
+                   for name in ("missing", "limited")) for g in gaps):
+        raise ValueError("Check the original product gaps.")
+    candidates = {r["input"]: r["platform"] for r in follow.get("candidates", [])
+                  if isinstance(r, dict) and type(r.get("input")) is int and isinstance(r.get("platform"), str)}
+    if (not isinstance(jobs, list) or not set(selected) <= candidates.keys() or len(jobs) != len(selected)
+            or any(not isinstance(row, dict) or row.get("batch_input") != n or not isinstance(row.get("platform"), str)
+                   or not isinstance(row.get("products"), dict) for n, row in enumerate(jobs, 1))
+            or Counter(row.get("platform") for row in jobs) != Counter(candidates[n] for n in selected)):
+        return gaps
+    # One or several selected inputs on a platform. Mark a product resolved
+    # only if *every* possible matching job provided positive, usable evidence.
+    resolved = {}
+    for job in jobs:
+        found = {k for k, v in job["products"].items()
+                 if isinstance(v, dict) and v.get("state") == "observed"
+                 and type(v.get("evidence_items")) is int and v["evidence_items"] > 0}
+        resolved.setdefault(job["platform"], found).intersection_update(found)
+    remaining = []
+    for gap in gaps:
+        found = (resolved.get(gap["platform"], ()) if gap["input"] in selected
+                 and candidates[gap["input"]] == gap["platform"] else ())
+        row = dict(gap)
+        for name in ("missing", "limited"):
+            row[name] = [k for k in gap[name] if k not in found]
+        if row["missing"] or row["limited"]:
+            remaining.append(row)
+    return remaining
 
 
 def merge_gaps(free, supplement):
@@ -75,11 +114,14 @@ def merge_gaps(free, supplement):
             if key is not None:
                 seen[key] = row
     # A paid result is not proof of complete coverage. Keep both source reports available.
-    sources = {k: {name: doc[name] for name in ("count", "status", "errors", "warnings") if name in doc}
+    sources = {k: {name: doc[name] for name in ("count", "status", "errors", "warnings", "product_delivery", "input_delivery") if name in doc}
                for k, doc in (("free", free), ("supplement", supplement))}
+    if follow.get("product_gaps"):
+        sources["free"]["product_gaps"] = follow["product_gaps"]
     if follow.get("shortfalls"):
         sources["free"]["shortfalls"] = follow["shortfalls"]
     return dict(status="merged", action=free["action"], items=combined, count=len(combined),
                 duplicates=repeats, billing=bill, batch_id=supplement["batch_id"],
                 supplement_inputs=supplement["supplement_inputs"], review_required=True,
+                product_gaps=_remaining_gaps(follow, supplement),
                 manual=follow.get("manual", []), sources=sources)
