@@ -227,6 +227,16 @@ class NinePaths(unittest.TestCase):
         self.assertEqual(self.invoke(["plan", "--platform", "x", "--intent", "搜作品「热榜」",
                                       "--query", "热榜"])["step_products"], ["search_posts"])
 
+    def test_public_account_terms_and_chart_dates(self):
+        self.sba.client.plan.return_value = dict(goal="search_accounts", steps=[{"kind":"search_accounts"}])
+        for platform, query, intent in (("wechat_mp", "咖啡", "列出20个咖啡公众号"), ("douyin", "实时", "搜'实时'账号")):
+            self.invoke(["plan", "--platform", platform, "--query", query, "--intent", intent])
+            self.assertEqual(self.sba.client.plan.call_args.args[0]["goal"], "search_accounts")
+        self.sba.client.plan.reset_mock()
+        for date in ("20251201", "2025.12.01", "12月1日"):
+            self.invoke(["plan", "--platform", "douyin", "--intent", f"查{date}的热榜"], 2)
+        self.sba.client.plan.assert_not_called()
+
     def test_typed_plan_run_requires_same_requoted_id_and_mode(self):
         args = ["--intent", "帮我搜20个咖啡相关的账号", "--platform", "twitter", "--query", "咖啡"]
         run = ["run-plan", *args, "--tier", "sba", "--confirm", "--plan-id", "a"*64,

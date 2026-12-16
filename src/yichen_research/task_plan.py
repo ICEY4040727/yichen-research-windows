@@ -9,7 +9,7 @@ LIST_GOALS = {product: mode for mode, product in SEARCH_PRODUCTS.items() if mode
 _ACCOUNTS = r"账号|帐号|用户|博主|达人|创作者|频道|\b(?:accounts?|users?|creators?|channels?)\b"
 _POSTS = r"作品|视频(?!号)|笔记|帖子|文章|\b(?:posts?|videos?)\b"
 _LIST_HINTS = {
-    "search_accounts": re.compile(_ACCOUNTS + r"|(?:搜|找|匹配|发现|推荐).{0,65}公众号(?!文章)|公众号搜索", re.I),
+    "search_accounts": re.compile(_ACCOUNTS + r"|公众号(?!\s*(?:的\s*)?(?:文章|图文|推文|内容|作品))", re.I),
     "collection": re.compile(r"合集|播放(?:列表|清单)|\b(?:playlists?|collections?)\b", re.I),
     "trending": re.compile(r"热榜|热搜|热点榜|热门榜|热(?:度|门|点)排行(?:榜)?|\b(?:trending|hot (?:list|chart|board)|top trends)\b", re.I),
 }
@@ -17,7 +17,7 @@ _LIST_HINTS = {
 
 def _list_request(body):
     """Make the intended purchase explicit before a legacy planner can choose post search."""
-    cue = re.sub(r'https?://[^\s，。；、<>「」“”]+|「[^」]*」|“[^”]*”|‘[^’]*’|"[^"]*"|(?<!\w)\x27[^\x27]*\x27(?!\w)',
+    cue = re.sub(r'https?://[^\s，。；、<>「」“”]+|「[^」]*」|“[^”]*”|‘[^’]*’|"[^"]*"|(?<![A-Za-z0-9])\x27[^\x27]*\x27(?![A-Za-z0-9])',
                  " ", body.get("intent", ""))
     declared = {body[k] for k in ("goal", "choice") if body.get(k)}
     neg = r"(?:不要|不需要|不用|无需|不搜|排除|不查|不看|不含|别搜|别查|别找|别看|\b(?:without|no|exclude|not)\s+)"
@@ -43,7 +43,12 @@ def _list_request(body):
     body["goal"] = goal
     mode = LIST_GOALS[goal]
     if mode == "trending":
-        if re.search(r"地区|美区|国区|美国|日本|韩国|台湾|中国|全球|周榜|月榜|昨天|昨日|英国|上周|"
+        # A bare number can be a historical date. Only consume an explicit count or credit amount.
+        cue = re.sub(r"(?:前|限|top|first|limit)\s*\d{1,3}(?![\d.])|"
+                     r"(?<![\d.])\d{1,3}\s*(?:条|个|项|位|名|items?\b|results?\b)|"
+                     r"(?:预算(?:不超过|上限|为|是)?|budget)\s*\d+(?![\d.])|"
+                     r"(?<![\d.])\d+\s*(?:积分|credits?\b)", " ", cue, flags=re.I)
+        if re.search(r"\d|地区|美区|国区|美国|日本|韩国|台湾|中国|全球|周榜|月榜|昨天|昨日|英国|上周|"
                      r"\b(?:region|country|global|US|UK|weekly|monthly|yesterday)\b", cue, re.I):
             raise ValueError("--goal trending 仅支持平台默认热榜。")
         body.setdefault("query", "hot")
