@@ -75,7 +75,7 @@ python3 -IB skills/yichen-research/scripts/run.py --version
 
 ## 免费结果与按需补查
 
-0.15.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.15.1 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -188,7 +188,7 @@ yichen-research --tier free collection reddit:r/python/rules --explain
 yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --free-source tinyfish --limit 2 --explain
 ```
 
-只调用 [TinySearch 和 TinyFetch](https://www.tinyfish.ai/free-search-fetch)。页面摘录最多 8,000 字符，可能混入页面其他内容，应核对原帖。读取失败时仅保留摘要。商业模式、平台直连、禁用索引时均不可用。缺密钥、失败或超额不会转为付费下单。
+只调用 [TinySearch 和 TinyFetch](https://www.tinyfish.ai/free-search-fetch)。页面摘录最多 8,000 字符，可能混入页面其他内容，应核对原帖。指定 TinySearch 后，16 个平台均可用 `--search-type posts`。关键词须命中标题或摘要才会分享作品链接。读取失败、跑题或返回错误页时保留匹配的搜索线索。商业模式、平台直连、禁用索引时均不可用。缺密钥、失败或超额不会转为付费下单。
 
 ### 哪些内容会自动补读
 

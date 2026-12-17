@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 from ...core.interface import access_prompt
 from ...core.normalize import clean_text
 from . import source_policy
-from .discovery import PublicSourceError, classify, record, retry_after
+from .discovery import PublicSourceError, _term_position, classify, record, retry_after
 from .handoff import _clean_url
 from .http_utils import PRIVATE_TEXT
 from .quality import without_links
@@ -26,7 +26,9 @@ _DOMAINS = {
 }
 _SEARCH = "https://api.search.tinyfish.ai"
 _FETCH = "https://api.fetch.tinyfish.ai"
+_WWW_ALIASES = {"instagram.com", "tiktok.com", "facebook.com", "threads.com"}
 _GATE = re.compile(r"(?i)verify (?:that )?you are human|access denied|sign in to (?:continue|view)|"
+                   r"contact your administrator with the error code|无法连接网络，请稍后再试|"
                    r"log in to (?:see|view|continue)|just a moment\W*$|请登录|登录后(?:可|查看)|访问异常|环境异常")
 
 
@@ -60,8 +62,10 @@ def _call(transport, *, params=None, urls=None):
             response = transport("GET", _SEARCH + "?" + urlencode(params), headers, None, 20, False)
         else:
             headers["Content-Type"] = "application/json"
+            # Give slow pages more of the existing 30s envelope. Do not retry or
+            # send additional URLs when a page fails.
             payload = dict(urls=urls, format="markdown", links=False, image_links=False,
-                           ttl=0, per_url_timeout_ms=12000)
+                           ttl=0, per_url_timeout_ms=20000)
             response = transport("POST", _FETCH, headers, json.dumps(payload).encode(), 30, False)
         if response.status in (401, 403):
             raise PublicSourceError("access_denied", "Check your TinyFish key and access.")
@@ -103,16 +107,50 @@ def search_rows(platform, term, scoped_query, transport):
 
 
 def _same_page(url: str, destination: str) -> bool:
+    """Check a returned URL against an already validated candidate. Never follow it."""
+    if (not isinstance(destination, str) or not destination.startswith("https://")
+            or len(destination) > 2048 or re.search(r"[\s\\#\x00-\x1f]", destination)):
+        return False
     if destination == url:
         return True
-    if not isinstance(destination, str) or re.search(r"[\s\\\x00-\x1f]", destination):
+    try:
+        initial, final = urlsplit(url), urlsplit(destination)
+    except ValueError:
         return False
-    # LinkedIn may serve the same post from a regional host. Only accept
-    # unchanged public post paths, never a redirected login, new ID or query.
-    initial, final = urlsplit(url), urlsplit(destination)
-    return bool(initial.hostname in {"www.linkedin.com", "linkedin.com"} and final.scheme == "https"
-                and re.fullmatch(r"(?:www\.|[a-z]{2}\.)?linkedin\.com", final.netloc)
-                and final.path.rstrip("/") == initial.path.rstrip("/") and not final.query and not final.fragment)
+    if (initial.scheme != "https" or initial.query != final.query or destination.endswith("?")
+            or initial.path.removesuffix("/") != final.path.removesuffix("/")
+            or final.path.endswith("//")):
+        return False
+    # Compare authorities, not just hostname: no credentials or port changes.
+    if initial.netloc in {"www.linkedin.com", "linkedin.com"}:
+        return bool(not final.query and re.fullmatch(r"(?:www\.|[a-z]{2}\.)?linkedin\.com", final.netloc))
+    base = initial.netloc.removeprefix("www.")
+    return base in _WWW_ALIASES and final.netloc in {base, "www." + base}
+
+
+def _machine_response(text: str) -> bool:
+    """Reject JSON envelopes, even in a quoted or fenced Markdown block."""
+    return bool(re.search(r'(?m)^[ \t>#*\ufeff]*[\[{]\s*(?:[{\[]|"[^"\n]{1,120}"\s*[:,\]])', text)
+                or re.search(r'(?i)"(?:request_id|error_msg|error_code)"\s*:', text))
+
+
+def _supported_by_hit(text, item, term):
+    if not term or _term_position(text, term) >= 0:
+        return True
+    # If only the title matches (e.g. an account name), the page must also
+    # corroborate the original hit. Never discard the sole matching snippet.
+    if "title" not in item.extra.get("match_fields", []):
+        return False
+
+    def anchors(value):
+        words = re.findall(r"[a-z0-9]{5,}|[\u3400-\u9fff]{5}", without_links(value or "").casefold())
+        return set(words) - {"about", "their", "there", "these", "other", "which", "would", "video",
+                             "reels", "instagram", "tiktok", "threads", "facebook", "reddit", "linkedin",
+                             "report", "today", "posts", "follow", "share", "comments"}
+
+    title, snippet = anchors(item.title), anchors(item.text)
+    shared = anchors(text) & (title | snippet)
+    return len(shared) >= 2 or bool(shared & title & snippet)
 
 
 def _excerpt(row, url, title):
@@ -122,25 +160,39 @@ def _excerpt(row, url, title):
             or row.get("status_code", 200) != 200 or row.get("error")):
         return None
     text = row.get("text")
-    if not isinstance(text, str) or access_prompt(text) or _GATE.search(text) or PRIVATE_TEXT.search(unquote(text)):
+    if (not isinstance(text, str) or access_prompt(text) or _GATE.search(text)
+            or PRIVATE_TEXT.search(unquote(text)) or _machine_response(text)):
         return None
     text = re.sub(r"!?\[([^\]\n]{0,500})\]\([^)\n]+\)", r"\1", text)
+    # TikTok can append an unlabelled recommendation feed to the caption.
+    caption_only = urlsplit(url).hostname in {"tiktok.com", "www.tiktok.com"}
     paragraphs = []
+    seen = set()
     for raw in without_links(text).splitlines():
         line = raw.strip(" #\t>*-")
-        if re.fullmatch(r"(?i)comments?|more posts|more relevant posts|related posts|recommended|"
+        if re.fullmatch(r"(?i)comments?|reply|more posts(?: from .+)?|no comments yet\.?|more relevant posts|related posts|recommended|"
                         r"similar posts|more from .{1,128}|相关推荐|更多动态|评论区", line):
             break
+        if caption_only and line == title:
+            break
         if (line == title or len(re.findall(r"\w", line)) < 24
+                or re.match(r"(?i)law enforcement guidelines$|never miss a post from |"
+                            r"sorry, we['’]re having trouble playing this video", line)
                 or re.search(r"(?i)privacy policy|terms of (?:service|use)|how youtube works|"
                              r"sign up (?:for|to)|join now|cookie policy|使用条款|隐私政策", line)):
             continue
+        # Some pages repeat the entire caption immediately before viewer replies.
+        if line in seen:
+            break
+        seen.add(line)
         paragraphs.append(line)
+        if caption_only:
+            break
     text = clean_text("\n".join(paragraphs))
     return text[:8000] if text and len(text) >= 60 else None
 
 
-def enrich(items, limit, transport, attempts, pool):
+def enrich(items, limit, transport, attempts, pool, *, term):
     name = "tinyfish-fetch"
     targets = {}
     for item in items:
@@ -175,8 +227,8 @@ def enrich(items, limit, transport, attempts, pool):
         return ["body_unavailable"]
     count = 0
     for url, text in results.items():
-        if text:
-            item = targets[url]
+        item = targets[url]
+        if text and _supported_by_hit(text, item, term):
             item.text = text
             item.extra.update(public_source=name, content_scope="extracted_text", usage_restricted=True)
             count += 1

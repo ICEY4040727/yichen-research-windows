@@ -185,6 +185,10 @@ class SocialFreeProvider(ResearchProvider):
         default_platform = normalize_platform(options.get("platform"))
         limit = int(options.get("limit", 20))
         search_type = str(options.get("search_type", "content")).lower()
+        # TinySearch only returns social posts. Keep all other sources' native
+        # interpretation (including LinkedIn jobs) unchanged.
+        if source_policy.current().explicit == "tinyfish" and search_type == "posts":
+            search_type = "content"
 
         all_items: List[NormalizedItem] = []
         raw_blobs: List[Any] = []
@@ -279,7 +283,8 @@ class SocialFreeProvider(ResearchProvider):
                     if "tinyfish-fetch" in source_policy.current().allowed:
                         from .tinyfish import enrich
                         warnings.extend(enrich(items, max(0, min(10, int(options.get("read_limit", 2)))),
-                                               self.transport, attempts, self.discovery_pool))
+                                               self.transport, attempts, self.discovery_pool,
+                                               term=query_term(plat, qtext, search_type)))
                     if any(i.extra.get("content_scope") == "snippet" for i in items):
                         warnings.append("index_only")
                 elif (search_type in {"content", "article", "posts", "jobs"} and _meta.get("backend") != "within"

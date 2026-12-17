@@ -76,7 +76,7 @@ Replace `yichen-research` in the examples below with `python3 -IB skills/yichen-
 
 ## Free results and optional supplements
 
-The 0.15.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.15.1 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -186,7 +186,7 @@ Keep your own `TINYFISH_API_KEY` in the process environment. Enable only after t
 yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --free-source tinyfish --limit 2 --explain
 ```
 
-This uses only [TinySearch and TinyFetch](https://www.tinyfish.ai/free-search-fetch). Results stay within the requested social platform. A page extract can include navigation and is limited to 8,000 characters. Check it against the linked post. A blocked read leaves a search snippet. These routes do not run in commercial, platform-only or no-index mode. They cannot submit paid orders.
+This uses only [TinySearch and TinyFetch](https://www.tinyfish.ai/free-search-fetch). Results stay within the requested social platform. A page extract can include navigation and is limited to 8,000 characters. Check it against the linked post. With TinySearch, all 16 platforms accept `--search-type posts`. Keyword hits must match the title or snippet before sharing a URL. A blocked, unrelated or unusable page leaves the matching snippet intact. These routes do not run in commercial, platform-only or no-index mode. They cannot submit paid orders.
 
 ### What automatic recovery can return
 

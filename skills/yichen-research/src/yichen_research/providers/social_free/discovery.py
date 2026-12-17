@@ -557,6 +557,10 @@ def discover_platform_links(
         item.extra.update(restrictions(row, free=True))
         item.extra.update(scope_flags)
         label_query_match(item, term)
+        # Only share URLs of matching social hits with the optional second service.
+        # A bare subreddit query is already constrained by its post path above.
+        if tinyfish and term and item.extra.get("query_match") != "literal":
+            continue
         previous = by_identity.get(identity)
         if previous is not None:
             previous.extra.update(restrictions(item.extra))

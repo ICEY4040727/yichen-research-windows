@@ -151,3 +151,112 @@ class TinyFishTest(unittest.TestCase):
             if code in (429, 402):
                 provider.search(["reddit:Moon"], free_source="tinyfish")
             wire.assert_called_once()
+
+
+class TinyFishQualityTest(unittest.TestCase):
+    """Replays of reduced public failures. No live calls, personal tokens or tracking parameters."""
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path
+        cls.samples = json.loads((Path(__file__).parent / "golden/tinyfish.json").read_text(encoding="utf8"))
+
+    def run_query(self, platform, term, url, title, snippet, page):
+        wire = Mock(side_effect=[reply({"results": [dict(url=url, title=title, snippet=snippet)]}),
+                                 reply({"results": [dict(url=url, text=page)], "errors": []})])
+        with patch.dict(os.environ, {"TINYFISH_API_KEY": TOKEN}, clear=True):
+            result = SocialFreeProvider(wire).search([platform + ":" + term], free_source="tinyfish",
+                         allow_sources=["tinyfish-fetch"], read_limit=1, explain=True)
+        self.assertEqual(result.billing["charged_credits"], 0)
+        return result, wire
+
+    def test_status_is_never_post_content(self):
+        status = self.samples["kuaishou"]
+        for response in (status, "```json\n" + status + "\n```", '[' + status + ']', "  > " + status,
+                         '{"message":"DeepSeek ' + TEXT + '"}', "Law Enforcement Guidelines\n" + status):
+            with self.subTest(response=response):
+                r, wire = self.run_query("kuaishou", "DeepSeek", "https://www.kuaishou.com/short-video/3xyziwesje8e9jg",
+                                         "DeepSeek", "DeepSeek 模型测试", response)
+                self.assertEqual(wire.call_count, 2)
+                self.assertEqual(r.items[0].text, "DeepSeek 模型测试")
+                self.assertEqual(r.items[0].extra["public_source"], "tinyfish")
+                self.assertIn("body_unavailable", r.coverage["warnings"])
+
+    def test_unrelated_search_is_not_sent_for_reading(self):
+        url = "https://channels.weixin.qq.com/finder-preview/pages/sph?id=sample1"
+        for title in ("视频号", "https://example.test/旅行"):
+            r, wire = self.run_query("wechat_channels", "旅行", url, title, "No information is available for this page.",
+                                     self.samples["unrelated"])
+            self.assertEqual(wire.call_count, 1)
+            self.assertFalse(r.items)
+            self.assertEqual(r.errors[0]["code"], "empty_result")
+
+    def test_unrelated_page_cannot_replace_a_matching_title_or_snippet(self):
+        for title, snippet in (("央视新闻", "今日播报"), ("视频号", "央视新闻今日播报")):
+            r, wire = self.run_query("wechat_channels", "央视新闻",
+                    "https://channels.weixin.qq.com/finder-preview/pages/sph?id=sample1",
+                    title, snippet, self.samples["unrelated"])
+            self.assertEqual(wire.call_count, 2)
+            self.assertEqual(r.items[0].text, snippet)
+            self.assertEqual(r.items[0].extra["content_scope"], "snippet")
+            self.assertEqual(r.items[0].extra["query_match"], "literal")
+
+    def test_allow_only_identical_post_on_known_www_variants(self):
+        for url in self.samples["redirects"] + ["https://facebook.com/watch?v=123456789012345"]:
+            alias = url.replace("https://", "https://www.")
+            self.assertTrue(tinyfish._same_page(url, alias))
+            self.assertTrue(tinyfish._same_page(alias, url))
+            if "?" not in url:
+                self.assertTrue(tinyfish._same_page(url, alias + "/"))
+            for bad in (alias + "1", alias + "#else", alias + "?t=1", alias + "//",
+                        alias.replace("www.", "user@www."), alias.replace("https:", "http:"),
+                        alias.replace("www.", "m."), alias.replace(".com/", ".com:443/"),
+                        alias.replace(".com/", ".com.invalid/"), alias.replace(".com/", ".com/login/"),
+                        "https://[", "https://www.facebook.com/login", "https://www.instagram.com/reel/other"):
+                self.assertFalse(tinyfish._same_page(url, bad), bad)
+        self.assertFalse(tinyfish._same_page("https://evil.test/post", "https://www.evil.test/post"))
+
+    def test_matching_page_replaces_snippet_and_removes_navigation(self):
+        body = "咖啡的冲泡方法取决于烘焙、研磨度和水温，浅烘时可以提高温度，调整萃取时间，重复对比风味变化，记录每次冲煮时实际使用的参数。"
+        r, _ = self.run_query("xiaohongshu", "咖啡", "https://www.rednote.com/discovery/item/6aeb07d600000000030058d8",
+                              "咖啡", "咖啡笔记", "Law Enforcement Guidelines\n" + body)
+        self.assertEqual(r.items[0].text, body)
+        self.assertEqual(r.items[0].extra["content_scope"], "extracted_text")
+
+    def test_repeated_caption_stops_before_comment_section(self):
+        a = "DeepSeek publishes an example of low precision model inference and long context testing."
+        b = "The reproducible summary reports the settings, hardware, and model size."
+        response = "\n".join([a, b, a, b, "A completely unrelated reader comment about the environment should stay out."])
+        self.assertEqual(tinyfish._excerpt(dict(text=response), POST, "DeepSeek"), a + "\n" + b)
+
+    def test_single_generic_word_is_not_corroboration(self):
+        r, _ = self.run_query("reddit", "Moon", POST, "Moon science report New York",
+                              "New York report published", "This report covers how to roll out a cooking competition for high school students.")
+        self.assertEqual(r.items[0].extra["content_scope"], "snippet")
+
+    def test_explicit_posts_alias_uses_same_scoped_query(self):
+        with patch.dict(os.environ, {"TINYFISH_API_KEY": TOKEN}, clear=True):
+            for platform in ALL_SOCIAL_PLATFORMS:
+                wire = Mock(return_value=reply({"results": []}))
+                provider = SocialFreeProvider(wire)
+                for mode in ("content", "posts"):
+                    provider.search([platform + ":Moon"], free_source="tinyfish", search_type=mode)
+                self.assertEqual(wire.call_count, 2, platform)
+                self.assertEqual(wire.call_args_list[0].args[1], wire.call_args_list[1].args[1])
+
+    def test_error_page_with_one_matching_word_is_not_a_capture(self):
+        url = self.samples["redirects"][-1]
+        body = "Please contact your administrator with the error code: 0.00000000.1111111111.d0adbeef"
+        self.assertIsNone(tinyfish._excerpt(dict(text=body), url, "NASA"))
+
+    def test_instagram_interface_text_not_caption(self):
+        body = "Never miss a post from nasa\nSorry, we're having trouble playing this video.\n" + TEXT
+        body += "\nMore posts from nasa\nThis is not the requested post and belongs to a recommendation."
+        self.assertEqual(tinyfish._excerpt(dict(text=body), self.samples["redirects"][0], "NASA"), TEXT)
+
+    def test_tiktok_recommendations_do_not_extend_caption(self):
+        caption = "Special delivery: the Moon. Building a Moon Base takes a steady supply of science instruments."
+        page = caption + "\nSee U.S. election results from The Associated Press\n" + TEXT
+        r, _ = self.run_query("tiktok", "Moon", self.samples["redirects"][-1],
+                              "Special delivery: the Moon", caption, page)
+        self.assertEqual(r.items[0].text, caption)
+        self.assertEqual(r.items[0].extra["content_scope"], "extracted_text")
