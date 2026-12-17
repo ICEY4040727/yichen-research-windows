@@ -26,7 +26,7 @@ _DOMAINS = {
 }
 _SEARCH = "https://api.search.tinyfish.ai"
 _FETCH = "https://api.fetch.tinyfish.ai"
-_WWW_ALIASES = {"instagram.com", "tiktok.com", "facebook.com", "threads.com"}
+_WWW_ALIASES = {"bilibili.com", "youtube.com", "instagram.com", "tiktok.com", "facebook.com", "threads.com"}
 _GATE = re.compile(r"(?i)verify (?:that )?you are human|access denied|sign in to (?:continue|view)|"
                    r"contact your administrator with the error code|无法连接网络，请稍后再试|"
                    r"log in to (?:see|view|continue)|just a moment\W*$|请登录|登录后(?:可|查看)|访问异常|环境异常")

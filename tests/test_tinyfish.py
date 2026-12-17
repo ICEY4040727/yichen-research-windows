@@ -251,7 +251,7 @@ class TinyFishQualityTest(unittest.TestCase):
     def test_instagram_interface_text_not_caption(self):
         body = "Never miss a post from nasa\nSorry, we're having trouble playing this video.\n" + TEXT
         body += "\nMore posts from nasa\nThis is not the requested post and belongs to a recommendation."
-        self.assertEqual(tinyfish._excerpt(dict(text=body), self.samples["redirects"][0], "NASA"), TEXT)
+        self.assertEqual(tinyfish._excerpt(dict(text=body), self.samples["redirects"][2], "NASA"), TEXT)
 
     def test_tiktok_recommendations_do_not_extend_caption(self):
         caption = "Special delivery: the Moon. Building a Moon Base takes a steady supply of science instruments."
