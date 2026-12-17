@@ -205,7 +205,7 @@ def public_transport(method: str, url: str, headers: Dict[str, str], body: Optio
         raise PublicSourceError("public_read_limited", "Public source cooling down.", delay=wait)
     response = default_http_transport(method, url, headers, body, timeout, follow_redirects)
     limited = response.status == 429 or (host == "www.linkedin.com" and response.status == 999)
-    if response.status == 200 and host in {"uapis.cn", "v1.apizero.cn", "api.bilibili.com"}:
+    if response.status == 200 and host in {"uapis.cn", "api.bilibili.com"}:
         try:
             code = str(response.json().get("code"))
             limited = code == "429" or (host == "api.bilibili.com" and code in {"-412", "-352", "-509"})
@@ -473,8 +473,9 @@ def discover_platform_links(
     attempts: Optional[List[dict]] = None,
     candidates: Optional[List[Dict[str, Any]]] = None,
     disabled: bool = False,
+    tinyfish: bool = False,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    """Filter supplied links locally or query the anonymous public index once."""
+    """Filter supplied links locally or query the selected public index once."""
     from .handoff import _clean_url, bare_candidate, bare_link_supported
 
     plat = normalize_platform(platform)
@@ -485,8 +486,8 @@ def discover_platform_links(
         record(attempts, "public_index", "public_index_disabled")
         raise PublicSourceError("public_index_disabled", "Public indexes disabled for this run.")
     else:
-        role = "anonymous_index"
-        key = "anysearch_anonymous"
+        role = "tinyfish" if tinyfish else "anonymous_index"
+        key = "tinyfish" if tinyfish else "anysearch_anonymous"
         wait = mirror_pool.remaining(key)
         if wait:
             record(attempts, role, "cooldown", wait=wait)
@@ -501,7 +502,11 @@ def discover_platform_links(
             return resp
 
         try:
-            rows = _query_anonymous(scoped_query, limit=limit, transport=probe)
+            if tinyfish:
+                from .tinyfish import search_rows
+                rows = search_rows(plat, query, scoped_query, probe)
+            else:
+                rows = _query_anonymous(scoped_query, limit=limit, transport=probe)
             mirror_pool.mark_ok(key)
         except Exception as exc:
             failure = classify(exc)
@@ -539,6 +544,8 @@ def discover_platform_links(
             published_at=normalize_timestamp(row.get("published")),
             metrics=metrics, approx_metrics=approx, missing_fields=missing,
         )
+        if tinyfish:
+            item.extra.update(public_source="tinyfish", usage_restricted=True)
         if not (item.title or item.text or item.author_name):
             # A URL-only import is a pending read. No titles or text are inferred from its path.
             if candidates is None or not bare_candidate(row):
@@ -570,4 +577,4 @@ def discover_platform_links(
         return (unmatched, bool(item.extra.get("_pending_read")))
 
     matched_items = sorted(by_identity.values(), key=rank)
-    return matched_items[:limit], {"batches": 1}, {"backend": "public_discovery", "warnings": []}
+    return matched_items[:limit], {"batches": 1}, {"backend": "tinyfish" if tinyfish else "public_discovery", "warnings": []}

@@ -1,5 +1,6 @@
-# Yichen Research 0.14.0
+# Yichen Research 0.15.0
 
+- 抖音资料不再提供免费直查。保留匿名 AnySearch。自备密钥的 TinySearch 只查社媒作品，TinyFetch 另须授权，只读本次候选。禁止在商业模式、平台直连或关闭索引时使用。
 - 仅发布社媒 Skill 和内置 CLI。免费层不启动浏览器，不提供本地视频帧识别或语音转写。抖音文字稿走已授权的官方来源或经用户确认的付费补查。
 - [中文使用说明](README.zh-CN.md)和[英文说明](README.md)提供安装方法、查询示例和费用边界。
 - 免费层辅助服务、发送字段与授权方式可运行 `sources` 检查。`--tier free --platform-only` 限定平台直连，客户交付加 `--commercial` 并单独核实使用权。

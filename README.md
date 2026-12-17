@@ -76,7 +76,7 @@ Replace `yichen-research` in the examples below with `python3 -IB skills/yichen-
 
 ## Free results and optional supplements
 
-The 0.14.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.15.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -152,7 +152,7 @@ yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-lim
 yichen-research --tier free search --query 'wechat_channels:腾讯' --read-limit 2 --limit 3
 ```
 
-WeChat Channels exposes share metadata. To retrieve a Kuaishou author card, use a public short-video link with `profiles` and `--no-posts`. A Xiaohongshu detail read can require a fresh share link. Douyin may expose only a verified player title. Its public profile reader requires the full public user link or sec_uid. Treat metadata, descriptions and transcripts separately.
+WeChat Channels exposes share metadata. To retrieve a Kuaishou author card, use a public short-video link with `profiles` and `--no-posts`. A Xiaohongshu detail read can require a fresh share link. Douyin may expose only a verified player title. Free Douyin profile lookups are unavailable. Treat metadata, descriptions and transcripts separately.
 
 `matrix` separates native, limited, official and paid coverage. `doctor` inspects configuration offline. A live check tests one public operation per platform, configured official channels and paid account access, restricted to the selected tier. Douyin's check reads login status only.
 
@@ -176,7 +176,17 @@ yichen-research --tier free collection bilibili:tags/BV1GJ411x7h7 --limit 3
 yichen-research --tier free collection reddit:r/python/rules --explain
 ```
 
-Use `--free-source NAME` to test one route. A route can require multiple calls to verify an identity. Third parties may receive public identifiers, links or search terms. Article extraction via APIZero requires `--free-source apizero` and a clean public WeChat short link. Archival is disabled. Stop on a challenge or login prompt.
+Use `--free-source NAME` to test one route. A route can require multiple calls to verify an identity. Third parties may receive public identifiers, links or search terms. Stop on a challenge or login prompt.
+
+### Optional social post search with TinyFish
+
+Keep your own `TINYFISH_API_KEY` in the process environment. Enable only after the user agrees to send the platform and public keywords to TinySearch. To also share the URLs of matching posts with TinyFetch, get separate consent and add `--allow-source tinyfish-fetch --read-limit 2` to the same command.
+
+```sh
+yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --free-source tinyfish --limit 2 --explain
+```
+
+This uses only [TinySearch and TinyFetch](https://www.tinyfish.ai/free-search-fetch). Results stay within the requested social platform. A page extract can include navigation and is limited to 8,000 characters. Check it against the linked post. A blocked read leaves a search snippet. These routes do not run in commercial, platform-only or no-index mode. They cannot submit paid orders.
 
 ### What automatic recovery can return
 
@@ -205,7 +215,7 @@ yichen-research --tier free search --query 'youtube:calculus' --within profile:y
 yichen-research --tier free search --query 'reddit:machine learning' --plan
 ```
 
-- `--no-index` disables AnySearch and Wikidata. The legacy `--no-primary-index` now does the same. Platform requests and public feeds may still receive a query.
+- `--no-index` disables AnySearch, TinyFish and Wikidata. The legacy `--no-primary-index` now does the same. Platform requests and public feeds may still receive a query.
 - Use up to three `--within` targets to match locally against public posts, profiles or collections. For Channels, use `--within article:URL` to check embedded cards. For a host search, fill the plan's `input.results` and supply the `input` object to `--candidates FILE` or `--candidates -`. Use `--read-limit 0` for offline imports. See the [schema and privacy rules](skills/yichen-research/references/agent-data-spec.md#public-recovery).
 - LinkedIn defaults to jobs. For public posts and articles use `yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --read-limit 1 --explain`. Keep the same mode for plans and imports. Location filters apply to jobs only.
 - Bilibili and YouTube candidate reads check the returned video ID. A `video_description` is the public description. Use a direct post read with `--include-transcript` for available captions. X reposts that resolve to the original keep the repost in `source_post_url` and attribute metrics to the original.

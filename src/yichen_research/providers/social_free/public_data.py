@@ -63,17 +63,6 @@ def load(transport: HttpTransport, endpoint: str, params: Optional[dict] = None,
     return data
 
 
-def apizero(transport: HttpTransport, route: str, fields: dict) -> dict:
-    # Different endpoints use different business codes even for HTTP 200.
-    require(route in {"hot-search", "content-extract", "douyin-user"}, "unsupported_filter")
-    post = route == "hot-search"
-    data = load(transport, "https://v1.apizero.cn/api/" + route,
-                None if post else fields, payload=fields if post else None)
-    require(str(data.get("code")) == ("200" if post else "0")
-            and isinstance(data.get("data"), dict), "public_parse_failed")
-    return data["data"]
-
-
 def fresh(value: Any, *, hours: int = 6) -> str:
     try:
         stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))

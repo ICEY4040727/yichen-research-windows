@@ -17,10 +17,10 @@ from yichen_research.gap_merge import merge_gaps
 
 class UsePolicyTest(unittest.TestCase):
     def test_retired_routes(self):
-        self.assertFalse(set(SOURCES).intersection({"aihot","apizero-archive","xxapi"}))
+        self.assertFalse(set(SOURCES).intersection({"aihot","apizero","apizero-archive","xxapi"}))
         article = "https://mp.weixin.qq.com/s/abcdefghijklmnopqrst"
         self.assertEqual(routes("wechat", "post", article, {}, Mock(), Mock(), ""), [])
-        self.assertEqual([r.name for r in routes("wechat","post",article,{},Mock(),Mock(),"apizero")], ["apizero"])
+        self.assertNotIn("v1.apizero.cn", source_policy.SOURCES)
 
     def test_commercial_reddit_stops_before_request(self):
         wire = Mock(side_effect=RuntimeError("unexpected request"))
@@ -62,7 +62,7 @@ class UsePolicyTest(unittest.TestCase):
         roster = source_policy.catalog()["auxiliary_http"]
         hosts = {row["host"] for row in roster}
         self.assertEqual(hosts, http_utils._PUBLIC_SOURCE_HOSTS - {"www.googleapis.com", "socialbatchapi.com"})
-        self.assertEqual(len(hosts), 16)
+        self.assertEqual(len(hosts), 17)
         wire, runner = Mock(), Mock()
         provider = SocialFreeProvider(wire, runner)
 
@@ -85,7 +85,7 @@ class UsePolicyTest(unittest.TestCase):
         provider = SocialFreeProvider(wire)
         index = "https://api.anysearch.com/v1/search"
         feed = "https://api.carryfeed.com/api/threads/resolve"
-        article = "https://v1.apizero.cn/api/content-extract"
+        article = "https://api.fetch.tinyfish.ai"
 
         @source_policy.scoped
         def read(provider, url, **options):
@@ -93,13 +93,14 @@ class UsePolicyTest(unittest.TestCase):
 
         read(provider, index, allow_sources=["anysearch"])
         read(provider, feed, allow_sources=["carryfeed"])
-        read(provider, article, free_source="apizero")
+        with self.assertRaises(ValueError):
+            read(provider, article, allow_sources=["tinyfish-fetch"])
         for url in (index, feed, article):
             with self.assertRaises(PublicSourceError):
                 read(provider, url)
         with self.assertRaises(PublicSourceError):
             read(provider, index, allow_sources=["anysearch"], no_primary_index=True)
-        self.assertEqual(wire.call_count, 3)
+        self.assertEqual(wire.call_count, 2)
 
         @source_policy.scoped
         def redirect(provider):

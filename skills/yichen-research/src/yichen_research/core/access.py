@@ -116,19 +116,19 @@ _PUBLIC = {
 # can explain operational limits without any credentials or network probes.
 _SUPPLEMENT = {
     "bilibili": (
-        "详情可选 bili-basic 或 uapi。综合榜可选 uapi 或 apizero。--board precious 是精选。"
+        "详情可选 bili-basic 或 uapi。综合榜可选 uapi。--board precious 是精选。"
         "作者可用 uapi 补资料或投稿，uapi-live 查直播间资料。用 profiles bilibili:room/房间号 或 live/UID 查站内直播。"
         "合集可用 season/番剧号、season-rank/类型号、tags/BV号、related/BV号 和 favorites/公开收藏夹编号。收藏夹只取首页可用视频，作者字段属于原视频。评论加 --include-replies 可补楼中楼。"
         "显式选 bili-suggest 时返回建议列表，不能当作作品。",
         "posts bilibili:BV1GJ411x7h7 --free-source bili-basic"),
-    "weibo": ("综合热搜可选 uapi、apizero。搜人可用 wikidata 找候选，再核对主页。"
+    "weibo": ("综合热搜可选 uapi。搜人可用 wikidata 找候选，再核对主页。"
               "仅命中用户名或昵称不能证明本人身份。", "hot weibo --free-source uapi --limit 3"),
-    "wechat": ("只在用户同意向 APIZero 分享公开短链接后，使用 --free-source apizero 提取正文。拒绝带参数的链接，不提供第三方转存。", ""),
-    "zhihu": ("综合榜可选 uapi、apizero。合集支持 daily/年月日（8 位数字，取该日归档）、"
+    "wechat": ("公众号文章优先直读。遇到访问限制，保留已核实的链接并说明缺口。", ""),
+    "zhihu": ("综合榜可选 uapi。合集支持 daily/年月日（8 位数字，取该日归档）、"
               "related/问题编号（相关问题）。相关问题和热搜词入口可能返回 403，综合榜不能代替它们。"
               "普通搜索还可按干净专栏链接补读第三方正文。",
               "collection zhihu:daily/20261212 --limit 3"),
-    "douyin": ("profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。"
+    "douyin": ("免费层不支持账号资料或账号作品列表。"
                "douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。"
                "文字稿可使用已授权的官方渠道，或单独询价并确认付费转写。"
                "综合榜可选 uapi。"
@@ -151,7 +151,7 @@ _SUPPLEMENT = {
           "Nitter RSS 须加 --allow-source nitter。", "collection x:media/NASA --limit 3"),
     "tiktok": ("详情可用 ytdlp。话题搜索可指定 tikwm-topic 核对同名话题，不能推断视频命中量。",
                "search --query 'tiktok:OpenAI' --search-type topic --free-source tikwm-topic"),
-    "linkedin": ("动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，"
+    "linkedin": ("用 --free-source tinyfish 搜公开动态需授权并自备密钥。动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，"
                  "回读公开 Person 资料时须核对姓名与主页标识，处理同名时请另查本人网站或所属机构。", "search --query 'linkedin:Andrew Ng' --search-type user --free-source wikidata --limit 2"),
     "instagram": ("当关键词也可作用户名时，可在同名公开主页补查正文命中的近期帖子。该样本不代表全站搜索。"
                   "显式选 oembed 可核对嵌卡指向的贴文。仅能验证链接时，不提供正文或互动量。", ""),
@@ -254,7 +254,7 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
             "本页离线生成，只列配置条件。需要 Python 3.9 或更新版本。公开层默认无需账号或 API 密钥。"
             "使用 --tier free 限定公开来源。搜索词可能发给第三方索引，请勿输入私密内容。",
             "用 sources 查辅助来源和发送字段。--tier free --platform-only 只走平台 HTTP。客户交付加 --commercial，另核授权。加 --explain 看尝试和来源贡献。AnySearch 仅在允许 --allow-source anysearch 后接收公开检索词。"
-            "用 --no-index 停用 AnySearch 和 Wikidata。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。"
+            "用 --no-index 停用 AnySearch、TinyFish 和 Wikidata。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。"
             "只想在已知来源里匹配时可用 --within，私密资料请用本地层。",
             "公开搜索或微博、Reddit 合集可加 --plan 离线生成站点检索式。用可靠公开来源填好 input.results 后，将 input 对象交给 --candidates 文件名。"
             "导入不会重复检索。用 --read-limit 0 可关闭搜索的可选补读。仅在明确需要故障时的历史链接时启用 --cache-hours 1 到 168。",
@@ -264,8 +264,9 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
             "备用来源在免费层内使用。加 --free-source 来源名 可单独查一条路径。交叉核对时可能访问多个服务。"
             "缺少参数、来源不适用或限流时不会自动换成付费来源。外部服务可能收到公开链接、编号或搜索词。"
             "匿名服务有额度限制，源站拒绝、限额或时效检查未通过时会报告失败。不要提交私密或带授权信息的链接。",
-            "ApiZero 匿名额度较小，按各工具公开说明使用。某个域名触发限流后，同域其他操作也可能进入冷却。"
-            "用 --explain 检查 attempts 和 retry_after_seconds。公众号正文、转存、抖音作者与部分热榜可能共用该域名。",
+            "TinyFish 需用户自备 TINYFISH_API_KEY 并明确授权。--tier free search --free-source tinyfish "
+            "仅搜指定社媒平台的作品。另获准读取结果页时加 --allow-source tinyfish-fetch --read-limit 1。"
+            "仅发送本次检索中核对过的公开链接，第三方页面摘录不能当作已核实的完整正文或文字稿。",
             "搜索摘要只能作为线索。未能读到原文时，说明实际取得的是链接、标题还是摘要。",
             "可选的 yt-dlp 操作跳过下载，不从浏览器导入登录状态。",
             "用 yichen-research doctor 检查本机配置。用 yichen-research --tier free doctor --live 抽测公开层。"
@@ -306,7 +307,7 @@ def render_setup(guide: Dict[str, Any]) -> str:
     if len(rows) > 2:
         lines.extend(notes)
     else:
-        lines.append("公开示例限定免费层。加 `--explain` 查路径和限流，`--no-index` 可关闭 AnySearch 和 Wikidata。官方示例仅在已获授权且有额度时运行。")
+        lines.append("公开示例限定免费层。加 `--explain` 查路径和限流，`--no-index` 可关闭 AnySearch、TinyFish 和 Wikidata。官方示例仅在已获授权且有额度时运行。")
     shared_ads = "facebook" in rows and "instagram" in rows
     if shared_ads:
         ads = [next(op for op in rows[p]["official"] if op["operation"] == "ads")

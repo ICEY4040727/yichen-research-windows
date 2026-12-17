@@ -148,37 +148,16 @@ class ReadGuards(unittest.TestCase):
         for link in (url + "1", url + "&vid=" + vid, url.replace(".com", ".com.example.org")):
             self.rejects("public_identity_mismatch", grab, link)
 
-    def test_douyin_author_validates_full_sec_uid_and_zero(self):
-        uid = "MS4" + "a" * 32
-        ok = {"code": 0, "data": {"sec_uid": uid, "nickname": "A", "follower_count": 0}}
-        env = SocialFreeProvider(wire(ok)).fetch("profile", ["douyin:" + uid], include_posts=False)
-        self.assertEqual(env.status, "partial")
-        self.assertEqual((env.items[0].item_id, env.items[0].metrics["followers"]), (uid, 0))
-        self.rejects("public_identity_mismatch", china_sources.douyin_author, uid + "1", wire(ok))
-
     def test_wechat_text_requires_explicit_source_and_rejects_item_switch(self):
         target = "https://mp.weixin.qq.com/s/" + "A" * 22
-        article = {"url": target, "title": "Title", "content": "Example paragraph. " * 10}
         native = Mock(return_value=response("", 403))
         self.assertFalse(routes("wechat", "post", target, {}, native, Mock(), ""))
         self.assertFalse(SocialFreeProvider(native).fetch("post", [target]).items)
         self.assertEqual([c.args[1] for c in native.call_args_list], [target])
         self.assertNotIn("apizero-archive", SOURCES)
         self.rejects("unsupported_filter", routes, "wechat", "post", target, {}, native, Mock(), "apizero-archive")
-        t = wire({"code": 0, "data": article})
-        result = SocialFreeProvider(t).fetch("post", [target], free_source="apizero")
-        self.assertEqual([x.text for x in result.items], [article["content"].strip()])
-        self.assertEqual(result.items[0].extra["public_source"], "apizero")
-        self.assertIn("third_party_text", result.coverage["warnings"])
-        t.assert_called_once()
-        method, endpoint, _, body, _, follow = t.call_args.args
-        parsed = urlsplit(endpoint)
-        self.assertEqual((method, body, follow), ("GET", None, False))
-        self.assertEqual((parsed.netloc, parsed.path), ("v1.apizero.cn", "/api/content-extract"))
-        self.assertEqual(parse_qs(parsed.query), {"url": [target]})
-        for updates, code in (({"final_url": target + "X"}, "public_identity_mismatch"),
-                              ({"content": "环境异常" + "A" * 200}, "empty_result")):
-            self.rejects(code, china_sources.public_article, target, wire({"code": 0, "data": dict(article, **updates)}))
+        self.assertNotIn("apizero", SOURCES)
+        self.rejects("unsupported_filter", routes, "wechat", "post", target, {}, native, Mock(), "apizero")
 
     def test_youtube_comments_shared_budget_parent_validation_and_runner(self):
         vid = "abcdefghijk"
@@ -226,20 +205,11 @@ class ReadGuards(unittest.TestCase):
         self.rejects("unsupported_filter", chart, "xxapi", "douyin", "all", 1, retired)
         retired.assert_not_called()
 
-    def test_apizero_detects_inner_failure_and_partial_board(self):
-        data = {"platforms": {"zhihu": {"items": [
-            {"rank": 1, "url": "https://www.zhihu.com/question/42", "title": "Question"}]}},
-                "generated_at": now()}
-        t = wire({"code": "200", "data": data})
-        provider = SocialFreeProvider(t)
-        env = provider.fetch("hot", ["zhihu"], free_source="apizero", explain=True)
-        self.assertEqual((env.status, env.coverage["attempts"][0]["route"]), ("partial", "apizero"))
-        self.assertEqual(t.call_args.args[0], "POST")
-        self.assertFalse(t.call_args.args[5])
-        self.assertEqual(json.loads(t.call_args.args[3])["platform"], "zhihu")
-        for bad, code in (({"code": "404", "data": data}, "public_parse_failed"),
-                          ({"code": 200, "data": dict(data, failed_platforms=["zhihu"])}, "empty_result")):
-            self.rejects(code, chart_sources.chart, "apizero", "zhihu", "all", 1, wire(bad))
+    def test_retired_board_source_does_not_send_requests(self):
+        transport = Mock(side_effect=AssertionError)
+        for platform in ("zhihu", "weibo", "bilibili"):
+            self.rejects("unsupported_filter", chart_sources.chart, "apizero", platform, "all", 1, transport)
+        transport.assert_not_called()
 
     def test_bili_metadata_author_resolution_and_paid_video_exclusion(self):
         bv = "BV1GJ411x7h7"

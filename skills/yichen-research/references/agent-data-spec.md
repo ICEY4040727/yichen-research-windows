@@ -155,7 +155,7 @@ For client work add `--commercial`. Free reads use platform HTTP and skip Reddit
 | `embed_link`, `suggestion`, `topic_metadata`, `video_tags`, `related_videos`, `public_favorites`, `related_questions`, `episode_list`, `season_ranking` | References or scoped lists only. A card verifies a link. It conveys no evidence of ad delivery or post body. |
 | `machine_translation_zh` | Requested machine translation in a separate field. Use original text for quotations. |
 
-Use `--free-source apizero` for explicitly authorised extraction of a public WeChat short link. No third-party archival.
+`--tier free search --free-source tinyfish` sends a site-scoped public keyword query to TinySearch with an owner-provided `TINYFISH_API_KEY`. Get permission first. Without separate `--allow-source tinyfish-fetch` consent no pages are sent to TinyFetch. Fetch accepts only the current deduplicated result URLs up to `--read-limit` (0–10). `snippet` is an index lead. `extracted_text` is a third-party page excerpt of up to 8,000 characters. Check the source before quoting. A failed or ambiguous read preserves the snippet. No ads, account lookups, web agent, browser, private targets or automatic paid fallback. Both routes are disabled in commercial, platform-only and no-index modes.
 
 #### Import public search results
 

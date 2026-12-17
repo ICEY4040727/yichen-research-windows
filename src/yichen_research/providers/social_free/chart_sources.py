@@ -8,7 +8,7 @@ from urllib.parse import quote, unquote, urlsplit
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text
 from .http_utils import HttpTransport, PRIVATE_TEXT
-from .public_data import apizero, fresh, load, require, response
+from .public_data import fresh, load, require, response
 from .quality import visible_body
 
 Result = Tuple[List[NormalizedItem], Any, Dict[str, Any]]
@@ -22,7 +22,6 @@ _LINKS = {
 }
 CHART_SOURCES = {
     "uapi": set(_LINKS),
-    "apizero": {"bilibili", "zhihu", "weibo"},
 }
 SPECIAL_BOARDS = {("douyin", "music-archive"): "douyin-music",
                   ("x", "global-links"): "getdaytrends"}
@@ -33,17 +32,10 @@ def chart(source: str, platform: str, board: str, limit: int, transport: HttpTra
         require(SPECIAL_BOARDS[platform, board] == source, "unsupported_filter")
         return _music(limit, transport) if platform == "douyin" else _global_links(limit, transport)
     require(board == "all" and platform in CHART_SOURCES.get(source, set()), "unsupported_filter")
-    if source == "uapi":
-        data = load(transport, "https://uapis.cn/api/v1/misc/hotboard", {"type": platform})
-        require(data.get("type") == platform)
-        stamp = fresh(data.get("update_time"))
-        rows = data.get("list") or []
-    else:  # apizero
-        data = apizero(transport, "hot-search", {"platform": platform, "limit": min(20, limit), "timeout": 10})
-        stamp = fresh(data.get("generated_at"))
-        selected = (data.get("platforms") or {}).get(platform) or {}
-        require(platform not in (data.get("failed_platforms") or []), "empty_result")
-        rows = selected.get("items") or []
+    data = load(transport, "https://uapis.cn/api/v1/misc/hotboard", {"type": platform})
+    require(data.get("type") == platform)
+    stamp = fresh(data.get("update_time"))
+    rows = data.get("list") or []
     seen, urls = set(), set()
     items = []
     for row in rows:
@@ -55,7 +47,7 @@ def chart(source: str, platform: str, board: str, limit: int, transport: HttpTra
         link = str(row.get("url") or "")
         if link in urls or PRIVATE_TEXT.search(unquote(link)) or not re.fullmatch(_LINKS[platform], link):
             continue
-        rank = row.get("index" if source == "uapi" else "rank")
+        rank = row.get("index")
         attrs = {"public_source": source, "content_scope": "aggregated_chart", "chart_updated_at": stamp}
         if type(rank) is int and 0 < rank <= 1000:
             attrs["hot_rank"] = rank

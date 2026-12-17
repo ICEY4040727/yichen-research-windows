@@ -5,18 +5,17 @@ from datetime import datetime, timedelta
 import re
 
 from ...core.interface import NormalizedItem
-from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
+from ...core.normalize import clean_text, extract_metrics
 from .discovery import PublicSourceError
 from .enrichment import OPTIONAL_ERRORS
 from .http_utils import HttpTransport, strip_html
 from .platforms_cn import bilibili_post
-from .public_data import apizero, load, require
+from .public_data import load, require
 from .quality import visible_body
 from .recovery import Result
 
 
 _BILI = "https://uapis.cn/api/v1/social/bilibili/"
-ARTICLE = r"https://mp\.weixin\.qq\.com/s/[A-Za-z0-9_-]{16,40}"
 BILI_CREATOR = r"(?:https://space\.bilibili\.com/)?([1-9][0-9]{0,17})/?"
 BILI_VIDEO = r"(?:https://(?:www\.|m\.)?bilibili\.com/video/)?(BV[A-Za-z0-9]{10}|av[0-9]{1,15})/?"
 
@@ -74,40 +73,6 @@ def bilibili_author(target: str, transport: HttpTransport, *, include_posts: boo
             warnings.append(exc.code if isinstance(exc, PublicSourceError) else "recent_posts_unavailable")
     require(items, "empty_result")
     return items, {"count": len(items)}, {"backend": "uapi_author", "warnings": warnings}
-
-
-def douyin_author(target: str, transport: HttpTransport) -> Result:
-    match = re.fullmatch(r"(?:https://www\.douyin\.com/user/)?(MS4[A-Za-z0-9_-]{20,140})/?", target)
-    require(match, "invalid_target")
-    uid = match[1]
-    url = "https://www.douyin.com/user/" + uid
-    data = apizero(transport, "douyin-user", {"url": url})
-    require(data.get("sec_uid") == uid and visible_body(data.get("nickname")))
-    metrics, approx, missing = extract_metrics({"followers": data.get("follower_count"),
-                                                 "following": data.get("following_count"),
-                                                 "posts": data.get("aweme_count")})
-    item = NormalizedItem("social", "social_free", "douyin", "profile", url, item_id=uid, author_id=uid,
-                          title=clean_text(data["nickname"]), author_name=clean_text(data["nickname"]),
-                          author_handle=clean_text(data.get("unique_id")), text=clean_text(data.get("signature")),
-                          metrics=metrics, approx_metrics=approx, missing_fields=missing,
-                          extra={"content_scope": "profile_metadata"})
-    return [item], {}, {"backend": "apizero_douyin", "warnings": ["third_party_metadata"]}
-
-
-def public_article(target: str, transport: HttpTransport) -> Result:
-    """No signed, parameterised, preview or private URL can be relayed."""
-    require(re.fullmatch(ARTICLE, target), "invalid_target")
-    meta = apizero(transport, "content-extract", {"url": target})
-    body = meta.get("content")
-    require(meta.get("url") == target and meta.get("final_url", target) == target)
-    text = visible_body(body)
-    require(visible_body(meta.get("title")) and text and len(text) >= 40 and not any(
-        t in text[:250] for t in ("环境异常", "请完成下方验证", "该内容已被发布者删除", "访问过于频繁")), "empty_result")
-    item = NormalizedItem("social", "social_free", "wechat", "post", target,
-                          title=clean_text(meta["title"]), text=text, published_at=normalize_timestamp(meta.get("publish_time")),
-                          extra={"content_scope": "extracted_text"})
-    return [item], {}, {"backend": "apizero_text",
-                        "warnings": ["third_party_text"]}
 
 
 def zhihu_list(target: str, limit: int, transport: HttpTransport) -> Result:

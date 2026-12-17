@@ -538,6 +538,13 @@ def _run(argv: Optional[List[str]] = None) -> int:
             raise ValueError("Cannot allow AnySearch with --no-index.")
         explain = getattr(args, "explain", False)
         source = getattr(args, "free_source", "")
+        if source == "tinyfish" or "tinyfish-fetch" in sharing:
+            if (args.command != "search" or source != "tinyfish" or no_index or no_primary_index
+                    or set(sharing) - {"tinyfish-fetch"} or getattr(args, "location", "")
+                    or getattr(args, "sort", "relevance") != "relevance"
+                    or getattr(args, "search_type", "content") not in {"content", "posts"}):
+                raise ValueError("Use --tier free search --free-source tinyfish for social posts. "
+                                 "Only --allow-source tinyfish-fetch may be combined with this index.")
         if getattr(args, "inputs", None) is not None and not getattr(args, "quote_gaps", None):
             raise ValueError("--inputs requires --quote-gaps.")
         if getattr(args, "recover_batch", None) is not None and not getattr(args, "fill_gaps", None):

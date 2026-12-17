@@ -275,7 +275,14 @@ class SocialFreeProvider(ResearchProvider):
                         items = unique
                         if any(i.item_type == "search_hit" and not i.extra.get("_pending_read") for i in items):
                             warnings.append("identity_candidates_only")
-                if (search_type in {"content", "article", "posts", "jobs"} and _meta.get("backend") != "within"
+                if _meta.get("backend") == "tinyfish":
+                    if "tinyfish-fetch" in source_policy.current().allowed:
+                        from .tinyfish import enrich
+                        warnings.extend(enrich(items, max(0, min(10, int(options.get("read_limit", 2)))),
+                                               self.transport, attempts, self.discovery_pool))
+                    if any(i.extra.get("content_scope") == "snippet" for i in items):
+                        warnings.append("index_only")
+                elif (search_type in {"content", "article", "posts", "jobs"} and _meta.get("backend") != "within"
                         and (plat in native_readers or index_read or _meta.get("backend") == "reddit_feed")):
                     budget = max(0, min(10, int(options.get("read_limit", 2))))
                     if plat == "x":
@@ -286,7 +293,7 @@ class SocialFreeProvider(ResearchProvider):
                     items = [i for i in items if not i.extra.get("_pending_read")][:limit]
                     if not items:
                         raise PublicSourceError("empty_result", "No supplied URL yielded matching public evidence.")
-                if (_meta.get("backend") in {"public_discovery", "reddit_feed", "scoped_feed", "tag_posts"}
+                if (_meta.get("backend") in {"public_discovery", "tinyfish", "reddit_feed", "scoped_feed", "tag_posts"}
                         or (_meta.get("backend") == "x_nitter_search_rss" and search_type == "content")):
                     term = query_term(plat, qtext, search_type)
                     if term:
@@ -328,7 +335,7 @@ class SocialFreeProvider(ResearchProvider):
                                "exact_user_only", "query_match_unconfirmed", "feed_only", "exact_topic_only",
                                "scoped_feed_only", "cited_posts_only", "within_only", "historical_links_only",
                                "supplied_links_only", "rechecked_public_links",
-                               "original_post_only", "title_only", "third_party_text", "identity_candidates_only",
+                               "original_post_only", "title_only", "index_only", "third_party_text", "identity_candidates_only",
                                "public_feed_sample", "federated_sample", "metadata_only", "topic_only",
                                "suggestions_only"}
                          for w in warnings)
@@ -878,7 +885,7 @@ class SocialFreeProvider(ResearchProvider):
             limit=(max(limit, min(10, int(options.get("read_limit", 2))))
                    if self.candidates and any(bare_candidate(row) for row in self.candidates) else limit),
             transport=self.transport, mirror_pool=self.discovery_pool, attempts=options["_attempts"],
-            candidates=self.candidates, disabled=disabled)
+            candidates=self.candidates, disabled=disabled, tinyfish=source_policy.current().explicit == "tinyfish")
         if self.candidates is not None:
             meta.setdefault("warnings", []).append("supplied_links_only")
         return items, raw, meta
@@ -1049,6 +1056,13 @@ class SocialFreeProvider(ResearchProvider):
         mode = "user" if user else search_type
         steps = options["_attempts"]
         source = options.get("free_source") or self.free_source
+        if source == "tinyfish":
+            if mode not in {"content", "posts"} or options.get("location") or options.get("sort", "relevance") != "relevance":
+                raise PublicSourceError("unsupported_filter", "TinySearch supports social posts only.")
+            # Never use the default LinkedIn jobs interpretation for post candidates.
+            return self._discover(platform, query, search_type="posts" if platform == "linkedin" else mode,
+                                  limit=limit, options=options)
+
         def supplemental(name: str) -> Result:
             if name == "bili-suggest" and platform == "bilibili" and mode == "content":
                 return self._route(Route(name, lambda: bili_lists.suggest(query, limit, self.transport)), steps)
@@ -1236,7 +1250,7 @@ class SocialFreeProvider(ResearchProvider):
                 return self._route(Route("pullpush-id", lambda: discussion.community(
                     value, int(options.get("limit", 20)), self.transport, via_posts=True), "pullpush"), steps)
         if source or (alternatives and (alternatives[0].name in direct or
-                (platform, action) in {("youtube", "comments"), ("douyin", "profile")})):
+                (platform, action) == ("youtube", "comments"))):
             return self._route(alternatives[0], steps)
         if not alternatives:
             return self._primary_fetch(action, platform, value, options=options)

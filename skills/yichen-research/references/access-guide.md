@@ -7,11 +7,11 @@
 - 列表按每个目标实际交付量向上取整。每 20 条一档时交付 21 条算两档。单次上限按目标算，只有提供续页游标的列表能接着取。公众号留言按篇计。
 - 账号作品已含账号资料。文字稿随作品请求，现成字幕收作品价和字幕加价，音频转写收作品价、适用的媒体费和每开始一分钟的转写费。先看报价，避免另买相同作品。
 - 本页离线生成，只列配置条件。需要 Python 3.9 或更新版本。公开层默认无需账号或 API 密钥。使用 --tier free 限定公开来源。搜索词可能发给第三方索引，请勿输入私密内容。
-- 用 sources 查辅助来源和发送字段。--tier free --platform-only 只走平台 HTTP。客户交付加 --commercial，另核授权。加 --explain 看尝试和来源贡献。AnySearch 仅在允许 --allow-source anysearch 后接收公开检索词。用 --no-index 停用 AnySearch 和 Wikidata。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。只想在已知来源里匹配时可用 --within，私密资料请用本地层。
+- 用 sources 查辅助来源和发送字段。--tier free --platform-only 只走平台 HTTP。客户交付加 --commercial，另核授权。加 --explain 看尝试和来源贡献。AnySearch 仅在允许 --allow-source anysearch 后接收公开检索词。用 --no-index 停用 AnySearch、TinyFish 和 Wikidata。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。只想在已知来源里匹配时可用 --within，私密资料请用本地层。
 - 公开搜索或微博、Reddit 合集可加 --plan 离线生成站点检索式。用可靠公开来源填好 input.results 后，将 input 对象交给 --candidates 文件名。导入不会重复检索。用 --read-limit 0 可关闭搜索的可选补读。仅在明确需要故障时的历史链接时启用 --cache-hours 1 到 168。
 - X、Instagram、Facebook、Threads 的内容检索和微博、LinkedIn 的用户检索支持只填 url 的候选。有补读预算且核对成功后才保留。对同样六类检索，若已开启链接历史，可加 --recheck-cache 在检索故障时重新核对原链接。历史记录默认关闭。回读会访问公开来源，不更新历史时间。historical_link 只算线索，rechecked_public_links 只代表本次读到的样本。
 - 备用来源在免费层内使用。加 --free-source 来源名 可单独查一条路径。交叉核对时可能访问多个服务。缺少参数、来源不适用或限流时不会自动换成付费来源。外部服务可能收到公开链接、编号或搜索词。匿名服务有额度限制，源站拒绝、限额或时效检查未通过时会报告失败。不要提交私密或带授权信息的链接。
-- ApiZero 匿名额度较小，按各工具公开说明使用。某个域名触发限流后，同域其他操作也可能进入冷却。用 --explain 检查 attempts 和 retry_after_seconds。公众号正文、转存、抖音作者与部分热榜可能共用该域名。
+- TinyFish 需用户自备 TINYFISH_API_KEY 并明确授权。--tier free search --free-source tinyfish 仅搜指定社媒平台的作品。另获准读取结果页时加 --allow-source tinyfish-fetch --read-limit 1。仅发送本次检索中核对过的公开链接，第三方页面摘录不能当作已核实的完整正文或文字稿。
 - 搜索摘要只能作为线索。未能读到原文时，说明实际取得的是链接、标题还是摘要。
 - 可选的 yt-dlp 操作跳过下载，不从浏览器导入登录状态。
 - 用 yichen-research doctor 检查本机配置。用 yichen-research --tier free doctor --live 抽测公开层。每个平台只抽一项，失败、部分返回或只有索引时退出码为 2。官方联网体检用 yichen-research --tier official doctor --live，可能消耗配额。
@@ -63,7 +63,7 @@ yichen-research --tier official search --query 'instagram:technology' --search-t
 | 文字稿 | 公限 付? | 仅在该视频有可读字幕轨时返回。 |
 | 热榜 | 公 付? | 平台和榜单 |
 
-- **补充来源**　详情可选 bili-basic 或 uapi。综合榜可选 uapi 或 apizero。--board precious 是精选。作者可用 uapi 补资料或投稿，uapi-live 查直播间资料。用 profiles bilibili:room/房间号 或 live/UID 查站内直播。合集可用 season/番剧号、season-rank/类型号、tags/BV号、related/BV号 和 favorites/公开收藏夹编号。收藏夹只取首页可用视频，作者字段属于原视频。评论加 --include-replies 可补楼中楼。显式选 bili-suggest 时返回建议列表，不能当作作品。
+- **补充来源**　详情可选 bili-basic 或 uapi。综合榜可选 uapi。--board precious 是精选。作者可用 uapi 补资料或投稿，uapi-live 查直播间资料。用 profiles bilibili:room/房间号 或 live/UID 查站内直播。合集可用 season/番剧号、season-rank/类型号、tags/BV号、related/BV号 和 favorites/公开收藏夹编号。收藏夹只取首页可用视频，作者字段属于原视频。评论加 --include-replies 可补楼中楼。显式选 bili-suggest 时返回建议列表，不能当作作品。
 
 ```sh
 yichen-research --tier free hot bilibili --board popular --limit 3
@@ -88,7 +88,7 @@ yichen-research --tier free posts bilibili:BV1GJ411x7h7 --free-source bili-basic
 | 文字稿 | 公限 付? | 用完整视频链接和 yt-dlp 读取已有字幕。 |
 | 热榜 | 公 付? | 平台和榜单 |
 
-- **补充来源**　综合热搜可选 uapi、apizero。搜人可用 wikidata 找候选，再核对主页。仅命中用户名或昵称不能证明本人身份。
+- **补充来源**　综合热搜可选 uapi。搜人可用 wikidata 找候选，再核对主页。仅命中用户名或昵称不能证明本人身份。
 
 ```sh
 yichen-research --tier free hot weibo --limit 3
@@ -113,7 +113,7 @@ yichen-research --tier free hot weibo --free-source uapi --limit 3
 | 文字稿 | 付? | 视频或音频链接 |
 | 热榜 | 公限 | 公开精选文章样本，不能代表全站排名。 |
 
-- **补充来源**　只在用户同意向 APIZero 分享公开短链接后，使用 --free-source apizero 提取正文。拒绝带参数的链接，不提供第三方转存。
+- **补充来源**　公众号文章优先直读。遇到访问限制，保留已核实的链接并说明缺口。
 
 ```sh
 yichen-research --tier free search --query 'wechat:人工智能' --limit 3 --read-limit 2
@@ -137,7 +137,7 @@ yichen-research --tier free search --query 'wechat:人工智能' --limit 3 --rea
 | 文字稿 | 付? | 视频或音频链接 |
 | 热榜 | 公 付? | 平台和榜单 |
 
-- **补充来源**　综合榜可选 uapi、apizero。合集支持 daily/年月日（8 位数字，取该日归档）、related/问题编号（相关问题）。相关问题和热搜词入口可能返回 403，综合榜不能代替它们。普通搜索还可按干净专栏链接补读第三方正文。
+- **补充来源**　综合榜可选 uapi。合集支持 daily/年月日（8 位数字，取该日归档）、related/问题编号（相关问题）。相关问题和热搜词入口可能返回 403，综合榜不能代替它们。普通搜索还可按干净专栏链接补读第三方正文。
 
 ```sh
 yichen-research --tier free collection zhihu:daily --limit 3
@@ -164,15 +164,15 @@ yichen-research --tier official search --query 'zhihu:人工智能' --limit 2
 |---|---|---|
 | 搜账号 | 付? | 账号关键词 |
 | 搜作品 | 公限 付? | 公开索引按链接核实作品。 |
-| 账号资料 | 公限 付? | 用 sec_uid 或公开主页，返回可见资料。 |
-| 账号作品 | 付? | 公开主页仅提供资料及计数。 |
+| 账号资料 | 付? | 免费层不提供抖音账号资料，可单独询价。 |
+| 账号作品 | 付? | 免费层不提供抖音账号作品列表。 |
 | 合集 | 付? | 指定合集链接或编号 |
 | 作品详情 | 公限 官限 付? | 公开链接可能只有标题，官方视频文本接口仅补文字稿和标题。 |
 | 评论 | 付? | 作品链接或编号 |
 | 文字稿 | 官 付? | 可用官方授权获取视频文本，或按需付费转写。 |
 | 热榜 | 公 付? | 平台和榜单 |
 
-- **补充来源**　profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。文字稿可使用已授权的官方渠道，或单独询价并确认付费转写。综合榜可选 uapi。--board music-archive 仅为历史音乐样本，不提供当前排名。
+- **补充来源**　免费层不支持账号资料或账号作品列表。douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。文字稿可使用已授权的官方渠道，或单独询价并确认付费转写。综合榜可选 uapi。--board music-archive 仅为历史音乐样本，不提供当前排名。
 
 ```sh
 yichen-research --tier free hot douyin --board all --limit 3
@@ -400,7 +400,7 @@ yichen-research --tier free search --query 'tiktok:OpenAI' --search-type topic -
 | 文字稿 | 公限 付? | 用完整视频链接和 yt-dlp 读取已有字幕。 |
 | 热榜 | — | 平台和榜单 |
 
-- **补充来源**　动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，回读公开 Person 资料时须核对姓名与主页标识，处理同名时请另查本人网站或所属机构。
+- **补充来源**　用 --free-source tinyfish 搜公开动态需授权并自备密钥。动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，回读公开 Person 资料时须核对姓名与主页标识，处理同名时请另查本人网站或所属机构。
 
 ```sh
 yichen-research --tier free search --query 'linkedin:OpenAI' --search-type company --limit 2

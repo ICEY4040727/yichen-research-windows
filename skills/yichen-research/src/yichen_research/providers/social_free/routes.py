@@ -15,7 +15,7 @@ from .recovery import Result
 
 
 SOURCES = (
-    "apizero", "arctic-id", "bili-basic", "bili-suggest", "carryfeed",
+    "tinyfish", "arctic-id", "bili-basic", "bili-suggest", "carryfeed",
     "douyin-player", "fediverse", "fx", "fx-zh", "linkedin-embed", "oembed", "pullpush", "pullpush-id",
     "tikwm-topic", "uapi", "uapi-live", "wikidata", "ytdlp",
 )
@@ -57,8 +57,6 @@ def routes(platform: str, action: str, target: str, options: dict, transport: Ht
                 include_transcript=bool(options.get("include_transcript")))))
             if "BV" in target:
                 paths.append(Route("uapi", lambda: bilibili_post(target, source="uapi", transport=transport)))
-        elif platform == "wechat" and source == "apizero" and re.fullmatch(cn.ARTICLE, target):
-            paths.append(Route("apizero", lambda: cn.public_article(target, transport)))
         elif platform == "threads" and re.fullmatch(discussion.THREAD_LINK, target):
             paths += [Route("fediverse", lambda: discussion.federated(target, action, limit, transport)),
                       Route("carryfeed", lambda: discussion.carryfeed(target, action, limit, include, transport))]
@@ -75,9 +73,7 @@ def routes(platform: str, action: str, target: str, options: dict, transport: Ht
         if platform in {"threads", "facebook", "instagram"} and source == "oembed":
             paths.append(Route(source, lambda: references.embed_card(platform, target, transport)))
     elif action in {"profile", "collection"}:
-        if platform == "douyin" and action == "profile":
-            paths.append(Route("apizero", lambda: cn.douyin_author(target, transport)))
-        elif platform == "bilibili" and action == "profile" and target.startswith(("room/", "live/")):
+        if platform == "bilibili" and action == "profile" and target.startswith(("room/", "live/")):
             paths.append(Route("bili-room", lambda: bili_lists.room(target, transport)))
         elif platform == "bilibili" and action == "collection" and target.startswith(("season/", "season-rank/")):
             paths.append(Route("bili-series", lambda: bili_lists.series(target, limit, transport)))

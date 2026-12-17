@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 import time
 from typing import Any, Dict, List
 
@@ -131,6 +132,7 @@ def run_doctor(
     report: Dict[str, Any] = {
         "ok": True, "live": live, "tier": tier, "matrix": matrix_summary(PLATFORM_FUNCTION_MATRIX),
         "free_tier": {"ready": None, "platforms": len(ALL_SOCIAL_PLATFORMS), "yt_dlp": has_binary("yt-dlp"),
+                      "tinyfish_key_present": bool(os.environ.get("TINYFISH_API_KEY")),
                       "declared_actions": sum(len(row["free"]) for row in PLATFORM_FUNCTION_MATRIX.values()),
                       "sampled_actions": 0, "index_only": None},
         "official_keys": {"configured": sum(configured.values()), "total": len(configured),
@@ -221,6 +223,7 @@ def render_doctor_markdown(report: Dict[str, Any]) -> str:
         f"- 免费层覆盖 {ft['platforms']} 个平台，{public}。每个平台只抽测一项操作。",
         f"- 公开层声明 {ft['declared_actions']} 个操作（含预览），本次抽测 {ft['sampled_actions']} 项。"
         + (f"其中 {ft['index_only']} 项仅有索引或摘要。" if ft["index_only"] is not None else ""),
+        f"- TinyFish 密钥{'已提供' if ft.get('tinyfish_key_present') else '未提供'}。默认关闭，仅检查环境变量是否存在。",
         f"- yt-dlp {'已找到' if ft['yt_dlp'] else '未找到，部分视频检索、合集和字幕会受限'}。",
         f"- 官方通道已发现 {official['configured']}/{official['total']} 项配置。"
         "配置说明请运行 yichen-research setup 平台名 --format markdown。",

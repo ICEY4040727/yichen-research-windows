@@ -52,7 +52,9 @@ class ProductSourceTests(unittest.TestCase):
         for p in ("tiktok", "threads", "weibo", "reddit", "kuaishou", "xiaohongshu"):
             self.assertIn("collection", PLATFORM_FUNCTION_MATRIX[p]["free"])
             self.assertEqual(source_info(p, "collection")["free"], "unsupported")
-        for p in ("douyin", "kuaishou", "instagram", "facebook"):
+        self.assertNotIn("douyin", supported("profile"))
+        self.assertNotIn("douyin", supported("account_posts"))
+        for p in ("kuaishou", "instagram", "facebook"):
             self.assertIn(p, supported("profile"))
             self.assertNotIn(p, supported("account_posts"))
         self.assertEqual(supported("account_posts", "official"), {"youtube", "reddit", "instagram"})

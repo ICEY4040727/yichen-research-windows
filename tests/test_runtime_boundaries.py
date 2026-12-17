@@ -22,10 +22,10 @@ class RuntimeBoundaries(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def test_retired_and_exact_hosts(self):
-        retired = ("aihot.news", "api.vxtwitter.com", "vxtwitter.com", "nitter.mizuki.st", "nitter.net",
+        retired = ("v1.apizero.cn", "api.tinyfish.ai", "agent.tinyfish.ai", "aihot.news", "api.vxtwitter.com", "vxtwitter.com", "nitter.mizuki.st", "nitter.net",
                    "poast.org", "privacydev.net", "hn.algolia.com", "tophub.today", "v2.xxapi.cn",
                    "returnyoutubedislikeapi.com", "mie.foundation", "other.mie.foundation")
-        exact = ("api.fxtwitter.com", "nitter.mie.foundation", "arctic-shift.photon-reddit.com",
+        exact = ("api.search.tinyfish.ai", "api.fetch.tinyfish.ai", "api.fxtwitter.com", "nitter.mie.foundation", "arctic-shift.photon-reddit.com",
                  "www.tikwm.com", "newsnow.busiyi.world", "trends24.in", "qnmlgb.tech", "mastodon.social")
         for host in retired + tuple("other." + host for host in exact):
             with self.subTest(host=host), self.assertRaises(ValueError):

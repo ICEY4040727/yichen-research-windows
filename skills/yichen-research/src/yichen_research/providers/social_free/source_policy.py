@@ -11,7 +11,8 @@ SOURCES = {
     "api.anysearch.com": ("anysearch", "site, keyword", "opt_in", "no API resale"),
     "nitter.mie.foundation": ("nitter", "keyword", "opt_in", "review"),
     "api.carryfeed.com": ("carryfeed", "Threads author URL", "opt_in", "review"),
-    "v1.apizero.cn": ("apizero", "author URL, chart, explicit article URL", "article_explicit", "review"),
+    "api.search.tinyfish.ai": ("tinyfish", "social site and public search terms", "explicit", "BYOK, review"),
+    "api.fetch.tinyfish.ai": ("tinyfish-fetch", "verified search result URLs", "opt_in", "BYOK, review"),
     "uapis.cn": ("uapi", "video, account or chart ID", "fallback", "credit source, no API resale"),
     "arctic-shift.photon-reddit.com": ("arctic", "query, post, account or community", "automatic", "noncommercial"),
     "api.pullpush.io": ("pullpush", "post, account or community", "fallback", "noncommercial"),
@@ -63,8 +64,8 @@ def check_hop(url, previous=None):
         return
     name = entry[0]
     blocked = (active.strict or (name in OPT_IN and name not in active.allowed)
-               or (active.no_index and name in {"anysearch", "wikidata"})
-               or (name == "apizero" and parts.path.rstrip("/") == "/api/content-extract" and active.explicit != name)
+               or (active.no_index and name in {"anysearch", "wikidata", "tinyfish", "tinyfish-fetch"})
+               or (name in {"tinyfish", "tinyfish-fetch"} and active.explicit != "tinyfish")
                or (name == "getdaytrends" and active.board != "global-links"))
     if blocked:
         active.blocked.add(name)
@@ -125,7 +126,7 @@ class ReadScope:
             source = None
             for token, label in (("arctic", "arctic"), ("reddit_feed", "redlib"),
                                  ("pullpush", "pullpush"), ("redlib", "redlib"), ("carryfeed", "carryfeed"),
-                                 ("apizero", "apizero"), ("uapi", "uapi"),
+                                 ("uapi", "uapi"),
                                  ("fxtwitter", "fx"), ("nitter", "nitter"), ("tikwm", "tikwm"),
                                  ("federated", "fediverse"), ("ytdlp", "ytdlp"), ("curated_articles", "wechat-curated"),
                                  ("newsnow", "newsnow"), ("trends24", "trends24")):
@@ -165,6 +166,12 @@ def scoped(fn):
                     return ResearchEnvelope(self.provider_id, self.domain, action, "failed",
                                             billing={"charged_credits": 0, "charged_usd": 0.0},
                                             errors=[{"code": "unsupported_filter", "message": "Unknown free source."}])
+            if scope.explicit == "tinyfish" and (fn.__name__ != "search" or scope.strict or scope.no_index
+                    or self.candidates is not None or self.within or options.get("within")
+                    or self.cache_hours or options.get("cache_hours")):
+                raise ValueError("TinyFish requires a separate free social search with public indexes enabled.")
+            if "tinyfish-fetch" in scope.allowed and scope.explicit != "tinyfish":
+                raise ValueError("TinyFetch only reads results of a TinySearch request.")
             if scope.strict and scope.explicit == "ytdlp":
                 raise ValueError("External tools conflict with platform-only or commercial mode.")
             result = fn(self, *args, **options)

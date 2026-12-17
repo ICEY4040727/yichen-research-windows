@@ -41,7 +41,7 @@ class FreeSemanticsTests(unittest.TestCase):
         # The optional keyless extractor is now a second, explicitly limited route.
         self.assertIn("comments", PLATFORM_FUNCTION_MATRIX["youtube"]["limited"])
         self.assertIn("comments", PLATFORM_FUNCTION_MATRIX["youtube"]["official"])
-        self.assertIn("profile", PLATFORM_FUNCTION_MATRIX["douyin"]["limited"])
+        self.assertNotIn("profile", PLATFORM_FUNCTION_MATRIX["douyin"]["free"])
         for platform, action in (("youtube","hot"), ("reddit","hot")):
             self.assertIn(action, PLATFORM_FUNCTION_MATRIX[platform]["official"])
             self.assertNotIn(action, PLATFORM_FUNCTION_MATRIX[platform]["free"])

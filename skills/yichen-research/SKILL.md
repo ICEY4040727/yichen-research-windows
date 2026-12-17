@@ -106,7 +106,9 @@ For a Kuaishou author, pass a public short-video link to `profiles` with `--no-p
 
 - 公开来源声明的可用范围按九类需求逐格查询，受限路径单列。用 `setup 平台名 --format markdown` 查接入条件和具体来源。矩阵和抽查均不能证明全部路由可用。
 - 默认在同一操作和目标下补查。排障可用 `--tier free --free-source 来源名 --explain` 指定一条路径。检查实际数据、`extra.public_source`、`content_scope` 和 `match_fields`。不要把标题、嵌卡、搜索建议、抽样回复或归档扩写成全文、全站结果、全部评论或实时排名。
-- 第三方可收到公开链接、标识或查询词。不要提交私密内容、会话或授权参数。向 APIZero 提交公众号文章短链接提取正文前须获同意，使用 `--free-source apizero`。
+- 第三方可收到公开链接、标识或查询词。不要提交私密内容、会话或授权参数。公众号文章优先直读，免费层不提供抖音账号资料。
+- 只有用户同意向 TinySearch 发送平台和公开关键词、并已用环境变量 `TINYFISH_API_KEY` 配置自己的密钥时，才用 `--tier free search --query 'linkedin:OpenAI' --search-type posts --free-source tinyfish` 搜索社媒作品。仅搜索不读页面。不要向用户索取明文密钥。
+- 用户另行同意向 TinyFetch 分享本次作品链接后，在同一命令加 `--allow-source tinyfish-fetch --read-limit 2`。摘要为线索，`extracted_text` 是最多 8,000 字符的第三方页面摘录，可能含页面其他内容，须核对原帖。不得作为完整正文或文字稿。禁止自动重试为付费或转发给其他服务。
 - 未读到原文时只报告实际取得的链接、标题或摘要。查指定视频时只核对原作品。X 同名账号的媒体帖只代表该账号。LinkedIn 同名主页还要用本人网站或单位资料核实身份。
 - 先运行 `yichen-research sources` 查看免费层会联系的辅助服务、发送字段和用途限制。默认仍可能向辅助服务发送公开标识、关键词或链接。只允许平台直连时使用 `--tier free --platform-only`，这也会停用外部命令。通用索引、X 的 Nitter 搜索、Threads 的 Carryfeed 作者查询分别需要 `--allow-source anysearch`、`--allow-source nitter` 和 `--allow-source carryfeed`，逐项取得同意再启用。
 - 做客户交付时加 `--commercial`。免费查询会限制为平台直连并跳过 Reddit，合并、聚合和评论分析会拒绝带限制的证据。不能靠这个开关取得授权，仍须核实平台、内容及客户用途。`--explain` 的 `source_contribution` 统计交付行数、独立条目和受限行，`source_chain` 只记录尝试过的辅助服务。
@@ -120,7 +122,7 @@ For a Kuaishou author, pass a public short-video link to `profiles` with `--no-p
 1. 对已知公开链接优先直读。搜索和合集用 `--tier free --explain`。按 `attempts` 区分主来源失败、冷却跳过、局部返回、网页摘要和正文。遇到登录、验证码、地区或用途限制时停用受限路径。保留原词、账号、版块、地点和榜单，不换题补数。
 2. CLI 按操作尝试站内公开数据、RSS、网页索引或限定范围的替代来源。仅获同意并使用 `--allow-source anysearch` 后将公开检索词发给免密钥的 AnySearch，不传账号密钥。可用 `--within profile:平台:账号`、`--within post:网址` 或 `--within collection:平台:合集` 在最多三处来源内匹配。视频号可用 `--within article:公众号文章网址`，卡片只算线索。
 3. 仍有缺口、整组待核或用户需要原文时，用 `--plan` 生成站点检索式。允许外查且宿主有独立免费搜索工具时，按 `site_query` 补查一次。把可信公开结果填入 `input.results`，只传 `input` 给同参数的 `--candidates -`。可导入已获准的公开导出。不要重试冷却中的服务，不要调用可能扣费的密钥或自动开通账号。
-4. `--no-index` 关闭 AnySearch 和 Wikidata。用户禁止外部索引时也不要用宿主搜索。平台和公开 RSS 仍会联网。仅在用户接受本地保留公开链接时使用 `--cache-hours`。X、Instagram、Facebook、Threads 内容与微博、LinkedIn 用户检索可导入只有 `url` 的候选，补读验证后才保留。对上述查询，显式加 `--recheck-cache` 可在故障时重新读取同一查询的历史链接。`historical_link` 只算线索。`rechecked_public_links` 是本次已核实的样本，`cached_at` 仍指原链接的保存时间。候选、受限样本、历史链接和 `leads` 分列。
+4. `--no-index` 关闭 AnySearch、TinyFish 和 Wikidata。用户禁止外部索引时也不要用宿主搜索。平台和公开 RSS 仍会联网。仅在用户接受本地保留公开链接时使用 `--cache-hours`。X、Instagram、Facebook、Threads 内容与微博、LinkedIn 用户检索可导入只有 `url` 的候选，补读验证后才保留。对上述查询，显式加 `--recheck-cache` 可在故障时重新读取同一查询的历史链接。`historical_link` 只算线索。`rechecked_public_links` 是本次已核实的样本，`cached_at` 仍指原链接的保存时间。候选、受限样本、历史链接和 `leads` 分列。
 5. LinkedIn 默认查职位，公开动态与文章用 `--search-type posts`，生成计划和导入时维持同一种类型。B 站和 YouTube 的 `video_description` 只算简介。X 转发补读到原帖时，按原帖归属互动指标并保留转发链接。
 
 ```sh

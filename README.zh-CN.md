@@ -75,7 +75,7 @@ python3 -IB skills/yichen-research/scripts/run.py --version
 
 ## 免费结果与按需补查
 
-0.14.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.15.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -153,7 +153,7 @@ yichen-research --tier free search --query 'xiaohongshu:旅行攻略' --read-lim
 yichen-research --tier free search --query 'wechat_channels:腾讯' --read-limit 2 --limit 3
 ```
 
-视频号 `share_metadata` 是分享资料。快手可在 `profiles` 后使用公开短视频链接并加 `--no-posts` 读取该作品的作者卡片。遇到小红书 `fresh_share_required` 时需新的公开分享链接。抖音分享页不可用时，播放器可能只返回标题。公开作者资料需要完整主页网址或 sec_uid。热度与播放量、反应与点赞、主页总量与单篇指标分别统计。
+视频号 `share_metadata` 是分享资料。快手可在 `profiles` 后使用公开短视频链接并加 `--no-posts` 读取该作品的作者卡片。遇到小红书 `fresh_share_required` 时需新的公开分享链接。抖音分享页不可用时，播放器可能只返回标题。免费层暂不提供抖音账号资料。热度与播放量、反应与点赞、主页总量与单篇指标分别统计。
 
 `matrix` 区分公开原生、公开受限、官方授权和付费操作。`doctor` 默认只看配置，`doctor --live` 逐平台抽查一项，并按配置读取官方接口和付费账户。抖音只核实登录状态，需另用有权访问的视频验证文案。免费样本通过仅代表本次操作成功。
 
@@ -178,8 +178,17 @@ yichen-research --tier free collection reddit:r/python/rules --explain
 ```
 
 - `--free-source 来源名` 指定一条路径，便于确认究竟是哪条路径在工作。核对作者、评论或视频时可能访问多个服务。第三方可能收到公开链接、编号或关键词。
-- 仅在用户允许向 APIZero 提交干净的公众号文章短链接后使用 `--free-source apizero` 提取正文。已停用第三方归档。
 - `extra.public_source` 说明补充来源。`title` 只有标题，`embed_link` 只验证嵌卡指向，`archive_only` 是历史样本提示。关键词核实要按条查看 `query_match` 与 `match_fields`。
+
+### 可选的 TinyFish 社媒作品搜索
+
+由用户通过环境变量 `TINYFISH_API_KEY` 提供自己的密钥。获准把平台和公开关键词交给 TinySearch 后可执行下方命令。若另获准向 TinyFetch 发送本次结果的作品链接，在同一条命令末尾加 `--allow-source tinyfish-fetch --read-limit 2`。
+
+```sh
+yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --free-source tinyfish --limit 2 --explain
+```
+
+只调用 [TinySearch 和 TinyFetch](https://www.tinyfish.ai/free-search-fetch)。页面摘录最多 8,000 字符，可能混入页面其他内容，应核对原帖。读取失败时仅保留摘要。商业模式、平台直连、禁用索引时均不可用。缺密钥、失败或超额不会转为付费下单。
 
 ### 哪些内容会自动补读
 
@@ -213,7 +222,7 @@ yichen-research --tier free search --query 'weibo:央视新闻' --search-type us
 printf '%s\n' '{"platform":"weibo","mode":"user","query":"央视新闻","results":[{"url":"https://weibo.com/cctvxinwen","title":"央视新闻"}]}' | yichen-research --tier free search --query 'weibo:央视新闻' --search-type user --candidates - --read-limit 0
 ```
 
-- `--no-index` 关闭 AnySearch 和 Wikidata。旧参数 `--no-primary-index` 现在执行相同限制。平台和公开 RSS 仍可能接收关键词。需要限定检索词只在本地匹配时，提供一至三个 `--within` 目标。支持 `post:`、`profile:`、`collection:`。视频号用 `article:` 加公开文章链接。
+- `--no-index` 关闭 AnySearch、TinyFish 和 Wikidata。旧参数 `--no-primary-index` 现在执行相同限制。平台和公开 RSS 仍可能接收关键词。需要限定检索词只在本地匹配时，提供一至三个 `--within` 目标。支持 `post:`、`profile:`、`collection:`。视频号用 `article:` 加公开文章链接。
 - LinkedIn 默认检索职位。查公开动态和文章用 `yichen-research --tier free search --query 'linkedin:OpenAI' --search-type posts --read-limit 1 --explain`。生成检索计划和导入候选时都要保留 `--search-type posts`。只有职位能限定工作地点。
 - B 站和 YouTube 从候选链接补读视频简介时校验视频编号。结果中的 `video_description` 是简介。需要字幕时直接查作品并加 `--include-transcript`。X 的转发若只读到原帖，互动指标归原帖，另保留 `source_post_url`。
 - `--plan` 离线生成检索式。可把独立工具查到的公开网址、标题和摘要填进 `input.results`。仅传 `input` 对象，用 `--candidates 文件名` 或 `--candidates -` 导入，保持平台、模式和关键词一致。上例只在本地筛选。把补读上限改为 1 即可尝试核对主页。工具不会自动调用需要密钥的导出服务。

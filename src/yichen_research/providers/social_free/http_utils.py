@@ -41,7 +41,7 @@ _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 # Supplemental services are exact-host only. They must not broaden the
 # general-purpose redirect or media allowlist to other subdomains.
 _PUBLIC_SOURCE_HOSTS = {
-    "redlib.hbubli.cc", "api.anysearch.com", "uapis.cn", "v1.apizero.cn", "api.carryfeed.com",
+    "redlib.hbubli.cc", "api.anysearch.com", "uapis.cn", "api.search.tinyfish.ai", "api.fetch.tinyfish.ai", "api.carryfeed.com",
     "api.pullpush.io", "www.wikidata.org", "getdaytrends.com", "arctic-shift.photon-reddit.com",
     "api.fxtwitter.com", "trends24.in", "nitter.mie.foundation", "www.tikwm.com", "mastodon.social",
     "newsnow.busiyi.world", "qnmlgb.tech", "www.googleapis.com", "socialbatchapi.com",

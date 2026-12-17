@@ -359,38 +359,14 @@ class SearchPriorityTests(unittest.TestCase):
 
 
 class PublicAuthorRecovery(unittest.TestCase):
-    key = "MS4" + "A" * 38
-    url = "https://www.douyin.com/user/" + key
-
-    def probe(self):
-        cli = Mock(side_effect=AssertionError)
-        api = Mock(return_value=HttpResponse(429, "", {"Retry-After": "966"}, b""))
-        return SocialFreeProvider(api, cmd_runner=cli), cli, api
-
-    def test_limit_stops_without_repeating_third_party(self):
-        p, cli, api = self.probe()
-        r = p.fetch("profile", [self.url], include_posts=False, explain=True)
-        self.assertFalse(r.items)
-        self.assertIn("public_read_limited", r.coverage["warnings"])
-        self.assertGreaterEqual(p.discovery_pool.remaining("apizero"), 965)
+    def test_retired_douyin_profile_never_contacts_a_third_party(self):
+        api, cli = Mock(side_effect=AssertionError), Mock(side_effect=AssertionError)
+        p = SocialFreeProvider(api, cmd_runner=cli)
+        url = "https://www.douyin.com/user/MS4" + "A" * 38
+        for target in (url, url + "?token=secret", url + "#part", "douyin:bad_user"):
+            self.assertFalse(p.fetch("profile", [target], include_posts=False).items)
         cli.assert_not_called()
-        again = p.fetch("profile", [self.url], include_posts=False, explain=True)
-        self.assertFalse(again.items)
-        self.assertEqual([a["outcome"] for a in again.coverage["attempts"]], ["cooldown"])
-        api.assert_called_once()
-        cli.assert_not_called()
-
-    def test_restricted_target_and_mismatch_do_not_get_sent_to_browser(self):
-        for url in (self.url + "?token=secret", self.url + "#part", "douyin:bad_user"):
-            p, cli, api = self.probe()
-            self.assertFalse(p.fetch("profile", [url]).items)
-            cli.assert_not_called()
-            api.assert_not_called()
-        p, cli, api = self.probe()
-        with patch("yichen_research.providers.social_free.china_sources.douyin_author",
-                   side_effect=d.PublicSourceError("public_identity_mismatch", "Wrong profile")):
-            self.assertFalse(p.fetch("profile", [self.url]).items)
-            cli.assert_not_called()
+        api.assert_not_called()
 
 
 class SavedEvidence(unittest.TestCase):
