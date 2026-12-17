@@ -177,6 +177,14 @@ def annotate_steps(result):
 
 
 def execute(client, args):
+    result = _execute(client, args)
+    if getattr(args, "commercial", False):
+        from .core.provenance import enforce, nested_limits
+        enforce(nested_limits(result), True)
+    return result
+
+
+def _execute(client, args):
     if args.command == "plan-status":
         if not re.fullmatch(r"plan_[A-Za-z0-9_-]+", args.run_id):
             raise ValueError("Invalid plan run ID.")

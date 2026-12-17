@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from http.client import HTTPException
+
 import re
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
@@ -14,6 +16,7 @@ from ...core.interface import (
     speech_digest,
 )
 from ...core.normalize import compute_hygiene_stats
+from ...core.provenance import restrictions
 from .catalog import (
     ALL_SOCIAL_PLATFORMS,
     PLATFORM_TIER_COVERAGE,
@@ -26,12 +29,12 @@ from .discovery import (
     is_deep_platform_content_url, label_query_match, linkedin_name_hint, public_transport, query_term, record,
 )
 from .enrichment import OPTIONAL_ERRORS, native_caption
-from .http_utils import PRIVATE_TEXT
+from .http_utils import PRIVATE_TEXT, PublicTransportError
 from .quality import linkedin_profile_url
 from .recovery import Result, reddit_feed, reddit_user_feed, scoped_posts, subreddit_query, tiktok_tag_posts
 from .hot import HOT_SUPPORTED_PLATFORMS, fetch_hot
 from .routes import Route, archive_author, routes
-from . import monid, bili_lists, discussion, meta_posts, references, x_sources
+from . import source_policy, monid, bili_lists, discussion, meta_posts, references, x_sources
 from .http_utils import CmdRunner, HttpTransport, default_cmd_runner, default_http_transport, redact_secrets
 from .platforms_cn import (
     bilibili_collection,
@@ -92,6 +95,12 @@ _FX_STOP = frozenset({"public_read_limited", "public_search_limited", "public_ac
                       "public_login_required", "public_identity_mismatch", "cooldown", "browser_gate"})
 
 
+def _failure_code(exc, fallback):
+    if isinstance(exc, (PublicSourceError, OSError, HTTPException, PublicTransportError)):
+        return classify(exc).code
+    return fallback
+
+
 class SocialFreeProvider(ResearchProvider):
     """Tier-1 zero-login, zero-key free provider for 16 closed social platforms."""
 
@@ -104,21 +113,42 @@ class SocialFreeProvider(ResearchProvider):
         transport: HttpTransport = default_http_transport,
         cmd_runner: CmdRunner = default_cmd_runner,
     ) -> None:
-        self.transport = public_transport if transport is default_http_transport else transport
-        self.cmd_runner = cmd_runner
+        self.transport = transport
+        self._runner = cmd_runner
+        self.allow_sources = ()
+        self.platform_only = False
+        self.commercial = False
         self.discovery_pool = GLOBAL_MIRROR_POOL if transport is default_http_transport else MirrorHealthPool()
         self.gap_review = None  # opt-in, per CLI invocation, never a network callback
         self.no_index = False
-        self.no_primary_index = False  # Legacy option, kept as a no-op.
+        self.no_primary_index = False
         self.explain = False
         self.free_source = ""
         self.allow_monid = False
-        self.allow_aihot = False
         self.browser_read = False
         self.cache_hours = 0
         self.recheck_cache = False
         self.candidates: Optional[List[dict]] = None
         self.within: List[str] = []
+
+    @property
+    def cmd_runner(self):
+        return source_policy.runner(self._runner)
+
+    @cmd_runner.setter
+    def cmd_runner(self, value):
+        self._runner = value
+
+    @property
+    def transport(self):
+        wire = self._transport
+        if wire is public_transport or source_policy.current() is None:
+            return wire
+        return source_policy.guarded(wire)
+
+    @transport.setter
+    def transport(self, value):
+        self._transport = public_transport if value is default_http_transport else value
 
     def capabilities(self, refresh: bool = False) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -153,6 +183,7 @@ class SocialFreeProvider(ResearchProvider):
         act = _canonical_action(action)
         return act in cov.tier1_native or act in cov.tier1_limited
 
+    @source_policy.scoped
     def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
         options["_monid"] = {}
         default_platform = normalize_platform(options.get("platform"))
@@ -177,16 +208,11 @@ class SocialFreeProvider(ResearchProvider):
             else:
                 plat, qtext = parse_target_with_platform(str(raw_q), default_platform=default_platform)
 
-            source = options.get("free_source") or self.free_source
-            enabled = options.get("allow_aihot", self.allow_aihot)
-            if source == "aihot" or enabled:
-                if (plat != "x" or search_type != "content" or len(queries) != 1 or not references.aihot_query(qtext)
-                        or enabled and source or self.no_index or options.get("no_index") or self.candidates is not None
-                        or self.within or options.get("within") or self.browser_read or options.get("browser_read")
-                        or self.cache_hours or options.get("cache_hours") or not 1 <= int(options.get("read_limit", 2)) <= 10):
-                    errors.append({"platform": plat, "code": "unsupported_filter",
-                                   "message": "AIHOT accepts a single free, public X keyword query."})
-                    continue
+            if not source_policy.current().begin(plat):
+                errors.append({"platform": plat, "code": "source_restricted",
+                               "message": "Commercial mode excludes free Reddit results."})
+                continue
+            _meta = {}
             if PRIVATE_TEXT.search(urllib.parse.unquote(qtext)):
                 errors.append({"platform": plat, "code": "invalid_query",
                                "message": "Remove sensitive parameters before public search."})
@@ -242,13 +268,14 @@ class SocialFreeProvider(ResearchProvider):
                     warnings.extend(self._read_profiles(plat, qtext, items, budget, attempts))
                     if plat == "weibo":
                         # Several indexed domains and /u/<uid> can resolve to one person.
-                        seen = set()
+                        seen = {}
                         unique = []
                         for item in items:
                             if item.item_type == "profile":
                                 if item.item_id in seen:
+                                    seen[item.item_id].extra.update(restrictions(item.extra))
                                     continue
-                                seen.add(item.item_id)
+                                seen[item.item_id] = item
                             unique.append(item)
                         items = unique
                         if any(i.item_type == "search_hit" and not i.extra.get("_pending_read") for i in items):
@@ -260,18 +287,6 @@ class SocialFreeProvider(ResearchProvider):
                         budget = min(budget, self._x_remaining(options))
                     options["_bare_term"] = query_term(plat, qtext, search_type)
                     warnings.extend(self._read_public_bodies(plat, items, budget, attempts, options))
-                    if (plat == "x" and enabled and _meta.get("backend") == "public_discovery"
-                            and not any(step["route"] == "aihot" for step in attempts)
-                            and not any(i.extra.get("content_scope") == "body" and x_sources.literal_body(i, qtext)
-                                        for i in items)):
-                        # Discovery titles can match while the originals do not.
-                        try:
-                            extra, _, detail = self._aihot(qtext, limit, options)
-                            if extra:
-                                items = extra
-                                warnings.extend(detail["warnings"])
-                        except PublicSourceError as exc:
-                            warnings.append(exc.code)
                 if self.candidates is not None:
                     items = [i for i in items if not i.extra.get("_pending_read")][:limit]
                     if not items:
@@ -294,7 +309,7 @@ class SocialFreeProvider(ResearchProvider):
                     {
                         "platform": plat,
                         "query": qtext,
-                        "code": exc.code if isinstance(exc, PublicSourceError) else "search_unavailable",
+                        "code": _failure_code(exc, "search_unavailable"),
                         "message": redact_secrets(exc),
                     }
                 )
@@ -303,6 +318,7 @@ class SocialFreeProvider(ResearchProvider):
                 if self.allow_monid:
                     monid.supplement(self.cmd_runner, plat, qtext, limit, options,
                                      all_items, errors, warnings, first_item, first_error)
+                source_policy.current().finish(all_items[first_item:], _meta, errors[first_error:], warnings)
                 self.record_input(plat, qtext, all_items[first_item:], warnings[first_warning:])
                 if self.gap_review is not None:
                     self.gap_review.observe(plat, qtext, all_items[first_item:], errors[first_error:],
@@ -403,6 +419,7 @@ class SocialFreeProvider(ResearchProvider):
                 label_query_match(profile, term)
                 if mapped:
                     profile.extra["public_source"] = "wikidata"
+                profile.extra.update(restrictions(hit.extra))
                 items[i] = profile
             except PublicSourceError as exc:
                 warnings.append("profile_unavailable")
@@ -481,6 +498,7 @@ class SocialFreeProvider(ResearchProvider):
                     rows, _, _ = self._try_source(key, route, lambda: meta_posts.supplied_post(
                         plat, url, opts.get("_bare_term", ""), self.transport), attempts)
                     if rows:
+                        rows[0].extra.update(restrictions(hit.extra))
                         items[idx] = rows[0]
                     continue
                 if plat == "x":
@@ -497,7 +515,9 @@ class SocialFreeProvider(ResearchProvider):
                         and body[0].title and body[0].item_id and (not hit.item_id or hit.item_id == body[0].item_id)):
                     hit.title, hit.text, hit.item_id = body[0].title, None, body[0].item_id
                     hit.author_name, hit.author_handle, hit.author_id = body[0].author_name, body[0].author_handle, body[0].author_id
+                    flags = restrictions(hit.extra)
                     hit.extra.update(body[0].extra)
+                    hit.extra.update(flags)
                     hit.published_at = body[0].published_at
                     hit.metrics.update({k: v for k, v in body[0].metrics.items() if v is not None})
                     hit.approx_metrics.update(body[0].approx_metrics)
@@ -530,6 +550,7 @@ class SocialFreeProvider(ResearchProvider):
                 hit.item_id = item.item_id or hit.item_id
                 # A successful body read replaces discovery text. Index-only claims
                 # must not make an unrelated page appear to contain the query.
+                hit.extra.update(restrictions(item.extra))
                 hit.author_handle = item.author_handle
                 hit.author_id = item.author_id
                 if item.extra.get("public_source"):
@@ -563,6 +584,7 @@ class SocialFreeProvider(ResearchProvider):
                 warnings.append("body_unavailable")
         return warnings
 
+    @source_policy.scoped
     def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
         options["_monid"] = {}
         act = _canonical_action(action)
@@ -577,6 +599,10 @@ class SocialFreeProvider(ResearchProvider):
                 board=str(options.get("board", "all")),
                 region=str(options.get("region", "US")),
                 transport=self.transport, attempts=steps, free_source=options.get("free_source") or self.free_source,
+            )
+            source_policy.current().finish(
+                result.items, {"backend": result.coverage.pop("_source_backend", "")},
+                result.errors, result.coverage.setdefault("warnings", []),
             )
             if self.explain or options.get("explain"):
                 if not steps:
@@ -598,6 +624,11 @@ class SocialFreeProvider(ResearchProvider):
             first_item, first_error, first_warning = len(all_items), len(errors), len(warnings)
             options.update(_attempts=attempts)
             plat, val = parse_target_with_platform(target, default_platform=default_platform)
+            if not source_policy.current().begin(plat):
+                errors.append({"platform": plat, "code": "source_restricted",
+                               "message": "Commercial mode excludes free Reddit results."})
+                continue
+            meta = {}
             if not plat:
                 errors.append({"target": target, "code": "invalid_target", "message": "Unsupported or mismatched platform target."})
                 continue
@@ -687,11 +718,12 @@ class SocialFreeProvider(ResearchProvider):
                 all_items.extend(items)
                 raw_blobs.append(raw)
             except Exception as exc:
-                code = exc.code if isinstance(exc, PublicSourceError) else "fetch_failed"
+                code = _failure_code(exc, "fetch_failed")
                 if not attempts:
                     record(attempts, "direct", code, wait=getattr(exc, "delay", None) or 0)
                 errors.append({"platform": plat, "target": target, "code": code, "message": redact_secrets(exc)})
             finally:
+                source_policy.current().finish(all_items[first_item:], meta, errors[first_error:], warnings)
                 self.record_input(plat, val, all_items[first_item:], warnings[first_warning:])
                 if self.gap_review is not None:
                     self.gap_review.observe(plat, val, all_items[first_item:], errors[first_error:],
@@ -762,27 +794,7 @@ class SocialFreeProvider(ResearchProvider):
                 primary = None
             if any(it.extra.get("query_match") != "unverified" for it in result[0]):
                 return result
-        if self.candidates is None and not (self.no_index or options.get("no_index")):
-            # Only verified platform bodies can be returned from a cited URL.
-            reads = min(10, int(options.get("read_limit", 0)))
-            if (platform == "threads" and mode == "content" and reads > 0
-                    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{1,63}", query)):
-                found = self._cited_threads(query, limit, reads, options["_attempts"])
-                if found:
-                    notes = ["cited_posts_only"] + ([primary.code] if primary else [])
-                    return found, {}, {"backend": "scoped_feed", "warnings": notes}
-            if platform == "x" and mode == "content" and options.get("allow_aihot", self.allow_aihot):
-                try:
-                    fallback = self._aihot(query, limit, options)
-                    if fallback[0]:
-                        if primary:
-                            fallback[2]["warnings"].append(primary.code)
-                        return fallback
-                except PublicSourceError as exc:
-                    if result[0]:
-                        result[2].setdefault("warnings", []).append(exc.code)
-                    else:
-                        primary = exc
+        if self.candidates is None and not (source_policy.current().no_index):
             if (platform in {"linkedin", "weibo"} and mode == "user"
                     and re.fullmatch(r"[\w .'-]{2,90}", query)):
                 try:
@@ -879,11 +891,12 @@ class SocialFreeProvider(ResearchProvider):
 
     def _discover(self, platform: str, query: str, *, search_type: str, limit: int,
                   options: dict) -> Result:
-        disabled = self.no_index or options.get("no_index", False)
+        from .handoff import bare_candidate
+        disabled = source_policy.current().no_index
         items, raw, meta = discover_platform_links(
             platform, query, search_type=search_type,
             limit=(max(limit, min(10, int(options.get("read_limit", 2))))
-                   if self.candidates and any(set(row) == {"url"} for row in self.candidates) else limit),
+                   if self.candidates and any(bare_candidate(row) for row in self.candidates) else limit),
             transport=self.transport, mirror_pool=self.discovery_pool, attempts=options["_attempts"],
             candidates=self.candidates, disabled=disabled)
         if self.candidates is not None:
@@ -1043,62 +1056,12 @@ class SocialFreeProvider(ResearchProvider):
         return hits, {"sources": len(validated)}, {"backend": "within", "warnings": warnings + failures}
 
     def _x_remaining(self, options: dict) -> int:
-        # Media, indexed posts and cited posts share a budget, including failed reads.
+        # Media and indexed posts share a budget, including failed reads.
         used = [s for s in options["_attempts"] if s["route"] in {"fx", "fx-media"}]
         if any(s["outcome"] in _FX_STOP for s in used) or self.discovery_pool.limited("fx"):
             return 0
         return max(0, min(10, int(options.get("read_limit", 2))) - len(used))
 
-    def _aihot(self, term: str, limit: int, options: dict) -> Result:
-        steps = options["_attempts"]
-        remaining = self._x_remaining(options)
-        if remaining <= 0:
-            return [], {}, {}
-        links, _, _ = self._try_source("aihot", "aihot",
-            lambda: references.aihot_references(term, self.transport), steps)
-        hits, notes = [], ["cited_posts_only", "aihot_usage_restricted"]
-        attempted = options["_attempted_x_posts"]
-        for url in links:
-            key = url.rsplit("/", 1)[-1]
-            if key in attempted:
-                continue
-            if remaining <= 0:
-                break
-            attempted.add(key)
-            remaining -= 1
-            try:
-                rows, _, _ = self._try_source("fx", "fx",
-                    lambda: meta_posts.supplied_post("x", url, term, self.transport), steps)
-            except PublicSourceError as exc:
-                notes.append(exc.code)
-                if exc.code in _FX_STOP:
-                    break
-                continue
-            for row in rows:
-                row.extra.update(reference_source="aihot", reference_home="https://aihot.news/",
-                                 usage_restricted=True)
-                hits.append(row)
-            if len(hits) >= limit:
-                break
-        if not hits and len(notes) > 2:
-            raise PublicSourceError(notes[-1], "No matching public X post was verified.")
-        return hits[:limit], {}, {"backend": "scoped_feed", "warnings": notes}
-
-    def _cited_threads(self, query: str, limit: int, reads: int, steps: list) -> List[NormalizedItem]:
-        hits: List[NormalizedItem] = []
-        try:
-            links, _, _ = self._try_source("hn_stories", "hn-stories",
-                lambda: meta_posts.threads_references(query, self.transport), steps)
-            for url in links[:reads]:
-                rows, _, _ = self._try_source("threads_public", "threads-post",
-                    lambda: meta_posts.threads_post(url, query, self.transport), steps)
-                hits.extend(rows)
-                if len(hits) >= limit:
-                    break
-        except PublicSourceError:
-            # Stop on a mismatch, access boundary or rate limit. Preserve earlier verified rows.
-            pass
-        return hits
 
     def _search_one(self, platform: str, query: str, *, limit: int, search_type: str,
                     options: Dict[str, Any]) -> Result:
@@ -1109,8 +1072,6 @@ class SocialFreeProvider(ResearchProvider):
         if source == "monid":
             return monid.read(self.cmd_runner, platform, "search", query, limit, options)
         def supplemental(name: str) -> Result:
-            if name == "aihot" and platform == "x" and mode == "content":
-                return self._aihot(query, limit, options)
             if name == "bili-suggest" and platform == "bilibili" and mode == "content":
                 return self._route(Route(name, lambda: bili_lists.suggest(query, limit, self.transport)), steps)
             if name in {"arctic-id", "pullpush-id"} and platform == "reddit" and user:
@@ -1118,7 +1079,7 @@ class SocialFreeProvider(ResearchProvider):
             if name == "tikwm-topic" and platform == "tiktok" and mode == "topic":
                 return self._route(Route(name, lambda: references.tiktok_topic(query, self.transport), "tikwm"), steps)
             if name == "wikidata" and platform in {"linkedin", "weibo"} and user:
-                if self.no_index or options.get("no_index"):
+                if source_policy.current().no_index:
                     raise PublicSourceError("public_index_disabled", "Wikidata is an external index.")
                 return self._route(Route(name, lambda: references.wikidata(
                     query, platform, limit, self.transport)), steps)

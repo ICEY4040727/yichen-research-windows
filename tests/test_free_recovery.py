@@ -49,7 +49,9 @@ class Recovery(unittest.TestCase):
                     if url == INDEX_URL:
                         return reply({"message": "private payload"}, status)
                     return reply({}, 503)
-                p = SocialFreeProvider(transport=Mock(side_effect=wire))
+                transport = Mock(side_effect=wire)
+                p = SocialFreeProvider(transport=transport)
+                p.allow_sources = ("anysearch",)
                 with patch.object(cn, "_weibo_visitor_cookie", return_value=""):
                     env = p.search(["weibo:OpenAI"], explain=True).to_public_dict()
                 self.assertEqual(env["status"], "failed")
@@ -58,7 +60,7 @@ class Recovery(unittest.TestCase):
                 self.assertEqual([(a["route"], a["outcome"]) for a in env["attempts"]], [
                     ("native", "public_login_required"), ("hot", "public_search_unavailable"),
                     ("anonymous_index", failure)])
-                self.assertEqual(sum(c.args[1] == INDEX_URL for c in p.transport.call_args_list), 1)
+                self.assertEqual(sum(c.args[1] == INDEX_URL for c in transport.call_args_list), 1)
 
     def test_retry_after_across_process_boundaries(self):
         now = [101.0]
@@ -177,18 +179,46 @@ class Recovery(unittest.TestCase):
                 {"url": "https://www.facebook.com/lab/posts/1234567", "title": "OpenAI"},
                 {"url": "https://www.facebook.com/lab/posts/1234567?via=feed", "title": "OpenAI"}]}})
         with patch.dict("os.environ", {"ANYSEARCH_API_KEY": "never-used", "SOCIALBATCH_API_KEY": "never-used"}):
-            p = SocialFreeProvider(transport=Mock(side_effect=wire))
-            for options in ({}, {"no_primary_index": True}):
-                env = p.search(["facebook:OpenAI"], explain=True, read_limit=0, **options)
-                self.assertEqual([i.canonical_url for i in env.items], ["https://www.facebook.com/lab/posts/1234567"])
-                self.assertEqual([a["route"] for a in env.coverage["attempts"]], ["anonymous_index"])
-                self.assertEqual(env.items[0].extra["query_match"], "literal")
-            self.assertFalse(p.search(["facebook:OpenAI"], no_index=True).items)
-            self.assertEqual(p.transport.call_count, 2)
-            self.assertNotIn("never-used", str(p.transport.call_args_list))
+            transport = Mock(side_effect=wire)
+            p = SocialFreeProvider(transport=transport)
+            self.assertFalse(p.search(["facebook:OpenAI"], read_limit=0).items)
+            transport.assert_not_called()
+            p.allow_sources = ("anysearch",)
+            for options in ({"no_index": True}, {"no_primary_index": True}):
+                self.assertFalse(p.search(["facebook:OpenAI"], read_limit=0, **options).items)
+                transport.assert_not_called()
+            env = p.search(["facebook:OpenAI"], explain=True, read_limit=0)
+            self.assertEqual([i.canonical_url for i in env.items], ["https://www.facebook.com/lab/posts/1234567"])
+            self.assertEqual([a["route"] for a in env.coverage["attempts"]], ["anonymous_index"])
+            self.assertEqual(env.items[0].extra["query_match"], "literal")
+            transport.assert_called_once()
+            self.assertNotIn("never-used", str(transport.call_args_list))
+
+    def test_cli_no_primary_index_disables_all_indexes_like_no_index(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from yichen_research.cli import main
+        for flag in ("--no-primary-index", "--no-index"):
+            transport = Mock(side_effect=AssertionError("no index requests"))
+            provider = SocialFreeProvider(transport)
+            registry = Mock()
+            registry.get.return_value = provider
+            argv = ["--tier", "free", "search", "--query", "facebook:OpenAI", flag, "--explain"]
+            with self.subTest(flag=flag), patch("yichen_research.cli.default_registry", return_value=registry), \
+                    redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()):
+                main(argv)
+                self.assertTrue(provider.no_index)
+                self.assertEqual(json.loads(out.getvalue())["errors"][0]["code"], "public_index_disabled")
+                transport.assert_not_called()
+            with self.subTest(conflict=flag), patch("yichen_research.cli.default_registry") as build, \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(main(argv + ["--allow-source", "anysearch"]), 2)
+                build.assert_not_called()
 
     def test_daily_limit_defers_until_reset_without_switching_accounts(self):
-        p = SocialFreeProvider(transport=Mock(return_value=reply({"message": "private payload"}, 402)))
+        transport = Mock(return_value=reply({"message": "private payload"}, 402))
+        p = SocialFreeProvider(transport=transport)
+        p.allow_sources = ("anysearch",)
         p.discovery_pool = d.MirrorHealthPool(clock=lambda: 100.0)
         with patch.object(d.time, "time", return_value=86400 + 3600):
             for n in range(2):
@@ -201,7 +231,7 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(last["outcome"], "cooldown" if n else "public_quota_exhausted")
                 self.assertEqual(last["retry_after_seconds"], 23 * 3600)
                 self.assertNotIn("private payload", str(env))
-        self.assertEqual([c.args[1] for c in p.transport.call_args_list], [INDEX_URL])
+        self.assertEqual([c.args[1] for c in transport.call_args_list], [INDEX_URL])
 
     def test_reddit_double_timeout_falls_back_only_to_exact_user(self):
         for name in ("sample", "sampleOther"):
@@ -423,6 +453,7 @@ class Recovery(unittest.TestCase):
                     p = SocialFreeProvider(transport=wire)
                     if supplied:
                         p.candidates = candidates
+                    p.allow_sources = ("anysearch",)
                     env = p.search(["tiktok:computing"], limit=2, read_limit=1, explain=True)
                     expected = [links[0]] if supplied else [tag_search, INDEX_URL, links[0]]
                     self.assertEqual([c.args[1] for c in wire.call_args_list], expected)
@@ -439,13 +470,15 @@ class Recovery(unittest.TestCase):
                         self.assertEqual(env.items[0].text, "expanded computing")
 
     def test_free_search_rejects_private_parameters_before_any_request(self):
-        p = SocialFreeProvider(transport=Mock(side_effect=AssertionError))
+        transport = Mock(side_effect=AssertionError)
+        p = SocialFreeProvider(transport=transport)
+        p.allow_sources = ("anysearch",)
         for q in ("access_token=TESTKEY", "api_key:TESTKEY", "https://example.org/?xsec_token=TESTKEY",
                   "https://example.org/?token%3DTESTKEY", "Bearer TESTKEY"):
             env = p.search(["instagram:" + q], explain=True).to_public_dict()
             self.assertEqual(env["errors"][0]["code"], "invalid_query")
             self.assertNotIn("TESTKEY", str(env))
-        p.transport.assert_not_called()
+        transport.assert_not_called()
 
     def test_explain_chart_routes_reports_the_failed_source_and_the_replacement(self):
         from datetime import datetime, timedelta, timezone
@@ -504,12 +537,12 @@ class CandidateReadBack(unittest.TestCase):
         for path in ("www.youtube.com/watch?v=abcdefghijk", "youtu.be/abcdefghijk", "www.youtube.com/shorts/abcdefghijk"):
             for actual in ["abcdefghijk", "zzzzzzzzzzz", None]:
                 def read(method, url, *_):
-                    if url.startswith("https://returnyoutubedislikeapi.com/"):
-                        return reply({"likes": 3})
                     self.assertEqual(url, "https://www.youtube.com/watch?v=abcdefghijk")
                     player = {"videoDetails": {"title": "Demo", "shortDescription": "Demo description", "videoId": actual}}
                     return reply("<script>var ytInitialPlayerResponse = " + json.dumps(player) + ";</script>")
-                self.check_video(self.import_one("youtube", "https://" + path, read), actual == "abcdefghijk")
+                wire = Mock(side_effect=read)
+                self.check_video(self.import_one("youtube", "https://" + path, wire), actual == "abcdefghijk")
+                self.assertEqual([c.args[1] for c in wire.call_args_list], ["https://www.youtube.com/watch?v=abcdefghijk"])
 
     def test_youtube_local_metadata_id_checked_and_no_text_preserves_preview(self):
         for actual, text in [("abcdefghijk", "Demo description"), ("zzzzzzzzzzz", "Demo description"), ("abcdefghijk", "")]:

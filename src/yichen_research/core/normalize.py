@@ -390,8 +390,10 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
             if item.extra.get(field):
                 meta_bits.append(f"{field}={item.extra[field]}")
         public = item.public_evidence()
-        if public.get("reference_source") == "aihot":
-            meta_bits.append("经 [AIHOT](https://aihot.news/) 发现 · [使用限制](https://aihot.news/terms)")
+        if item.extra.get("usage_restricted"):
+            meta_bits.append("usage: restricted")
+        if item.extra.get("source_credit"):
+            meta_bits.append(item.extra["source_credit"])
         for field, value in public.items():
             if field not in {"frame_text", "frame_same_video", "reference_source", "reference_home", "usage_restricted"}:
                 meta_bits.append(f"{field}={value}")

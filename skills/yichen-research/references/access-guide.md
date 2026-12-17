@@ -7,7 +7,7 @@
 - 列表按每个目标实际交付量向上取整。每 20 条一档时交付 21 条算两档。单次上限按目标算，只有提供续页游标的列表能接着取。公众号留言按篇计。
 - 账号作品已含账号资料。文字稿随作品请求，现成字幕收作品价和字幕加价，音频转写收作品价、适用的媒体费和每开始一分钟的转写费。先看报价，避免另买相同作品。
 - 本页离线生成，只列配置条件。需要 Python 3.9 或更新版本。公开层默认无需账号或 API 密钥。使用 --tier free 限定公开来源。搜索词可能发给第三方索引，请勿输入私密内容。
-- 加 --explain 查看 attempts 中各条路径的结果。anonymous_index 为免密钥直连的 AnySearch，只用于公开检索词。用 --no-index 停用 AnySearch、Wikidata 和 Hacker News 的 Algolia 搜索。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。只想在已知来源里匹配时可用 --within，私密资料请用本地层。
+- 用 sources 查辅助来源和发送字段。--tier free --platform-only 只走平台 HTTP。客户交付加 --commercial，另核授权。加 --explain 看尝试和来源贡献。AnySearch 仅在允许 --allow-source anysearch 后接收公开检索词。用 --no-index 停用 AnySearch 和 Wikidata。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。只想在已知来源里匹配时可用 --within，私密资料请用本地层。
 - 公开搜索或微博、Reddit 合集可加 --plan 离线生成站点检索式。用可靠公开来源填好 input.results 后，将 input 对象交给 --candidates 文件名。导入不会重复检索。用 --read-limit 0 可关闭搜索的可选补读。仅在明确需要故障时的历史链接时启用 --cache-hours 1 到 168。
 - X、Instagram、Facebook、Threads 的内容检索和微博、LinkedIn 的用户检索支持只填 url 的候选。有补读预算且核对成功后才保留。对同样六类检索，若已开启链接历史，可加 --recheck-cache 在检索故障时重新核对原链接。历史记录默认关闭。回读会访问公开来源，不更新历史时间。historical_link 只算线索，rechecked_public_links 只代表本次读到的样本。
 - 备用来源在免费层内使用。加 --free-source 来源名 可单独查一条路径。交叉核对时可能访问多个服务。缺少参数、来源不适用或限流时不会自动换成付费来源。外部服务可能收到公开链接、编号或搜索词。匿名服务有额度限制，源站拒绝、限额或时效检查未通过时会报告失败。不要提交私密或带授权信息的链接。
@@ -72,9 +72,9 @@ yichen-research --tier free posts bilibili:BV1GJ411x7h7 --free-source bili-basic
 
 ## Weibo (微博) · `weibo`
 
-微博热搜、社会榜、移动检索、公开主页、照片墙、长文、评论与网页索引。综合榜可回退 NewsNow、TopHub。
+微博热搜、社会榜、移动检索、公开主页、照片墙、长文、评论与网页索引。综合榜可回退 NewsNow。
 
-作者照片墙需要数字 UID。先从照片墙取去重后的编号，最多补读五条并核对作者。photo_posts 只含带图作品，缺失时可能只有索引。可用 profiles weibo:@个性域名 --no-posts 核对账号。按昵称查用户时先尝试精确匹配，核对名称和 UID，失败后再查索引。exact_user_only 仅覆盖单个账号，verified_profile 表示已核对公开主页。--read-limit 0 关闭昵称回读。社会榜用 --board social，主站需要登录时只尝试同名的 TopHub 社会榜。要看综合榜请另查 --board all。主页没有公开作品时可用 --no-posts 只取资料。
+作者照片墙需要数字 UID。先从照片墙取去重后的编号，最多补读五条并核对作者。photo_posts 只含带图作品，缺失时可能只有索引。可用 profiles weibo:@个性域名 --no-posts 核对账号。按昵称查用户时先尝试精确匹配，核对名称和 UID，失败后再查索引。exact_user_only 仅覆盖单个账号，verified_profile 表示已核对公开主页。--read-limit 0 关闭昵称回读。社会榜用 --board social，主站需要登录时停止。要看综合榜请另查 --board all。主页没有公开作品时可用 --no-posts 只取资料。
 
 | 能力 | 公开入口、受限入口及其他渠道 | 输入与限制 |
 |---|---|---|
@@ -97,7 +97,7 @@ yichen-research --tier free hot weibo --free-source uapi --limit 3
 
 ## WeChat Official Account (微信公众号) · `wechat`
 
-公众号公开文章、相册、文章索引、qnmlgb 精选和 TopHub 备用榜。
+公众号公开文章、相册、文章索引、qnmlgb 精选。
 
 详情使用 mp.weixin.qq.com/s/ 或带齐标识的 /s? 链接。相册需保留 __biz 和 album_id。公开索引受限时可匹配精选标题，或用 --within collection:相册链接 指定范围。失效、受限文章或验证码页不能算作正文。本地导出可用 --tier local 和 YICHEN_WECHAT_ARCHIVE。
 
@@ -113,7 +113,7 @@ yichen-research --tier free hot weibo --free-source uapi --limit 3
 | 文字稿 | 付? | 视频或音频链接 |
 | 热榜 | 公限 | 公开精选文章样本，不能代表全站排名。 |
 
-- **补充来源**　仅将公开的短路径文章链接交给 apizero 提取正文。apizero-archive 会把文章提交给第三方归档，只在显式指定时运行。两者均拒绝携带查询参数的链接。
+- **补充来源**　只在用户同意向 APIZero 分享公开短链接后，使用 --free-source apizero 提取正文。拒绝带参数的链接，不提供第三方转存。
 
 ```sh
 yichen-research --tier free search --query 'wechat:人工智能' --limit 3 --read-limit 2
@@ -121,7 +121,7 @@ yichen-research --tier free search --query 'wechat:人工智能' --limit 3 --rea
 
 ## Zhihu (知乎) · `zhihu`
 
-站内热榜、搜索建议、用户、想法、专栏、知乎日报及网页索引。综合榜可回退 NewsNow、TopHub。
+站内热榜、搜索建议、用户、想法、专栏、知乎日报及网页索引。综合榜可回退 NewsNow。
 
 --board search 查热搜。主站文章有时返回 403。免费评论限知乎日报。可用 --within collection:zhihu:daily 搜索当前日报条目。搜索建议只计入 leads。如需检索原文，检查每条 extra.content_scope 和正文，公开建议与索引均不能证明全文可读。
 
@@ -156,7 +156,7 @@ yichen-research --tier official search --query 'zhihu:人工智能' --limit 2
 
 ## Douyin (抖音) · `douyin`
 
-站内热榜、网页索引、yt-dlp 和公开分享页。综合榜异常时依次尝试抖音轻量总榜、NewsNow、TopHub。
+站内热榜、网页索引、yt-dlp 和公开分享页。综合榜异常时依次尝试抖音轻量总榜、NewsNow。
 
 实时榜支持 all、ent、social、challenge、seeding、city 六种 --board，city 当前固定北京。轻量总榜要求有效更新时间且不超过 24 小时，时间见 chart_updated_at。专题榜失败不切总榜。单条用作品 ID 或公开链接。详情可能只有空页面。只有作品 ID 匹配且有内容才保留分享资料。浏览器能播放也可能无法匿名取数。未获授权时可保留搜索线索并说明缺少详情。
 
@@ -172,11 +172,11 @@ yichen-research --tier official search --query 'zhihu:人工智能' --limit 2
 | 文字稿 | 公限 官 付? | 官方视频文本需授权。免费本地识别需允许浏览器并配置 Whisper，限 3–60 秒中文短片。 |
 | 热榜 | 公 付? | 平台和榜单 |
 
-- **补充来源**　profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。明确允许浏览器时，可加 --browser-read 在接口不可用时核对同一主页的可见名称与计数。douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。授权浏览器后可用 posts https://www.douyin.com/video/作品编号 --browser-read 核对已加载的视频、时长和尺寸。已装 Swift 开发工具的 macOS 还会用系统 Vision 在内存中识别可见帧的局部文字。video_frame_text 是多帧重复的取样，可能有错字，未达到门槛时仅保留可核实的参数或标题。不要作为字幕或完整转写引用。获授权后，在 posts 或 preview 里同时加 --browser-read --include-transcript，可逐条尝试连续播放 3 至 60 秒的中文公开视频。每条都需要播放时间和本机识别时间。原说明仍单独保留。Apple 芯片 Mac 需 ego-flow、ego-browser、ffmpeg，本机 ~/.local/share/yichen-research/local-whisper/ 下需 env/bin/python（装有 mlx-whisper）及 whisper-large-v3-turbo/（含 config.json、weights.safetensors）。可链接到可信的外接盘目录。不会自动下载模型。video_local_asr 是本地机器稿，有听错或漏词的可能。缺配置或受限时不调用云端转写。综合榜可选 uapi、xxapi。--board music-archive 仅为历史音乐样本，不提供当前排名。
+- **补充来源**　profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。明确允许浏览器时，可加 --browser-read 在接口不可用时核对同一主页的可见名称与计数。douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。授权浏览器后可用 posts https://www.douyin.com/video/作品编号 --browser-read 核对已加载的视频、时长和尺寸。已装 Swift 开发工具的 macOS 还会用系统 Vision 在内存中识别可见帧的局部文字。video_frame_text 是多帧重复的取样，可能有错字，未达到门槛时仅保留可核实的参数或标题。不要作为字幕或完整转写引用。获授权后，在 posts 或 preview 里同时加 --browser-read --include-transcript，可逐条尝试连续播放 3 至 60 秒的中文公开视频。每条都需要播放时间和本机识别时间。原说明仍单独保留。Apple 芯片 Mac 需 ego-flow、ego-browser、ffmpeg，本机 ~/.local/share/yichen-research/local-whisper/ 下需 env/bin/python（装有 mlx-whisper）及 whisper-large-v3-turbo/（含 config.json、weights.safetensors）。可链接到可信的外接盘目录。不会自动下载模型。video_local_asr 是本地机器稿，有听错或漏词的可能。缺配置或受限时不调用云端转写。综合榜可选 uapi。--board music-archive 仅为历史音乐样本，不提供当前排名。
 
 ```sh
 yichen-research --tier free hot douyin --board all --limit 3
-yichen-research --tier free hot douyin --free-source xxapi --limit 3
+yichen-research --tier free hot douyin --free-source uapi --limit 3
 ```
 
 ### 官方通道 · post / preview
@@ -264,7 +264,7 @@ yichen-research --tier free hot kuaishou --free-source uapi --limit 3
 
 ## YouTube · `youtube`
 
-yt-dlp、频道与播放列表 Atom、视频页、字幕、社区、oEmbed、Return YouTube Dislike 辅助统计和网页索引。
+yt-dlp、频道与播放列表 Atom、视频页、字幕、社区、oEmbed和网页索引。
 
 安装可在 PATH 找到的 yt-dlp 可提高搜索和详情覆盖。频道用 @名称或 UC 标识。补读会核对视频 ID，video_description 只表示简介。部分频道无短视频或直播订阅源。字幕须由平台公开。免费评论依赖可用的 yt-dlp。热榜请单独配置官方通道。
 
@@ -334,7 +334,7 @@ yichen-research --tier official hot reddit --board popular --limit 2
 
 ## X (Twitter) · `x`
 
-Nitter RSS、FxTwitter、X oEmbed、VxTwitter、Trends24、列表 Syndication 与公开网页索引。
+Nitter RSS、FxTwitter、X oEmbed、Trends24、列表 Syndication 与公开网页索引。
 
 部分镜像会失效或转到不受信任域名。用原始 status 链接核实。列表须用 /i/lists/ 链接。搜索镜像遇到 429 时，按该镜像返回的等待时间跨进程暂停，未指定时默认 15 分钟。可改用已知帖子链接。repost_original 的互动量属于原帖，source_post_url 保留转发链接。评论请用原帖网址查询。oEmbed 只给摘要。主页近期作品和对话可能不全。主页两个入口都返回 404 时，尝试用至少两条媒体帖核对同一公开账号。post_author 只提供多帖一致的作者资料，corroborating_posts 标注核对帖数。遇到限流、访问限制或归属冲突即停。
 
@@ -350,7 +350,7 @@ Nitter RSS、FxTwitter、X oEmbed、VxTwitter、Trends24、列表 Syndication �
 | 文字稿 | 付? | 视频或音频链接 |
 | 热榜 | 公 付? | 公开趋势可能取自第三方榜单。 |
 
-- **补充来源**　备用详情和主页用 fx。fx-zh 只在点名时尝试翻译。media/账号 查媒体合集。检索受限时，若关键词符合账号格式，可在同名账号的媒体帖及已核回的帖子中查找正文关键词。覆盖范围仅限该账号。--board global-links 只提供全球趋势链接，不能解释成指定地区排名。单条免费 X 内容检索可选 --allow-aihot 作为最后备用，或单独指定 --free-source aihot。AIHOT 仅在个人非商业、公益非商业或组织内部使用时免费。对外商业服务、客户交付或再分发须先取得书面授权，参见 [AIHOT 使用条款](https://aihot.news/terms)。它会收到公开关键词，只从最近 7 天的一页 AI 新闻提取 X 链接。逐条按剩余 --read-limit 核验原帖作者、编号和正文关键词，摘要不计入。不能配合 --no-index、导入、浏览器或历史使用。
+- **补充来源**　备用详情和主页用 fx。fx-zh 只在点名时尝试翻译。media/账号 查媒体合集。检索受限时，若关键词符合账号格式，可在同名账号的媒体帖及已核回的帖子中查找正文关键词。覆盖范围仅限该账号。--board global-links 只提供全球趋势链接，不能解释成指定地区排名。Nitter RSS 须加 --allow-source nitter。
 
 ```sh
 yichen-research --tier free hot x --limit 3
@@ -483,7 +483,7 @@ Mastodon 联邦资料和时间线、Threads 公开帖子和页面回复、网页
 | 文字稿 | 公限 付? | 仅支持带原生转写的语音帖。 |
 | 热榜 | 官限 付? | 仅支持 BR、JP、TW、US、VN，需核实权限。 |
 
-- **补充来源**　索引没有可靠命中时，可把符合格式的检索词发给 Hacker News 的 Algolia 搜索，只保留回到 Threads 核对过作者、帖号与正文的帖子。用 --no-index 关闭。公开联邦帖子和回复可选 fediverse。主页、时间线或已知帖可用 carryfeed 补读。oembed 仅检验嵌卡链接。未开启联邦共享的帖子可能缺失。
+- **补充来源**　仅经用户同意后向 Carryfeed 分享主页链接。公开联邦帖子和回复可选 fediverse。主页、时间线或已知帖可用 carryfeed 补读。oembed 仅检验嵌卡链接。未开启联邦共享的帖子可能缺失。
 
 ```sh
 yichen-research --tier free collection threads:@mosseri --limit 2

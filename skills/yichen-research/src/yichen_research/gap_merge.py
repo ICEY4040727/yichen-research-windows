@@ -5,6 +5,7 @@ from collections import Counter
 import math
 import re
 
+from .core.provenance import enforce, inherit, restrictions
 from .gap_review import post_key
 from .core.products import SEARCH_PRODUCTS
 from .providers.social_tiered.search_scope import LIST_ACTIONS
@@ -70,7 +71,7 @@ def _remaining_gaps(follow, supplement):
     return remaining
 
 
-def merge_gaps(free, supplement):
+def merge_gaps(free, supplement, *, commercial=False):
     """Match a completed supplement to the selected public inputs, preserving the first evidence."""
     for doc in (free, supplement):
         if (not isinstance(doc, dict) or not isinstance(doc.get("items"), list)
@@ -111,11 +112,20 @@ def merge_gaps(free, supplement):
     combined, seen = [], {}
     repeats = 0
     for source, doc in (("free", free), ("supplement", supplement)):
-        for item in doc["items"]:
+        parent = restrictions(doc)
+        enforce(parent, commercial)
+        for raw in doc["items"]:
+            flags = dict(parent, **restrictions(raw, free=source == "free"))
+            enforce(flags, commercial)
+            item = dict(raw)
+            if raw.get("extra") or flags:
+                item["extra"] = dict(raw.get("extra") or {}, **flags)
             key = _identity(item)
             if key is not None and key in seen:
                 repeats += 1
                 row = seen[key]
+                if item.get("extra"):
+                    inherit(row.setdefault("extra", {}), item["extra"])
                 if source not in row["evidence_sources"]:
                     row["evidence_sources"].append(source)
                 # Attach only missing fields. Do not silently overwrite conflicting evidence.

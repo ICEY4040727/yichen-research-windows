@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ...core.interface import NormalizedItem
+from ...core.provenance import restrictions
 
 
 def free_state_path() -> Path:
@@ -104,7 +105,8 @@ class FreeState:
         urls: List[str] = []
         try:
             for it in items[:50]:
-                if not it.canonical_url or it.extra.get("query_match") == "unverified":
+                # History stores URLs only and therefore cannot preserve a usage restriction.
+                if restrictions(it.extra) or not it.canonical_url or it.extra.get("query_match") == "unverified":
                     continue
                 if self._cacheable(it.canonical_url, platform, mode) and it.canonical_url not in urls:
                     urls.append(it.canonical_url)

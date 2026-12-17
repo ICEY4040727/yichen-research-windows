@@ -341,7 +341,7 @@ _HOST_PLATFORM_RULES: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|\.)(?:kuaishou\.com|chenzhongtech\.com|gifshow\.com)$"), "kuaishou"),
     (re.compile(r"(?:^|\.)(?:youtube\.com|youtu\.be)$"), "youtube"),
     (re.compile(r"(?:^|\.)(?:reddit\.com|redd\.it)$"), "reddit"),
-    (re.compile(r"(?:^|\.)(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com)$"), "x"),
+    (re.compile(r"(?:^|\.)(?:x\.com|twitter\.com|fxtwitter\.com)$"), "x"),
     (re.compile(r"(?:^|\.)tiktok\.com$"), "tiktok"),
     (re.compile(r"(?:^|\.)linkedin\.com$"), "linkedin"),
     (re.compile(r"(?:^|\.)instagram\.com$"), "instagram"),

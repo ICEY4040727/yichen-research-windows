@@ -6,6 +6,7 @@ import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from yichen_research.cli import main
 from yichen_research.core.access import setup_guide
@@ -88,9 +89,11 @@ class ReadGuards(unittest.TestCase):
                 self.assertFalse(json.loads(out.getvalue())["ok"])
 
     def test_wrong_targets_and_billing_downgrade_rejected(self):
-        provider = SocialFreeProvider(Mock(side_effect=AssertionError), Mock(side_effect=AssertionError))
+        transport, runner = Mock(side_effect=AssertionError), Mock(side_effect=AssertionError)
+        provider = SocialFreeProvider(transport, runner)
         for command, target, source in [
-            ("post", "https://mp.weixin.qq.com/s/abcdefghijklmnopqrst?key=secret", "apizero-archive"),
+            ("post", "https://mp.weixin.qq.com/s/abcdefghijklmnopqrst?key=secret", "apizero"),
+            ("post", "https://mp.weixin.qq.com/s/" + "A" * 22, "apizero-archive"),
             ("post", "https://www.instagram.com/p/ABC/?utm_source=site", "oembed"),
             ("post", "https://www.facebook.com/ads/library/?id=12345678", "oembed"),
             ("post", "https://www.douyin.com/video/12345", "douyin-player"),
@@ -107,8 +110,8 @@ class ReadGuards(unittest.TestCase):
         env = provider.search(["linkedin:Jane Doe"], free_source="wikidata", no_index=True, search_type="user")
         self.assertEqual(env.errors[0]["code"], "public_index_disabled")
         self.assertFalse(provider.search(["facebook:video"], search_type="ads").items)
-        provider.transport.assert_not_called()
-        provider.cmd_runner.assert_not_called()
+        transport.assert_not_called()
+        runner.assert_not_called()
 
     def test_douyin_player_recovers_public_share_links_after_empty_detail(self):
         vid = "1234567890123456789"
@@ -162,19 +165,26 @@ class ReadGuards(unittest.TestCase):
         self.assertEqual((env.items[0].item_id, env.items[0].metrics["followers"]), (uid, 0))
         self.rejects("public_identity_mismatch", china_sources.douyin_author, uid + "1", wire(ok))
 
-    def test_wechat_text_never_archives_implicitly_and_rejects_item_switch(self):
+    def test_wechat_text_requires_explicit_source_and_rejects_item_switch(self):
         target = "https://mp.weixin.qq.com/s/" + "A" * 22
         article = {"url": target, "title": "Title", "content": "Example paragraph. " * 10}
+        native = Mock(return_value=response("", 403))
+        self.assertFalse(routes("wechat", "post", target, {}, native, Mock(), ""))
+        self.assertFalse(SocialFreeProvider(native).fetch("post", [target]).items)
+        self.assertEqual([c.args[1] for c in native.call_args_list], [target])
+        self.assertNotIn("apizero-archive", SOURCES)
+        self.rejects("unsupported_filter", routes, "wechat", "post", target, {}, native, Mock(), "apizero-archive")
         t = wire({"code": 0, "data": article})
-        xs, _, _ = china_sources.public_article(target, t)
-        self.assertEqual(xs[0].text, article["content"].strip())
-        self.assertEqual(t.call_args.args[0], "GET")
-        self.assertNotIn("archive", t.call_args.args[1])
-        self.assertEqual([r.name for r in routes("wechat", "post", target, {}, t, Mock(), "")], ["apizero"])
-        t = wire({"code": "200", "data": {"meta": article, "content": {"text": article["content"]}}})
-        xs, _, _ = china_sources.public_article(target, t, archive=True)
-        self.assertEqual(t.call_args.args[0], "POST")
-        self.assertEqual(set(json.loads(t.call_args.args[3])), {"url", "format", "timeout"})
+        result = SocialFreeProvider(t).fetch("post", [target], free_source="apizero")
+        self.assertEqual([x.text for x in result.items], [article["content"].strip()])
+        self.assertEqual(result.items[0].extra["public_source"], "apizero")
+        self.assertIn("third_party_text", result.coverage["warnings"])
+        t.assert_called_once()
+        method, endpoint, _, body, _, follow = t.call_args.args
+        parsed = urlsplit(endpoint)
+        self.assertEqual((method, body, follow), ("GET", None, False))
+        self.assertEqual((parsed.netloc, parsed.path), ("v1.apizero.cn", "/api/content-extract"))
+        self.assertEqual(parse_qs(parsed.query), {"url": [target]})
         for updates, code in (({"final_url": target + "X"}, "public_identity_mismatch"),
                               ({"content": "环境异常" + "A" * 200}, "empty_result")):
             self.rejects(code, china_sources.public_article, target, wire({"code": 0, "data": dict(article, **updates)}))
@@ -236,8 +246,10 @@ class ReadGuards(unittest.TestCase):
         self.rejects("public_identity_mismatch", chart, "uapi", "douyin", "all", 1, wire(data))
         self.rejects("unsupported_filter", chart, "uapi", "zhihu", "search", 1, wire())
         self.rejects("public_read_limited", chart, "uapi", "zhihu", "all", 1, wire({"code": 429}))
-        self.rejects("public_stale", chart, "xxapi", "douyin", "all", 1,
-                     wire({"code": 200, "data": [{"event_time": 10, "word": "old"}]}))
+        retired = Mock(side_effect=AssertionError("retired chart must never send a request"))
+        self.assertNotIn("xxapi", SOURCES)
+        self.rejects("unsupported_filter", chart, "xxapi", "douyin", "all", 1, retired)
+        retired.assert_not_called()
 
     def test_apizero_detects_inner_failure_and_partial_board(self):
         data = {"platforms": {"zhihu": {"items": [
@@ -365,7 +377,15 @@ class ReadGuards(unittest.TestCase):
                    "profile": {"username": "demo", "isPrivate": False}, "fetchedAt": now(),
                    "recentPosts": [{"shortcode": "A", "url": "https://www.threads.com/@x/post/A", "text": "other"},
                                    {"shortcode": "B", "url": "https://www.threads.com/@demo/post/B", "text": "ok"}]}
-        rows = discussion.carryfeed("@demo", "collection", 10, True, wire(payload))[0]
+        def serve(method, url, *_):
+            return response(payload) if urlsplit(url).hostname == "api.carryfeed.com" else response("", 503)
+        transport = Mock(side_effect=serve)
+        provider = SocialFreeProvider(transport)
+        self.assertFalse(provider.fetch("collection", ["threads:@demo"]).items)
+        self.assertNotIn("api.carryfeed.com", [urlsplit(c.args[1]).hostname for c in transport.call_args_list])
+        transport.reset_mock()
+        rows = provider.fetch("collection", ["threads:@demo"], limit=10, allow_sources=("carryfeed",)).items
+        self.assertEqual([urlsplit(c.args[1]).hostname for c in transport.call_args_list].count("api.carryfeed.com"), 1)
         self.assertEqual([i.item_id for i in rows], ["B"])
         for change, code in (({"fetchedAt": now(days=-2)}, "public_stale"),
                              ({"profile": {"username": "demo", "isPrivate": True}}, "public_identity_mismatch")):
@@ -473,12 +493,13 @@ class ReadGuards(unittest.TestCase):
         def provider(**updates):
             runner = Mock(return_value=(0, json.dumps(
                 {"ok": True, "space_closed": True, "data": dict(obj, **updates)}), ""))
-            return SocialFreeProvider(wire(response("", 403)), runner)
-        p = provider()
+            transport = wire(response("", 403))
+            return SocialFreeProvider(transport, runner), transport, runner
+        p, _, runner = provider()
         env = p.fetch("profile", ["zhihu:demo"])
         self.assertEqual(env.errors[0]["code"], "public_access_required")
-        p.cmd_runner.assert_not_called()
-        p = provider()
+        runner.assert_not_called()
+        p, _, runner = provider()
         result = p.fetch("profile", ["zhihu:demo"], browser_read=True, include_posts=False, explain=True)
         self.assertEqual(result.status, "partial")
         self.assertEqual(result.items[0].extra["content_scope"], "visible_profile")
@@ -487,12 +508,13 @@ class ReadGuards(unittest.TestCase):
         self.assertEqual(result.coverage["attempts"][-1]["route"], "ego")
         for updates in ({"title_matches": False}, {"id": "other"}, {"blocked": True}, {"path": "/people/else"},
                         {"page_kind": "question"}):
-            self.assertFalse(provider(**updates).fetch("profile", ["zhihu:demo"], free_source="ego").items)
+            p, _, _ = provider(**updates)
+            self.assertFalse(p.fetch("profile", ["zhihu:demo"], free_source="ego").items)
         for target in ("zhihu:demo?key=aa", "zhihu:../other", "zhihu:member.name"):
-            p = provider()
+            p, transport, runner = provider()
             self.assertFalse(p.fetch("profile", [target], free_source="ego").items)
-            p.cmd_runner.assert_not_called()
-            p.transport.assert_not_called()
+            runner.assert_not_called()
+            transport.assert_not_called()
 
     def test_zhihu_does_not_attribute_another_author_or_missing_totals(self):
         member = {"name": "Demo", "url_token": "other", "answer_count": 5}

@@ -152,24 +152,33 @@ class ContentIdentityTests(unittest.TestCase):
 class DiscoveryStateTests(unittest.TestCase):
     def test_x_rate_limited_rss_is_skipped_during_cooldown(self):
         clock = [0.0]
+        mie = "https://nitter.mie.foundation/search/rss?f=tweets&q=Public"
+        post = "https://x.com/alice/status/777"
+        media = "https://api.fxtwitter.com/2/profile/Public/media"
         def serve(method, url, *_):
-            if "nitter.mie.foundation" in url:
-                return reply({}, 429)
-            return reply("<rss><channel><item><link>/alice/status/777</link>"
-                         "<description>Public post</description></item></channel></rss>")
+            if url == mie:
+                if clock[0] < 30:
+                    return reply({}, 429)
+                return reply("<rss><channel><item><link>/alice/status/777</link>"
+                             "<description>Public post</description></item></channel></rss>")
+            if url == media:
+                return reply({}, 503)
+            self.assertEqual(url, INDEX_URL)
+            return results({"url": post, "title": "Public post"})
         wire = Mock(side_effect=serve)
         free = SocialFreeProvider(transport=wire)
+        free.allow_sources = ("nitter", "anysearch")
         free.discovery_pool = d.MirrorHealthPool(cooldown_sec=30, clock=lambda: clock[0])
         for _ in range(2):
-            # Ensure the unavailable mirror is skipped, not just tried last.
-            free.discovery_pool.mark_failed("https://nitter.mizuki.st")
-            result = free.search(["x:Public"], limit=1)
-            self.assertEqual(result.items[0].canonical_url, "https://x.com/alice/status/777")
+            result = free.search(["x:Public"], limit=1, read_limit=1)
+            self.assertEqual(result.items[0].canonical_url, post)
             self.assertIn("public_search_limited", result.coverage["warnings"])
-        self.assertEqual(sum("nitter.mie.foundation" in c.args[1] for c in wire.call_args_list), 1)
+        self.assertEqual([c.args[1] for c in wire.call_args_list], [mie, media, INDEX_URL, media, INDEX_URL])
         clock[0] = 31
-        free.search(["x:Public"], limit=1)
-        self.assertEqual(sum("nitter.mie.foundation" in c.args[1] for c in wire.call_args_list), 2)
+        recovered = free.search(["x:Public"], limit=1)
+        self.assertEqual([i.canonical_url for i in recovered.items], [post])
+        self.assertEqual(recovered.items[0].extra["content_scope"], "rss_excerpt")
+        self.assertEqual([c.args[1] for c in wire.call_args_list], [mie, media, INDEX_URL, media, INDEX_URL, mie])
 
     def test_x_search_does_not_invent_or_duplicate_status_links(self):
         links = ("https://external.example/a/status/777", "/login", "/a/status/123#m",
@@ -177,12 +186,18 @@ class DiscoveryStateTests(unittest.TestCase):
         xml = "<rss><channel>" + "".join(
             f"<item><link>{link}</link><description>Post</description></item>" for link in links
         ) + "</channel></rss>"
-        result = SocialFreeProvider(transport=Mock(return_value=reply(xml))).search(["x:Post"], limit=2)
+        wire = Mock(return_value=reply(xml))
+        free = SocialFreeProvider(transport=wire)
+        self.assertFalse(free.search(["x:Post"], read_limit=0, no_index=True).items)
+        wire.assert_not_called()
+        result = free.search(["x:Post"], limit=2, allow_sources=("nitter",))
+        self.assertEqual([c.args[1] for c in wire.call_args_list],
+                         ["https://nitter.mie.foundation/search/rss?f=tweets&q=Post"])
         self.assertEqual([i.item_id for i in result.items], ["123", "456"])
 
     def test_x_search_limits_are_preserved_when_no_index_entry_matches(self):
         def serve(method, url, *_):
-            if "nitter." in url:
+            if url == "https://nitter.mie.foundation/search/rss?f=tweets&q=demo":
                 return reply({}, 429)
             if url == "https://api.fxtwitter.com/2/profile/demo/media":
                 return reply({}, 503)
@@ -190,12 +205,12 @@ class DiscoveryStateTests(unittest.TestCase):
             return results()
         wire = Mock(side_effect=serve)
         free = SocialFreeProvider(transport=wire)
-        result = free.search(["x:demo"], limit=1, explain=True)
+        result = free.search(["x:demo"], limit=1, explain=True, allow_sources=("nitter", "anysearch"))
         self.assertEqual(result.errors[0]["code"], "public_search_limited")
         self.assertEqual([(step["route"], step["outcome"]) for step in result.coverage["attempts"]], [
             ("rss", "public_search_limited"), ("fx-media", "public_search_unavailable"),
             ("anonymous_index", "empty_result")])
-        self.assertEqual(wire.call_count, 4)
+        self.assertEqual(wire.call_count, 3)
 
     def test_linkedin_search_limit_pauses_native_and_detail_reads_but_not_the_index(self):
         now = [0.0]
@@ -207,6 +222,7 @@ class DiscoveryStateTests(unittest.TestCase):
                     return results("https://www.linkedin.com/" + route)
                 wire = Mock(side_effect=serve)
                 free = SocialFreeProvider(transport=wire)
+                free.allow_sources = ("anysearch",)
                 free.discovery_pool = d.MirrorHealthPool(cooldown_sec=60, clock=lambda: now[0])
                 for _ in range(2):
                     result = free.search(["linkedin:Entry"], search_type=mode, limit=1, read_limit=2)
@@ -230,7 +246,7 @@ class DiscoveryStateTests(unittest.TestCase):
             {"title": "Camera", "url": "https://www.kuaishou.com/short-video/bbb",
              "snippet": "intro " * 120 + "自然摄影教学"})
         p = SocialFreeProvider(transport=index_only(rows))
-        out=p.search(["kuaishou:摄影"],limit=1)
+        out=p.search(["kuaishou:摄影"],limit=1, allow_sources=("anysearch",))
         self.assertEqual(len(out.items),1)
         item=out.items[0]
         self.assertTrue(item.canonical_url.endswith("/bbb"))
@@ -244,7 +260,7 @@ class DiscoveryStateTests(unittest.TestCase):
         free = SocialFreeProvider(transport=index_only(weak))
         router=TieredSocialProvider(free_provider=free,api_key="fixture")
         with patch.object(router,"_safe_sba_call",side_effect=AssertionError("no paid request")):
-            out=router.search(["kuaishou:AI"],limit=1)
+            out=router.search(["kuaishou:AI"],limit=1, allow_sources=("anysearch",))
         self.assertEqual(out.status,"partial")
         self.assertIn("query_match_unconfirmed",out.coverage["warnings"])
         self.assertEqual(out.items[0].extra["query_match"],"unverified")
@@ -258,7 +274,7 @@ class DiscoveryStateTests(unittest.TestCase):
             if url == INDEX_URL:
                 return results("https://mp.weixin.qq.com/s/Example")
             return reply({}, 503)
-        result=SocialFreeProvider(transport=wire).search(["wechat:useful"],read_limit=1,limit=1)
+        result=SocialFreeProvider(transport=wire).search(["wechat:useful"],read_limit=1,limit=1, allow_sources=("anysearch",))
         self.assertEqual(result.status,"completed")
         self.assertEqual(result.items[0].extra["query_match"],"literal")
         self.assertEqual(result.items[0].extra["content_scope"],"body")
@@ -268,7 +284,8 @@ class DiscoveryStateTests(unittest.TestCase):
         post = "https://www.facebook.com/demo/posts/123"
         wire = Mock(return_value=results(
             post, {"title": "Learn Photography today", "url": post + "?utm_source=feed"}))
-        out = SocialFreeProvider(transport=wire).search(["facebook:photography"], limit=1, read_limit=0, explain=True)
+        out = SocialFreeProvider(transport=wire).search(
+            ["facebook:photography"], limit=1, read_limit=0, explain=True, allow_sources=("anysearch",))
         self.assertEqual(out.status, "completed")
         self.assertEqual(out.coverage["attempts"][0]["count"], 1)
         self.assertEqual([item.canonical_url for item in out.items], [post])
@@ -281,7 +298,7 @@ class DiscoveryStateTests(unittest.TestCase):
         router = TieredSocialProvider(api_key="fixture", free_provider=SocialFreeProvider(transport=wire),
                                      official_provider=SocialOfficialProvider())
         with patch.object(router, "_safe_sba_call", side_effect=AssertionError("unexpected paid request")) as paid:
-            result = router.search(["facebook:example"])
+            result = router.search(["facebook:example"], allow_sources=("anysearch",))
         paid.assert_not_called()
         self.assertEqual([c.args[1] for c in wire.call_args_list], [INDEX_URL])
         self.assertEqual(result.status, "failed")
@@ -320,7 +337,7 @@ class DiscoveryStateTests(unittest.TestCase):
         post = "https://www.linkedin.com/jobs/view/demo-12345678"
         wire = Mock(side_effect=[reply({}, 429), results(post)])
         provider = SocialFreeProvider(transport=wire)
-        result = provider.search(["linkedin:Entry"], limit=1, read_limit=0, explain=True)
+        result = provider.search(["linkedin:Entry"], limit=1, read_limit=0, explain=True, allow_sources=("anysearch",))
         self.assertEqual([item.canonical_url for item in result.items], [post])
         self.assertTrue(provider.discovery_pool.limited("linkedin_public"))
         self.assertIn("public_read_limited", result.coverage["warnings"])
@@ -333,7 +350,7 @@ class DiscoveryStateTests(unittest.TestCase):
         router=TieredSocialProvider(api_key="fixture",official_provider=official,
                                     free_provider=SocialFreeProvider(transport=lambda *_:reply({}, 429)))
         with patch.object(router,"_safe_sba_call",side_effect=AssertionError("unexpected paid search")) as paid:
-            result=router.search(["threads:test"])
+            result=router.search(["threads:test"], allow_sources=("anysearch",))
         self.assertEqual(result.status,"failed")
         paid.assert_not_called()
 
@@ -373,15 +390,16 @@ class DiscoveryStateTests(unittest.TestCase):
 
     def test_rate_state_does_not_leak_between_offline_fixtures(self):
         free=SocialFreeProvider(transport=lambda *_:reply({}, 429))
-        free.search(["facebook:one"])
+        first = free.search(["facebook:one"], allow_sources=("anysearch",))
+        self.assertEqual(first.errors[0]["code"], "public_search_limited")
         other=SocialFreeProvider(transport=lambda *_:results("https://www.facebook.com/test/posts/123"))
-        self.assertEqual(len(other.search(["facebook:two"],limit=1).items),1)
+        self.assertEqual(len(other.search(["facebook:two"],limit=1, allow_sources=("anysearch",)).items),1)
 
     def test_subreddit_search_never_includes_other_communities(self):
         rows=results("https://www.reddit.com/r/music/comments/abc/title/",
                  "https://www.reddit.com/r/AI/comments/xyz/title/")
         free = SocialFreeProvider(transport=index_only(rows))
-        result=free.search(["reddit:r/AI AI"],limit=1)
+        result=free.search(["reddit:r/AI AI"],limit=1, allow_sources=("anysearch",))
         self.assertEqual([it.canonical_url for it in result.items],["https://www.reddit.com/r/AI/comments/xyz/title/"])
 
     def test_channels_search_enrichment_keeps_share_scope(self):
@@ -392,7 +410,7 @@ class DiscoveryStateTests(unittest.TestCase):
             return reply({"errCode":0,"data":{"feedInfo":{"description":"real description","likeCountFmt":"0"},
                                                "authorInfo":{"nickname":"demo"}}},201)
         free=SocialFreeProvider(transport=wire)
-        result=free.search(["wechat_channels:demo"],limit=2,read_limit=1)
+        result=free.search(["wechat_channels:demo"],limit=2,read_limit=1, allow_sources=("anysearch",))
         self.assertEqual([x.extra["content_scope"] for x in result.items],["share_metadata","snippet"])
         self.assertEqual(result.items[0].text,"real description")
         self.assertEqual(result.items[0].metrics["likes"],0)
@@ -414,7 +432,7 @@ class DiscoveryStateTests(unittest.TestCase):
     def test_malformed_source_no_overwrite_when_body_unavailable(self):
         link="https://www.xiaohongshu.com/explore/0123456789abcdef12345678"
         free = SocialFreeProvider(transport=index_only(results(link)))
-        result=free.search(["xiaohongshu:demo"],limit=1)
+        result=free.search(["xiaohongshu:demo"],limit=1, allow_sources=("anysearch",))
         self.assertEqual(result.items[0].extra["content_scope"],"snippet")
         self.assertIn("fresh_share_required",result.coverage["warnings"])
         self.assertEqual(result.status,"partial")

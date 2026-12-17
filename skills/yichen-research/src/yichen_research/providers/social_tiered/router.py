@@ -47,6 +47,7 @@ from .search_scope import LIST_ACTIONS, MODES, canonical_queries, filters_match,
 # A narrower public query or an indeterminate response must never introduce a
 # new paid retry. Configured official readers can still recover the same object.
 _NO_AUTO_CHARGE = frozenset({
+    "source_restricted",
     "empty_result", "public_comments_empty", "unsupported_filter", "public_search_limited", "public_search_unavailable",
     "public_quota_exhausted", "public_login_required", "public_identity_mismatch", "public_index_disabled", "public_timeout",
     "public_profile_not_found", "yt_dlp_missing",
@@ -745,6 +746,8 @@ class TieredSocialProvider(ResearchProvider):
             "tier_items": tier_counts,
             "returned_items": len(items),
         }
+        if any(env.coverage.get("source_contribution") for _, env in envelopes):
+            merged_coverage["source_contribution"] = True
         if jobs:
             merged_coverage["_jobs"] = jobs
         if resume_offset:

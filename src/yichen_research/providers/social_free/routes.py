@@ -15,9 +15,9 @@ from .recovery import Result
 
 
 SOURCES = (
-    "aihot", "apizero", "apizero-archive", "arctic-id", "bili-basic", "bili-suggest", "carryfeed",
+    "apizero", "arctic-id", "bili-basic", "bili-suggest", "carryfeed",
     "douyin-player", "ego", "fediverse", "fx", "fx-zh", "linkedin-embed", "monid", "oembed", "pullpush", "pullpush-id",
-    "tikwm-topic", "uapi", "uapi-live", "wikidata", "xxapi", "ytdlp",
+    "tikwm-topic", "uapi", "uapi-live", "wikidata", "ytdlp",
 )
 
 
@@ -57,11 +57,8 @@ def routes(platform: str, action: str, target: str, options: dict, transport: Ht
                 include_transcript=bool(options.get("include_transcript")))))
             if "BV" in target:
                 paths.append(Route("uapi", lambda: bilibili_post(target, source="uapi", transport=transport)))
-        elif platform == "wechat" and re.fullmatch(cn.ARTICLE, target):
+        elif platform == "wechat" and source == "apizero" and re.fullmatch(cn.ARTICLE, target):
             paths.append(Route("apizero", lambda: cn.public_article(target, transport)))
-            # Archival processing is an explicit operation, never an automatic side effect.
-            if source == "apizero-archive":
-                paths.append(Route(source, lambda: cn.public_article(target, transport, archive=True)))
         elif platform == "threads" and re.fullmatch(discussion.THREAD_LINK, target):
             paths += [Route("fediverse", lambda: discussion.federated(target, action, limit, transport)),
                       Route("carryfeed", lambda: discussion.carryfeed(target, action, limit, include, transport))]

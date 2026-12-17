@@ -121,10 +121,16 @@ A Xiaohongshu note must match the requested ID and provide text or media. A bare
 
 ### Public recovery
 
-Use `--tier free` for all recovery options. Public reads and free diagnostics skip the working directory's `.env`. Only public targets and terms belong in these commands. A separate local archive requires `--tier local`.
+Use `--tier free` for all recovery options. All commands skip the working directory's `.env`. Only public targets and terms belong in these commands. A separate local archive requires `--tier local`.
+
+### Control who receives a request
+
+Run `yichen-research sources` for the free tier's auxiliary hosts, fields and usage notes. Default reads can still share public identifiers, keywords or links with helpers. Use `--tier free --platform-only` to restrict reads to platform HTTP and disable external programs. Obtain consent before enabling general web discovery (`--allow-source anysearch`), X RSS search (`--allow-source nitter`) or WeChat author lookup (`--allow-source carryfeed`). Repeat the flag for each permission.
+
+For client work add `--commercial`. Free reads use platform HTTP and skip Reddit. Merging, aggregation and comment analysis reject restricted evidence. Check rights to the platform, content and intended use separately. With `--explain`, `source_contribution` counts delivered rows, distinct items and restricted rows. `source_chain` records attempted helpers only.
 
 - `--explain` adds `attempts`. Each entry names the zero-based input, platform, logical route, outcome and count. A route may make multiple HTTP requests. `cooldown` skips that route, `retry_after_seconds` is the remaining delay. Keep the first failure visible. `public_login_required`, `public_timeout`, `public_identity_mismatch` and `public_quota_exhausted` describe different failures. A failed body read can still leave a usable link.
-- The `anonymous_index` route sends a public site query to [AnySearch without credentials](https://www.anysearch.com/docs/auth). The [keyless allowance](https://www.anysearch.com/docs/usage-and-rate-limits) is shared by client IP and can change. HTTP 402 pauses this route until the UTC daily reset or a longer server delay. No key, payment or account switch is attempted. `--no-index` disables AnySearch, Wikidata and Algolia's Hacker News search. It still permits public platform tools, feeds and mirrors.
+- The `anonymous_index` route requires `--allow-source anysearch` and sends a public site query to [AnySearch without credentials](https://www.anysearch.com/docs/auth). The [keyless allowance](https://www.anysearch.com/docs/usage-and-rate-limits) is shared by client IP and can change. HTTP 402 pauses this route until the UTC daily reset or a longer server delay. No key, payment or account switch is attempted. `--no-index` disables AnySearch and Wikidata. Public platform tools and feeds remain available.
 - `--within` filters visible post titles and text locally across up to three supplied sources, with up to 30 records requested per profile or collection. Use `post:URL`, `profile:PLATFORM:HANDLE` or `collection:PLATFORM:TARGET` for the same platform. For Channels only, `article:URL` matches embedded public cards in a WeChat article. No keyword is submitted to a search engine. A card cites its parent article. Only matching posts count as results. Trends, suggestions and cards in `leads` can remain when the result count is zero.
 - `photo_posts` is the verified public image-wall subset of a Weibo account. `verified_profile` indicates that a Weibo or LinkedIn profile was read back with a matching identity and name. This describes a lookup, independent of any platform verification badge. `feed_identity` confirms only a Reddit username. `community_feed` and `feed_title` cover public RSS samples. Respect the Reddit non-commercial marker. `topic_posts` requires exact TikTok hashtag evidence. `featured_feed`, `discovery_feed`, `chart_title` and `trend_post` cover their respective feeds. A scope is never evidence of exhaustiveness.
 
@@ -153,7 +159,7 @@ Use `--tier free` for all recovery options. Public reads and free diagnostics sk
 | `embed_link`, `suggestion`, `topic_metadata`, `video_tags`, `related_videos`, `public_favorites`, `related_questions`, `episode_list`, `season_ranking` | References or scoped lists only. A card verifies a link. It conveys no evidence of ad delivery or post body. |
 | `machine_translation_zh` | Requested machine translation in a separate field. Use original text for quotations. |
 
-`--free-source apizero-archive` sends an eligible public URL for third-party archival. Use only for an explicitly authorized archive. Ordinary reads never make that request. A browser read must be opted into with `--browser-read` or `--free-source ego`. Use the browser only where permitted. Neither option is needed by the default free layer.
+Use `--free-source apizero` for explicitly authorised extraction of a public WeChat short link. No third-party archival. A browser read must be opted into with `--browser-read` or `--free-source ego`. Use the browser only where permitted. Neither option is needed by the default free layer.
 
 #### Import public search results
 
@@ -172,7 +178,6 @@ Use the host's independent public search or a permitted existing export. `option
 #### Other verified samples
 
 - `instagram-profile` reads recent posts from a public username matching the search term. A mention, an author name or a URL alone cannot qualify the body. The scope is `recent_posts_sample`.
-- When the general index misses, `hn-stories` sends an eligible public Threads query to Algolia's Hacker News search. Only original Threads posts independently verified by `threads-post` qualify. The scope is `body`, limited to `cited_posts_only`. Use `--no-index` to disable this discovery step.
 - A temporary YouTube channel feed outage may yield `youtube-videos` and `channel_videos_only`. Treat these `recent_posts_sample` rows as a subset with a verified channel ID. Keep playlists and filtered feeds separate.
 - With an authorized browser, Douyin can check a profile name and visible counters on the requested user page when the public API is unavailable. The scope is `visible_profile`. Report approximate counts with their qualifiers.
 

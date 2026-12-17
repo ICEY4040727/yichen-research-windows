@@ -4,17 +4,17 @@ from __future__ import annotations
 import json
 import unittest
 from unittest.mock import Mock
-from urllib.parse import parse_qs, urlsplit
 
+from yichen_research.providers.social_free import meta_posts
 from yichen_research.providers.social_free.adapter import SocialFreeProvider
+from yichen_research.providers.social_free.discovery import PublicSourceError
 from yichen_research.providers.social_free.http_utils import HttpResponse, validate_public_url
 
 IG = "https://www.instagram.com/sample/"
 CODE = "DXExample_1"
 TH = "https://www.threads.com/@other/post/" + CODE
-HN = "hn.algolia.com"
 CAP = "New Sample article in this independently tested project."
-INDEXES = {"api.anysearch.com"}
+INDEX_URL = "https://api.anysearch.com/v1/search"
 
 
 def page(url, blocks, *, og=None, head=""):
@@ -87,40 +87,29 @@ class ProfilePosts(unittest.TestCase):
         tx.assert_not_called()
 
 
-def hints(url=TH, **kw):
-    return [dict({"url": url.replace("threads.com", "threads.net"), "title": "Sample, second-hand claim only"}, **kw)]
-
-
-class CitedLinks(unittest.TestCase):
-    def run_case(self, posts, links=None, status=200, budget=2, **options):
+class ThreadsLinks(unittest.TestCase):
+    def run_case(self, posts, budget=2):
         def request(method, url, headers, body, timeout, redirects):
-            host = urlsplit(url).hostname
-            if host in INDEXES:
-                return HttpResponse(429, url, {}, b"")
-            if host == HN:
-                self.assertEqual((method, body, redirects), ("GET", None, False))
-                self.assertFalse(any(k.lower() in ("authorization", "cookie") for k in headers))
-                params = parse_qs(urlsplit(url).query)
-                self.assertEqual(params["tags"], ["story"])
-                self.assertEqual(params["query"], ["threads.net Sample"])
-                return HttpResponse(status, url, {}, json.dumps(dict(hits=hints() if links is None else links)).encode())
-            if url != TH:
-                raise AssertionError("Unapproved reference destination "+url)
+            self.assertEqual(url, TH)
+            self.assertEqual((method, body, redirects), ("GET", None, False))
+            self.assertFalse(any(k.lower() in ("authorization", "cookie") for k in headers))
             return posts if isinstance(posts, HttpResponse) else page(url, posts)
         wire = Mock(side_effect=request)
-        p = SocialFreeProvider(wire)
-        env = p.search(["threads:Sample"], explain=True, read_limit=budget, **options)
-        return env, [urlsplit(c.args[1]).hostname for c in wire.call_args_list]
+        provider = SocialFreeProvider(wire)
+        provider.candidates = [{"url": TH.replace("threads.com", "threads.net")}, {"url": TH}]
+        result = provider.search(["threads:Sample"], explain=True, read_limit=budget, allow_sources=("anysearch",))
+        self.assertEqual([c.args[1] for c in wire.call_args_list], [TH] if budget else [])
+        return result
 
     def test_only_verified_first_party_body(self):
         row = card(user=dict(username="other"))
-        e, urls = self.run_case([row], links=hints()+hints())
-        self.assertEqual(urls, ["api.anysearch.com", HN, "www.threads.com"])
-        self.assertEqual(e.status, "partial")
-        self.assertEqual([(v.canonical_url, v.text) for v in e.items], [(TH, CAP)])
-        self.assertEqual(e.items[0].extra["content_scope"], "body")
-        self.assertNotIn("second-hand", str(e.to_public_dict()))
-        self.assertIn("cited_posts_only", e.coverage["warnings"])
+        result = self.run_case([row])
+        self.assertEqual(result.status, "partial")
+        self.assertEqual([(v.canonical_url, v.text) for v in result.items], [(TH, CAP)])
+        self.assertEqual(result.items[0].extra["content_scope"], "body")
+        self.assertIn("supplied_links_only", result.coverage["warnings"])
+        self.assertNotIn("cited_posts_only", result.coverage["warnings"])
+        self.assertFalse(self.run_case([row], budget=0).items)
 
     def test_fail_closed(self):
         row = card(user=dict(username="other"))
@@ -128,27 +117,32 @@ class CitedLinks(unittest.TestCase):
                     dict(row, user={"username": "other", "is_private": True}),
                     dict(row, caption={"text": "https://example.com/sample"}),
                     dict(row, caption={"text": "Irrelevant text."})]:
-            self.assertFalse(self.run_case([bad])[0].items)
+            self.assertFalse(self.run_case([bad]).items)
         for response in [page(TH+"/wrong", [row]), page(TH, [row], og=TH+"/wrong"),
                          page(TH, [row], head="<title>Log in to Threads</title>")]:
-            self.assertFalse(self.run_case(response)[0].items)
+            self.assertFalse(self.run_case(response).items)
         for bad in [TH+"?token=fixture", TH+"#x", TH.replace("www.", "www.evil."), TH+"/details",
                     TH.replace("https", "http"), TH.replace("other",".."), TH.replace("threads.com","threads.com@evil.example")]:
-            e, hosts = self.run_case([row], hints(bad))
-            self.assertFalse(e.items)
-            self.assertNotIn("www.threads.com", hosts)
+            wire = Mock(side_effect=AssertionError("invalid post URL"))
+            with self.assertRaises(PublicSourceError) as error:
+                meta_posts.supplied_post("threads", bad, "Sample", wire)
+            self.assertEqual(error.exception.code, "invalid_target")
+            wire.assert_not_called()
 
-    def test_import_disabled_or_budget_zero_stops_new_index(self):
-        for mode in [dict(budget=0), dict(no_index=True)]:
-            result, urls = self.run_case([], **mode)
-            self.assertFalse(result.items)
-            self.assertNotIn(HN, urls)
-        result, urls = self.run_case([], status=429)
-        self.assertFalse(result.items)
-        self.assertEqual(urls.count(HN), 1)
-        self.assertNotIn("www.threads.com", urls)
-        with self.assertRaises(ValueError):
-            validate_public_url("https://mirror.hn.algolia.com/", enforce_allowlist=True)
+    def test_index_outage_never_sends_search_to_hn(self):
+        for status in (429, 503, 200):
+            for options in ({}, {"no_index": True}, {"no_primary_index": True}, {"read_limit": 0}):
+                with self.subTest(status=status, options=options):
+                    wire = Mock(return_value=HttpResponse(status, INDEX_URL, {}, b'{"code":0,"data":{"results":[]}}'))
+                    result = SocialFreeProvider(wire).search(["threads:Sample"], explain=True,
+                                                             allow_sources=("anysearch",), **options)
+                    self.assertFalse(result.items)
+                    disabled = options.get("no_index") or options.get("no_primary_index")
+                    self.assertEqual([c.args[1] for c in wire.call_args_list], [] if disabled else [INDEX_URL])
+                    self.assertNotIn("hn-stories", [a["route"] for a in result.coverage["attempts"]])
+        for host in ("hn.algolia.com", "mirror.hn.algolia.com"):
+            with self.assertRaises(ValueError):
+                validate_public_url("https://" + host + "/", enforce_allowlist=True)
 
 
 class BareLinks(unittest.TestCase):

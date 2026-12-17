@@ -1,6 +1,8 @@
-# Yichen Research 0.12.0
+# Yichen Research 0.13.0
 
 - [中文使用说明](README.zh-CN.md)和[英文说明](README.md)提供安装方法、查询示例和费用边界。
+- 免费层辅助服务、发送字段与授权方式可运行 `sources` 检查。`--tier free --platform-only` 限定平台直连，客户交付加 `--commercial` 并单独核实使用权。
+- 证据导出和补查合并保留用途限制。新增来源时核对目标主机、重定向和贡献归因，运行 `python3 -IB scripts/test_offline.py`。
 - 本版统一 16 个平台与 9 类需求。[社媒层架构约定](docs/architecture.md)定义产品、来源、预算、恢复与逐项交付的边界。
 - 搜账号、合集、热榜分别用 `search --search-type accounts`、`collection`、`hot`。旧计划接口未确认交付类型时停止。
 - 免费结果先交付，缺失项经授权后依次使用 `--review-gaps`、`--quote-gaps`、`--fill-gaps`。视频转写以显式单条预算和整单上限为准。

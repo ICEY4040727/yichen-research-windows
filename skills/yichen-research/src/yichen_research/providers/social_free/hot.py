@@ -15,7 +15,6 @@ and zero API key:
 
 from __future__ import annotations
 
-import html
 import json
 import re
 import urllib.parse
@@ -73,14 +72,12 @@ def _first_value(*values: Any) -> Any:
 
 
 # Each fallback must describe the same type of chart. Never mix videos and hot words.
-_CHART_MIRRORS = {
-    ("bilibili", "hotword"): ("bilibili-hot-search", None),
-    ("bilibili", "search"): ("bilibili-hot-search", None),
-    ("weibo", "all"): ("weibo", "KqndgxeLl9"),
-    ("zhihu", "all"): ("zhihu", "mproPpoq6O"),
-    ("douyin", "all"): ("douyin", "DpQvNABoNE"),
-    ("wechat", "all"): (None, "WnBe01o371"),
-    **{("weibo", b): (None, "Om4ejl3vxE") for b in ("social", "socialevent", "news")},
+_NEWSNOW_BOARDS = {
+    ("bilibili", "hotword"): "bilibili-hot-search",
+    ("bilibili", "search"): "bilibili-hot-search",
+    ("weibo", "all"): "weibo",
+    ("zhihu", "all"): "zhihu",
+    ("douyin", "all"): "douyin",
 }
 
 
@@ -140,29 +137,31 @@ def fetch_hot(
     selected = free_source or SPECIAL_BOARDS.get((plat, board), "")
     routes = [selected] if selected else ["hot"]
     if not selected:
-        if (plat, board) in _CHART_MIRRORS:
-            routes.append("mirrors")
+        if (plat, board) == ("douyin", "all"):
+            routes.append("chart_light")
+        if (plat, board) in _NEWSNOW_BOARDS:
+            routes.append("chart_newsnow")
         if board == "all":
             routes.extend(source for source, platforms in CHART_SOURCES.items() if plat in platforms)
     try:
         for route in routes:
             try:
-                if route == "hot":
+                if not selected and route == "hot":
                     items, raw_payload, meta = fn(limit=limit, board=board, region=region, transport=transport)
-                elif route == "mirrors":
-                    items, raw_payload, meta = _chart_fallback(plat, board, limit, transport, attempts)
+                elif not selected and route == "chart_light":
+                    items, raw_payload, meta = _douyin_light(limit, transport)
+                elif not selected and route == "chart_newsnow":
+                    items, raw_payload, meta = _newsnow(plat, board, limit, transport)
                 else:
                     items, raw_payload, meta = chart(route, plat, board, limit, transport)
                 items = [i for i in items if i.title or i.text]
                 if not items:
                     raise RuntimeError("The public chart returned no entries.")
-                if route != "mirrors":
-                    record(attempts, route, "ok", len(items[:limit]))
+                record(attempts, route, "ok", len(items[:limit]))
                 break
             except OPTIONAL_ERRORS as exc:
                 failure = classify(exc)
-                if route != "mirrors":
-                    record(attempts, route, failure.code, wait=failure.delay or 0)
+                record(attempts, route, failure.code, wait=failure.delay or 0)
                 if route == routes[-1]:
                     raise
     except Exception as exc:
@@ -189,6 +188,7 @@ def fetch_hot(
             "platform": plat,
             "returned": len(items[:limit]),
             "warnings": meta.get("warnings", []),
+            "_source_backend": meta.get("backend"),
         },
         billing={"charged_credits": 0, "charged_usd": 0.0},
         hygiene=compute_hygiene_stats(raw_payload, items[:limit]),
@@ -201,72 +201,23 @@ def _chart_link(url: str, platform: str) -> bool:
         if (parsed.scheme not in {"https", "http"} or parsed.username is not None or
                 parsed.port is not None or detect_platform_from_url(url) != platform):
             return False
-        if platform == "wechat":
-            return parsed.hostname == "mp.weixin.qq.com" and (
-                parsed.path.startswith("/s/") or (parsed.path == "/s" and bool(parsed.query)))
         return True
     except ValueError:
         return False
 
 
-def _tophub_rows(page: str, platform: str, board: str) -> List[Dict[str, Any]]:
-    page = re.sub(r"<script\b[^>]*>.*?</script\s*>|<!--.*?-->", "", page, flags=re.I | re.S)
-    if platform == "weibo" and board != "all" and not re.search(r"<title>\s*微博社会榜", page, re.I):
-        return []
-    # Current tables use plain cells. Older pages wrap titles in a div or use class="al".
-    row = re.compile(r'<td\b[^>]*>\s*(?:<div\b[^>]*>\s*)?<a\b[^>]*\shref=["\x27]([^"\x27]+)["\x27][^>]*>'
-                     r'(.*?)</a\s*>', re.I | re.S)
-    rows = []
-    seen = set()
-    for target, label in row.findall(page):
-        url = html.unescape(target)
-        if url in seen or re.fullmatch(r"\s*<i\b[^>]*>.*?</i>\s*", label, re.I | re.S):
-            continue
-        title = clean_text(strip_html(label))
-        if title and _chart_link(url, platform):
-            rows.append({"title": title, "url": url})
-            seen.add(url)
-    return rows
-
-
-def _chart_fallback(
-    platform: str, board: str, limit: int, transport: HttpTransport, attempts: Optional[List[dict]] = None,
+def _newsnow(
+    platform: str, board: str, limit: int, transport: HttpTransport,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    if (platform, board) == ("douyin", "all"):
-        try:
-            result = _douyin_light(limit, transport)
-            record(attempts, "chart_light", "ok", len(result[0]))
-            return result
-        except OPTIONAL_ERRORS as exc:
-            record(attempts, "chart_light", classify(exc).code)
-    newsnow_id, board_id = _CHART_MIRRORS[(platform, board)]
-    rows: List[Dict[str, Any]] = []
-    source = "newsnow"
-    if newsnow_id:
-        try:
-            nn = transport("GET", f"https://newsnow.busiyi.world/api/s?id={newsnow_id}",
-                           {"Accept": "application/json"}, None, 10.0, True)
-            payload = nn.json() if nn.status == 200 else {}
-            rows = [x for x in payload.get("items") or [] if isinstance(x, dict) and
-                    clean_text(x.get("title")) and _chart_link(str(x.get("url") or ""), platform)]
-            outcome = "ok" if rows else "empty_result" if nn.status == 200 else "public_search_unavailable"
-            record(attempts, "chart_newsnow", outcome, min(len(rows), limit))
-        except OPTIONAL_ERRORS as exc:
-            record(attempts, "chart_newsnow", classify(exc).code)
-            rows = []
-    if not rows and board_id:
-        source = "tophub"
-        try:
-            response = transport("GET", f"https://tophub.today/n/{board_id}", {"User-Agent": DEFAULT_UA}, None, 10.0, True)
-            if response.status == 200:
-                rows = _tophub_rows(response.text(), platform, board)
-            outcome = "ok" if rows else "empty_result" if response.status == 200 else "public_search_unavailable"
-            record(attempts, "chart_tophub", outcome, min(len(rows), limit))
-        except OPTIONAL_ERRORS as exc:
-            record(attempts, "chart_tophub", classify(exc).code)
-            raise
+    newsnow_id = _NEWSNOW_BOARDS[(platform, board)]
+    nn = transport("GET", f"https://newsnow.busiyi.world/api/s?id={newsnow_id}",
+                   {"Accept": "application/json"}, None, 10.0, True)
+    if nn.status != 200:
+        raise RuntimeError(f"NewsNow returned HTTP {nn.status}.")
+    rows = [x for x in nn.json().get("items") or [] if isinstance(x, dict) and
+            clean_text(x.get("title")) and _chart_link(str(x.get("url") or ""), platform)]
     if not rows:
-        raise RuntimeError(f"No matching public chart available for {platform} ({board}).")
+        raise PublicSourceError("empty_result", f"No matching public chart available for {platform} ({board}).")
     items: List[NormalizedItem] = []
     for idx, row in enumerate(rows[:limit], 1):
         extra_obj = row.get("extra") if isinstance(row.get("extra"), dict) else {}
@@ -288,8 +239,8 @@ def _chart_fallback(
                 extra={"hot_rank": idx, "detail_text": clean_text(extra_obj.get("info"))},
             )
         )
-    return items, {"items": rows}, {"backend": f"{platform}_{source}_fallback", "board": board,
-                                    "warnings": [f"chart_fallback_{source}"]}
+    return items, {"items": rows}, {"backend": f"{platform}_newsnow_fallback", "board": board,
+                                    "warnings": ["chart_fallback_newsnow"]}
 
 
 def _douyin_light(limit: int, transport: HttpTransport) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:

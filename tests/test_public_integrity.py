@@ -42,26 +42,33 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(seen,["https://www.rednote.com/en/trends"])
         self.assertIn("topic=AI%20videos",env.items[0].canonical_url)
 
-    def test_mirrors_accept_plain_cells_and_ignore_duplicate_icons_and_foreign_hosts(self):
-        for platform, target, expected in (
-            ("weibo", "https://s.weibo.com/weibo?q=test&amp;Refer=top", "https://s.weibo.com/weibo?q=test&Refer=top"),
-            ("wechat", "https://mp.weixin.qq.com/s/WxTest", "https://mp.weixin.qq.com/s/WxTest"),
-        ):
-            with self.subTest(platform=platform):
-                def get(_method, url, *_):
-                    if "tophub.today" in url:
-                        return response(
-                            '<script>var tpl=\'<td><a href="'+target+'">wrong</a></td>\'</script>'
-                            '<td><a href="https://other.invalid/">bad</a></td>'
-                            '<td><a href="'+target+'">Headline</a></td>'
-                            '<td align="right"><a href="'+target+'"><i>icon</i></a></td>')
-                    if "newsnow" in url:
-                        return response({})
-                    raise TimeoutError("source offline")
-                out = fetch_hot(platform,transport=get)
-                self.assertEqual([(x.title,x.canonical_url) for x in out.items],[("Headline",expected)])
-                self.assertIn("chart_fallback_tophub",out.coverage["warnings"])
-                self.assertIsNone(out.items[0].metrics.get("views"))
+    def test_weibo_newsnow_filters_foreign_hosts_and_ends_the_chain(self):
+        target = "https://s.weibo.com/weibo?q=test&Refer=top"
+        rows = [{"title": "Noise", "url": "https://other.invalid/"},
+                {"title": "Headline", "url": target}]
+        wire = Mock(side_effect=[TimeoutError("source offline"), response({"items": rows})])
+        out = fetch_hot("weibo", transport=wire, limit=1)
+        self.assertEqual([(x.title, x.canonical_url) for x in out.items], [("Headline", target)])
+        self.assertIn("chart_fallback_newsnow", out.coverage["warnings"])
+        self.assertIsNone(out.items[0].metrics.get("views"))
+        self.assertEqual([c.args[1] for c in wire.call_args_list],
+                         ["https://weibo.com/ajax/statuses/hot_band", "https://newsnow.busiyi.world/api/s?id=weibo"])
+
+    def test_curated_articles_deduplicate_links_and_never_request_a_mirror(self):
+        target = "https://mp.weixin.qq.com/s/WxTest"
+        page = ('<a href="https://other.invalid/">bad</a>'
+                f'<a href="{target}">Headline</a><a href="{target}"><i>icon</i></a>')
+        for fixture, expected in [(response(page), [("Headline", target)]), (response("", 503), [])]:
+            with self.subTest(status=fixture.status):
+                wire = Mock(return_value=fixture)
+                out = fetch_hot("wechat", transport=wire)
+                self.assertEqual([(x.title, x.canonical_url) for x in out.items], expected)
+                self.assertEqual([c.args[1] for c in wire.call_args_list], ["https://qnmlgb.tech/"])
+                if expected:
+                    self.assertEqual(out.items[0].extra["content_scope"], "curated_collection")
+                    self.assertIsNone(out.items[0].metrics.get("views"))
+                else:
+                    self.assertEqual(out.status, "failed")
 
     def test_primary_empty_or_bad_json_can_use_only_matching_chart(self):
         for platform,board,link in (
@@ -79,15 +86,16 @@ class ChartTests(unittest.TestCase):
                 self.assertEqual([x.title for x in out.items],["good"])
                 self.assertIn("chart_fallback_newsnow",out.coverage["warnings"])
 
-    def test_social_mirror_requires_social_board(self):
-        for name, count in (("微博社会榜",1),("微博热搜榜",0),("登录",0)):
-            def wire(_method,url,*_):
-                if "tophub" in url:
-                    self.assertTrue(url.endswith("/Om4ejl3vxE"))
-                    return response(f'<title>{name} - 站点</title><td><a href="https://s.weibo.com/weibo?q=a">A</a></td>')
-                return response("",403)
-            result=fetch_hot("weibo",board="social",transport=wire)
-            self.assertEqual(len(result.items),count)
+    def test_social_board_never_substitutes_mirror_or_general_chart(self):
+        for board in ("social", "socialevent", "news"):
+            for fixture, expected in [(response('<a href="/weibo?q=a">A</a>'), ["A"]),
+                                      (response("<title>登录</title>"), []), (response("", 403), [])]:
+                with self.subTest(board=board, status=fixture.status):
+                    wire = Mock(return_value=fixture)
+                    result = fetch_hot("weibo", board=board, transport=wire)
+                    self.assertEqual([i.title for i in result.items], expected)
+                    self.assertEqual([c.args[1] for c in wire.call_args_list],
+                                     ["https://s.weibo.com/top/summary?cate=socialevent"])
 
     def test_topic_units_not_views(self):
         cases = [

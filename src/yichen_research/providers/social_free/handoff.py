@@ -8,6 +8,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List
 
+from ...core.provenance import FLAGS, restrictions
 from .catalog import PLATFORM_TIER_COVERAGE, parse_target_with_platform
 from .discovery import build_site_discovery_query, is_deep_platform_content_url
 from .http_utils import PRIVATE_TEXT, redact_secrets
@@ -92,7 +93,17 @@ def bare_link_supported(platform: str, mode: str) -> bool:
             or (mode == "user" and platform in {"weibo", "linkedin"}))
 
 
-def load_candidates(name: str, expected: Dict[str, Any]) -> List[Dict[str, str]]:
+_USE_FIELDS = frozenset((*FLAGS, "reference_source", "reference_home"))
+
+
+def bare_candidate(row: dict) -> bool:
+    """Use markers are not content. Do not turn other discarded fields into permission to read."""
+    extra = row.get("extra", {})
+    return ("url" in row and row.keys() <= _USE_FIELDS | {"url", "extra"}
+            and isinstance(extra, dict) and extra.keys() <= _USE_FIELDS)
+
+
+def load_candidates(name: str, expected: Dict[str, Any]) -> List[Dict[str, Any]]:
     if name == "-":
         raw = sys.stdin.read(_MAX_BYTES + 1).encode("utf-8")
     else:
@@ -111,6 +122,7 @@ def load_candidates(name: str, expected: Dict[str, Any]) -> List[Dict[str, str]]
             or any(data.get(k) != expected[k] for k in ("platform", "mode", "query"))
             or not isinstance(data.get("results"), list) or len(data["results"]) > 50):
         raise ValueError("Use the plan's exact input object with at most 50 public results.")
+    scope_flags = restrictions(data, free=True)
     rows = []
     for row in data["results"]:
         if not isinstance(row, dict) or not isinstance(row.get("url"), str):
@@ -118,11 +130,14 @@ def load_candidates(name: str, expected: Dict[str, Any]) -> List[Dict[str, str]]
         url = _clean_url(row["url"], data["platform"], data["mode"])
         if not url:
             continue
-        hit = {"url": url}
+        hit: Dict[str, Any] = {"url": url}
         for key in ("title", "description", "author", "published"):
             val = row.get(key)
             if isinstance(val, str) and val.strip() and not PRIVATE_TEXT.search(urllib.parse.unquote(val)):
                 hit[key] = redact_secrets(val[:2500 if key == "description" else 400])
-        if len(hit) > 1 or (set(row) == {"url"} and bare_link_supported(data["platform"], data["mode"])):
+        if len(hit) > 1 or (bare_candidate(row) and bare_link_supported(data["platform"], data["mode"])):
+            # Keep only the derived flags, never legacy URLs or arbitrary imported metadata.
+            hit.update(restrictions(row, free=True))
+            hit.update(scope_flags)
             rows.append(hit)
     return rows

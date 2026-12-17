@@ -9,7 +9,7 @@ from ...core.normalize import extract_metrics, normalize_timestamp
 from .discussion import THREAD_LINK
 from .http_utils import HttpTransport, deep_find_dicts, extract_data_sjs_blocks, extract_meta_tags
 from .platforms_global import _META_NAV_HEADERS
-from .public_data import load, require, response
+from .public_data import require, response
 from .quality import facebook_id, facebook_nodes, literal_post_text, visible_body
 from .recovery import Result
 
@@ -149,23 +149,6 @@ def instagram(name: str, limit: int, transport: HttpTransport) -> Result:
             break
     return items, {"examined": len(rows)}, {"backend": "scoped_feed", "warnings": ["scoped_feed_only",
                                                                                      "public_feed_sample"]}
-
-
-def threads_references(term: str, transport: HttpTransport) -> Result:
-    """Look only at public HN story destinations. Discard discussion, headline and snippets."""
-    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{1,63}", term), "invalid_target")
-    data = load(transport, "https://hn.algolia.com/api/v1/search", {
-        "query": "threads.net " + term, "hitsPerPage": 20, "tags": "story", "typoTolerance": "false",
-        "attributesToRetrieve": "title,url,created_at_i", "attributesToHighlight": ""})
-    require(isinstance(data.get("hits"), list), "public_parse_failed")
-    links = {}
-    for row in data["hits"][:20]:
-        if not isinstance(row, dict):
-            continue
-        match = re.fullmatch(THREAD_LINK, str(row.get("url") or ""))
-        if match and username(match[1]) and re.fullmatch(r"[a-zA-Z0-9_-]{8,14}", match[2]):
-            links.setdefault(match[2], "https://www.threads.com/@" + match[1] + "/post/" + match[2])
-    return list(links.values()), {}, {}
 
 
 def threads_post(url: str, term: str, transport: HttpTransport) -> Result:

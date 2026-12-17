@@ -30,7 +30,7 @@ class PersonTests(unittest.TestCase):
         wire = Mock(return_value=html(end or self.base, data, og=og))
         p = SocialFreeProvider(wire)
         p.candidates = [{"url": link or self.base, "title": self.person["name"]}]
-        res = p.search(["linkedin:Test User"], search_type="user", limit=1, read_limit=1)
+        res = p.search(["linkedin:Test User"], allow_sources=("anysearch",), search_type="user", limit=1, read_limit=1)
         self.assertLessEqual(wire.call_count, 1)
         return [i for i in res.items if i.extra.get("content_scope") == "verified_profile"]
 
@@ -192,6 +192,7 @@ class PageTests(unittest.TestCase):
             return reply or index(dict(title=self.title, url=url, snippet=self.paragraph))
         wire = Mock(side_effect=http)
         free = SocialFreeProvider(wire)
+        free.allow_sources = ("anysearch",)
         name = "zhihu" if "zhihu" in url else "xiaohongshu"
         if supplied:
             free.candidates = [{"title": self.title, "url": url}]
@@ -256,7 +257,7 @@ class NoteRecoveryTests(unittest.TestCase):
         if supplied:
             provider.candidates = [row]
         with empty_feed(), patch.object(provider, "_fetch_one", return_value=([title], {}, {})) as native:
-            env = provider.search(["douyin:科普"], limit=1, read_limit=budget, **opts)
+            env = provider.search(["douyin:科普"], allow_sources=("anysearch",), limit=1, read_limit=budget, **opts)
         self.assertLessEqual(native.call_count, budget)
         for call in wire.call_args_list:
             self.assertEqual(call.args[1], d.ANYSEARCH_PUBLIC_URL)
@@ -381,7 +382,7 @@ class SearchPriorityTests(unittest.TestCase):
         page = html(base + "testquser", {"@type": "Person", "url": base + "testquser", "name": "Test User",
                                           "description": "Independent profile"})
         wire = Mock(side_effect=[index(*(dict(title=n, url=u, snippet=n) for n, u in zip(names, urls))), page])
-        env = SocialFreeProvider(wire).search(["linkedin:Test User"], search_type="user", limit=2, read_limit=1)
+        env = SocialFreeProvider(wire).search(["linkedin:Test User"], allow_sources=("anysearch",), search_type="user", limit=2, read_limit=1)
         self.assertEqual(env.items[0].canonical_url, base + "testquser")
         self.assertEqual(env.items[0].extra["content_scope"], "verified_profile")
         self.assertEqual(wire.call_count, 2)
@@ -397,7 +398,7 @@ class SearchPriorityTests(unittest.TestCase):
         p = SocialFreeProvider(Mock(side_effect=http))
         with patch("yichen_research.providers.social_free.adapter.x_search_nitter_rss",
                    side_effect=d.PublicSourceError("empty_result", "none")):
-            env = p.search(["x:Subject"], read_limit=2)
+            env = p.search(["x:Subject"], read_limit=2, allow_sources=("anysearch",))
         self.assertFalse(env.items)
         self.assertEqual(p.transport.call_count, 2)
         self.assertEqual(p.transport.call_args_list[-1].args[1], d.ANYSEARCH_PUBLIC_URL)

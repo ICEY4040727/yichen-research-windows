@@ -21,6 +21,7 @@ from .core.normalize import render_envelope_markdown
 from .core.registry import default_registry
 from .core.state import IncrementalCursorStore, aggregate_for_agent
 from .core.products import PRODUCTS, requested_products
+from .core.provenance import enforce, nested_limits, restrictions
 from .core.matrix import matrix_view, render_matrix
 from .core.attribution import report_products
 from .providers.social_free.catalog import (PLATFORM_FUNCTION_MATRIX, paid_availability,
@@ -28,6 +29,7 @@ from .providers.social_free.catalog import (PLATFORM_FUNCTION_MATRIX, paid_avail
 from .providers.social_free.http_utils import redact_secrets as _redact_secrets
 from .providers.social_free.handoff import load_candidates, plan
 from .providers.social_free.routes import SOURCES
+from .providers.social_free import source_policy
 from .providers.social_sba.client import ARTICLE_PRODUCTS, SocialBatchError
 from .providers.social_sba.receipts import cli_delivery, confirm_delivery
 from .providers.social_tiered.search_scope import (LIST_ACTIONS, canonical_queries,
@@ -36,7 +38,10 @@ from .providers.social_tiered.search_scope import (LIST_ACTIONS, canonical_queri
 
 def _autoload_dotenv(dotenv_path: Optional[Path] = None) -> Dict[str, str]:
     """Load missing settings. Keep a disk-sourced paid key local to this registry."""
-    target = dotenv_path or (Path.cwd() / ".env")
+    # Ambient working directories may contain untrusted CLI, proxy or credential settings.
+    if dotenv_path is None:
+        return {}
+    target = dotenv_path
     if not target.is_file():
         return {}
     provider_options: Dict[str, str] = {}
@@ -105,6 +110,11 @@ def _acknowledge_output() -> None:
 
 def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
     """Do not mark unseen rows as read or release a batch on interrupted output."""
+    if getattr(args, "commercial", False):
+        for item in envelope.items:
+            enforce(item.extra, True)
+            if item.provider_id == "social_free" and item.platform == "reddit":
+                raise ValueError("Free Reddit results are non-commercial.")
     original = envelope.items
     delivered = False
 
@@ -157,7 +167,8 @@ def _saved_profile(item: NormalizedItem) -> bool:
 
 def _item_from_dict(raw: Dict[str, Any]) -> NormalizedItem:
     # Saved output is never a live provider. Check only the exported fields on import.
-    public = raw.get("provider_id") in (None, "social_free") and raw.get("source_domain") in (None, "social")
+    public = (raw.get("provider_id") in (None, "social_free") and raw.get("source_domain") in (None, "social")
+              and (raw.get("provider_id") == "social_free" or raw.get("source_tier") not in ("official", "sba")))
     item = NormalizedItem(
         source_domain=str(raw.get("source_domain") or "social"),
         provider_id="saved_public" if public else "saved_other",
@@ -177,6 +188,7 @@ def _item_from_dict(raw: Dict[str, Any]) -> NormalizedItem:
         missing_fields=list(raw.get("missing_fields") or []),
         extra=dict(raw["extra"]) if isinstance(raw.get("extra"), dict) else {},
     )
+    item.extra.update(restrictions(raw, free=public))
     proof = item.public_evidence()
     scope = item.extra.get("content_scope")
     if ((scope == "visible_profile" and not _saved_profile(item))
@@ -248,6 +260,12 @@ def build_parser() -> argparse.ArgumentParser:
     shared_opts.add_argument("--stream", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 
     for group in (parser, shared_opts):
+        group.add_argument("--commercial", action="store_true", default=argparse.SUPPRESS,
+                           help="Exclude restricted evidence and auxiliary free services. Verify underlying rights separately.")
+        group.add_argument("--platform-only", action="store_true", default=argparse.SUPPRESS,
+                           help="Free tier only. Block auxiliary hosts and external programs.")
+        group.add_argument("--allow-source", action="append", choices=source_policy.OPT_IN, default=argparse.SUPPRESS,
+                           help="Allow one additional recipient. Repeat for more. See sources.")
         group.add_argument("--no-index", "--no-public-index", action="store_true", default=argparse.SUPPRESS,
                            help="Free tier only. Disable all built-in public indexes")
         group.add_argument("--no-primary-index", action="store_true", default=argparse.SUPPRESS,
@@ -256,9 +274,6 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Opt into ego-flow for visible text on supported public posts and Zhihu or Douyin profiles in the free tier")
         group.add_argument("--allow-monid", action="store_true", default=argparse.SUPPRESS,
                            help="Allow Monid SFT to supplement short free searches on Reddit, YouTube or TikTok")
-        group.add_argument("--allow-aihot", action="store_true", default=argparse.SUPPRESS,
-                           help="Opt in to AIHOT links as a last resort for one free X content query. "
-                                "Personal/public-interest noncommercial or internal use. See setup x for terms.")
         group.add_argument("--free-source", choices=SOURCES, default=argparse.SUPPRESS,
                            help="Free tier only. Run one supplemental source without automatic failover")
         group.add_argument("--explain", action="store_true", default=argparse.SUPPRESS,
@@ -267,12 +282,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     p_proof = sub.add_parser("analyze-comments",
                              help="Offline. Deduplicate and cite detailed comment exports from any platform")
+    p_proof.add_argument("--commercial", action="store_true", default=argparse.SUPPRESS,
+                         help="Reject restricted evidence before writing output")
     p_proof.add_argument("files", nargs="+",
                          help="Detailed comment CSV files (csv_items), a saved plan-status JSON, or - for stdin")
     p_proof.add_argument("--evidence-csv", metavar="NEW_FILE", help="Save formula-safe evidence without overwriting")
 
     p_setup = sub.add_parser("setup", parents=[shared_opts], help="Show offline public sources, limits and official prerequisites")
     p_setup.add_argument("platform", nargs="?", default="all", help="Platform name, meta, or all (default)")
+    sub.add_parser("sources", parents=[shared_opts], help="List auxiliary recipients, activation and usage restrictions offline")
     p_doc = sub.add_parser("doctor", parents=[shared_opts], help="Check readiness across Free, Official, and Paid tiers")
     p_doc.add_argument("--live", action="store_true", help="Read-only checks for the selected tier. Official probes may consume quota")
 
@@ -416,6 +434,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_agg.add_argument("--top-n", type=int, default=15)
 
     merge = sub.add_parser("merge-gaps", help="Combine a saved public review and its settled supplement offline")
+    merge.add_argument("--commercial", action="store_true", default=argparse.SUPPRESS,
+                       help="Reject restricted evidence in both the review and supplement.")
     merge.add_argument("--original-supplement", help="Original saved response for legacy batches")
     merge.add_argument("free_json")
     merge.add_argument("supplement_json")
@@ -454,6 +474,20 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 raise SocialBatchError(f"Conflicting options: --provider {args.provider} and --tier {args.tier}.",
                                        status_code=400, code="tier_conflict")
             args.tier = forced
+        args.commercial = getattr(args, "commercial", False)
+        platform_only = getattr(args, "platform_only", False)
+        sharing = getattr(args, "allow_source", [])
+        if args.command == "sources":
+            _emit(source_policy.catalog())
+            return 0
+        if (sharing or platform_only) and (args.tier != "free" or args.command not in
+                {"search", "collection", "posts", "profiles", "comments", "preview", "hot", "doctor"}):
+            raise ValueError("Use sharing options only on --tier free reads.")
+        if args.commercial and (args.tier == "local" or (args.tier == "auto" and getattr(args, "max_credits", None))):
+            raise ValueError("Choose an explicit authorised tier for commercial work. No automatic purchases.")
+        if (platform_only or args.commercial) and (sharing or any(getattr(args, flag, None) for flag in
+                ("browser_read", "allow_monid", "free_source", "cache_hours", "candidates", "within"))):
+            raise ValueError("Do not combine platform-only or commercial reads with external helpers or cached links.")
         if args.command == "quote" and args.intent is None:
             from . import task_plan
             if args.check_reuse or any(vars(args)[k] is not None for k in task_plan.QUOTE_EXTRA):
@@ -521,10 +555,14 @@ def _run(argv: Optional[List[str]] = None) -> int:
         offline_plan = getattr(args, "plan", False)
         no_index = getattr(args, "no_index", False)
         no_primary_index = getattr(args, "no_primary_index", False)
+        if no_primary_index:
+            no_index = True
+            print("--no-primary-index now disables all built-in indexes. Use --no-index.", file=sys.stderr)
+        if "anysearch" in sharing and no_index:
+            raise ValueError("Cannot allow AnySearch with --no-index.")
         explain = getattr(args, "explain", False)
         source = getattr(args, "free_source", "")
         browser_read = getattr(args, "browser_read", False)
-        allow_aihot = getattr(args, "allow_aihot", False)
         allow_monid = getattr(args, "allow_monid", False)
         if getattr(args, "inputs", None) is not None and not getattr(args, "quote_gaps", None):
             raise ValueError("--inputs requires --quote-gaps.")
@@ -540,24 +578,12 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 source = args.free_source = ""
         if allow_monid or source == "monid":
             if (args.tier != "free" or args.command not in {"search", "posts", "profiles", "comments", "collection"}
-                    or allow_monid and (source or args.command != "search") or allow_aihot or no_index
+                    or allow_monid and (source or args.command != "search") or no_index
                     or browser_read or supplied is not None or within or cache_hours or has_cursor or offline_plan
                     or getattr(args, "sort", "relevance") != ("popular" if args.command == "comments" else "relevance")
                     or getattr(args, "search_type", "content") != "content"
                     or getattr(args, "include_media", False) or getattr(args, "include_replies", False)):
                 raise ValueError("Use Monid only for public free reads with default filters and no history or imports.")
-        if source == "aihot" or allow_aihot:
-            from .providers.social_free.references import aihot_query
-            if (args.tier != "free" or args.command != "search" or (source and allow_aihot)
-                    or no_index or offline_plan or supplied is not None or within or cache_hours
-                    or browser_read or args.state_file or args.stream or args.search_type != "content"
-                    or args.region or args.location or args.sort != "relevance" or len(args.query) != 1
-                    or not 1 <= args.read_limit <= 10):
-                raise ValueError("AIHOT requires one free X content query and a positive read budget. "
-                                 "Do not combine both switches, imports, history, filters or --no-index.")
-            platform, term = parse_target_with_platform(args.query[0], args.platform)
-            if platform != "x" or not aihot_query(term):
-                raise ValueError("Supply a public X search term without a link, handle or credential.")
         if browser_read and (source or args.tier != "free" or args.command not in {"posts", "profiles", "preview", "search"}
                              or offline_plan or within or has_cursor or cache_hours):
             raise ValueError("Use --browser-read with --tier free posts, profiles, preview or search without history or cursors.")
@@ -644,7 +670,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
                     raise ValueError("Check the original receipt, batch ID and results.")
                 for field in ("supplement_inputs", "supplement_plan"):
                     paid[field] = original.get(field)
-            _emit(merge_gaps(free, paid))
+                paid.update(nested_limits(original))
+            _emit(merge_gaps(free, paid, commercial=args.commercial))
             return 0
         if args.tier != "free" and args.command != "aggregate" and (args.command != "matrix" or args.live):
             provider_options = _autoload_dotenv()
@@ -673,6 +700,11 @@ def _run(argv: Optional[List[str]] = None) -> int:
             if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
                 raise ValueError("Input JSON must be an object containing an 'items' list.")
             items = [_item_from_dict(it) for it in raw["items"] if isinstance(it, dict)]
+            parent = restrictions(raw)
+            enforce(parent, args.commercial)
+            for item in items:
+                item.extra.update(parent)
+                enforce(item.extra, args.commercial)
             summary = aggregate_for_agent(items, token_budget=args.token_budget, top_n=args.top_n)
             # Keep evidence gaps and recovery information when shortening a public result.
             source = {key: raw[key] for key in ("status", "batch_id", "next_offset", "warnings", "follow_up",
@@ -696,6 +728,13 @@ def _run(argv: Optional[List[str]] = None) -> int:
         # Public discovery never exposes optional private local bridge IDs.
         reg = default_registry(base_url=args.base_url, include_local=False, **provider_options)
 
+        if sharing or platform_only or args.commercial:
+            free = reg.get("social_free")
+            free.allow_sources = tuple(sharing)
+            free.commercial = args.commercial
+            free.platform_only = platform_only
+            if args.commercial and args.tier == "auto" and reg.get("social").local.auto_enabled:
+                raise ValueError("Select an explicit tier without local bridges for commercial work.")
         reg.get("social_sba").receipt_dir = Path(os.environ.get("YICHEN_RESEARCH_STATE_DIR") or ".research-state").absolute()
         if getattr(args, "fill_gaps", None) is not None:
             return _deliver(gap_quote.fill_gaps(args, reg.get("social_sba")), args)
@@ -705,7 +744,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
             args._gap_review = Review(args)
             reg.get("social_free").gap_review = args._gap_review
 
-        if args.tier == "free" and (allow_monid or browser_read or source or allow_aihot or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
+        if args.tier == "free" and (allow_monid or browser_read or source or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
             free = reg.get("social_free")
             free.within = within or []
             free.no_index = bool(no_index or within)
@@ -713,7 +752,6 @@ def _run(argv: Optional[List[str]] = None) -> int:
             free.explain = explain
             free.free_source = source
             free.allow_monid = allow_monid
-            free.allow_aihot = allow_aihot
             free.browser_read = browser_read
             free.cache_hours = cache_hours
             free.recheck_cache = recheck

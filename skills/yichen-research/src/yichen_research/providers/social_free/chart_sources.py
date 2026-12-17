@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import time
 from typing import Any, Dict, List, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
@@ -24,7 +23,6 @@ _LINKS = {
 CHART_SOURCES = {
     "uapi": set(_LINKS),
     "apizero": {"bilibili", "zhihu", "weibo"},
-    "xxapi": {"douyin"},
 }
 SPECIAL_BOARDS = {("douyin", "music-archive"): "douyin-music",
                   ("x", "global-links"): "getdaytrends"}
@@ -35,38 +33,29 @@ def chart(source: str, platform: str, board: str, limit: int, transport: HttpTra
         require(SPECIAL_BOARDS[platform, board] == source, "unsupported_filter")
         return _music(limit, transport) if platform == "douyin" else _global_links(limit, transport)
     require(board == "all" and platform in CHART_SOURCES.get(source, set()), "unsupported_filter")
-    stamp = None
     if source == "uapi":
         data = load(transport, "https://uapis.cn/api/v1/misc/hotboard", {"type": platform})
         require(data.get("type") == platform)
         stamp = fresh(data.get("update_time"))
         rows = data.get("list") or []
-    elif source == "apizero":
+    else:  # apizero
         data = apizero(transport, "hot-search", {"platform": platform, "limit": min(20, limit), "timeout": 10})
         stamp = fresh(data.get("generated_at"))
         selected = (data.get("platforms") or {}).get(platform) or {}
         require(platform not in (data.get("failed_platforms") or []), "empty_result")
         rows = selected.get("items") or []
-    else:
-        data = load(transport, "https://v2.xxapi.cn/api/douyinhot")
-        require(str(data.get("code")) in {"200", "0"}, "public_parse_failed")
-        rows = data.get("data") or []
-        # Event timestamps cannot establish the update time of a chart.
-        require(any(isinstance(r, dict) and type(r.get("event_time")) is int
-                    and -300 <= time.time() - r["event_time"] <= 86400 for r in rows), "public_stale")
     seen, urls = set(), set()
     items = []
     for row in rows:
         if not isinstance(row, dict) or len(items) >= limit:
             continue
-        title = visible_body(row.get("word" if source == "xxapi" else "title"))
+        title = visible_body(row.get("title"))
         if not title or title.casefold() in seen:
             continue
-        link = ("https://www.douyin.com/search/" + quote(title, safe="") if source == "xxapi"
-                else str(row.get("url") or ""))
+        link = str(row.get("url") or "")
         if link in urls or PRIVATE_TEXT.search(unquote(link)) or not re.fullmatch(_LINKS[platform], link):
             continue
-        rank = row.get({"xxapi": "position", "apizero": "rank", "uapi": "index"}[source])
+        rank = row.get("index" if source == "uapi" else "rank")
         attrs = {"public_source": source, "content_scope": "aggregated_chart", "chart_updated_at": stamp}
         if type(rank) is int and 0 < rank <= 1000:
             attrs["hot_rank"] = rank
@@ -78,8 +67,6 @@ def chart(source: str, platform: str, board: str, limit: int, transport: HttpTra
             item_id=urlsplit(link).path.rstrip("/").split("/")[-1] if is_video else None, extra=attrs))
     require(items, "empty_result")
     warnings = ["chart_fallback_" + source]
-    if not stamp:
-        warnings.append("chart_time_unconfirmed")
     return items, {"count": len(items)}, {"backend": source, "warnings": warnings, "partial": True}
 
 

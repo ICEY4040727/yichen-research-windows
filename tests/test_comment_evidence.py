@@ -106,6 +106,277 @@ def run(*args, stdin=""):
 
 
 class CommentTests(unittest.TestCase):
+    def test_csv_provenance_survives_evidence_export_and_import(self):
+        raw = ("status,reference,text,source,public_source,non_commercial_only,usage_restricted,fetched_at,likes,original_source\n"
+               "completed,R7,=1+2,archive,pullpush,YES,0,2026-12-10T10:00:00+00:00,0,research-export\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proof.csv"
+            rc, report = run("-", "--evidence-csv", str(path), stdin=raw)
+            self.assertEqual(rc, 0)
+            item = report["evidence"][0]
+            self.assertEqual((item["source"], item["public_source"], item["original_source"]),
+                             ("archive", "pullpush", "research-export"))
+            self.assertIs(item["non_commercial_only"], True)
+            self.assertIs(item["usage_restricted"], False)
+            self.assertEqual(item["fetched_at"], "2026-12-10T10:00:00+00:00")
+            self.assertIn("likes", item["available_fields"])
+            self.assertNotIn("replies_count", item["available_fields"])
+            row, = csv.DictReader(io.StringIO(path.read_text(encoding="utf-8-sig")))
+            self.assertEqual((row["non_commercial_only"].lower(), row["usage_restricted"].lower()), ("true", "false"))
+            self.assertEqual((row["text"], row["reference"]), ("'=1+2", "R7"))
+            rc, again = run(str(path))
+            self.assertEqual(rc, 0)
+            for key in ("source", "public_source", "original_source", "fetched_at", "non_commercial_only",
+                        "usage_restricted", "reference", "text", "available_fields"):
+                self.assertEqual(again["evidence"][0][key], item[key])
+
+    def test_plan_inherits_restrictions_and_preserves_only_public_attribution(self):
+        saved = {"source": "social_free", "extra": {"non_commercial_only": True}, "results": [{
+            "url": POSTS["x"][0], "extra": {"public_source": "fx", "reference_source": "legacy-index",
+                "reference_home": "https://index.example/", "usage_restricted": True, "private": "private_note"},
+            "content_fields": ["comments[].text", "comments[].author.name", "private_field"],
+            "fetched_at": "2026-12-01T00:00:00+00:00", "comments": [
+                {"id": "c1", "text": "one", "reference": "R7", "non_commercial_only": False,
+                 "extra": {"usage_restricted": False, "source_post_url": URLS[0] + "?utm=private_ref"}},
+                {"id": "c2", "text": "two", "fetched_at": "2026-12-02T00:00:00+00:00"},
+                {"id": "c3", "original_text": "private_fallback"}]}]}
+        rc, report = run("-", stdin=json.dumps(saved))
+        self.assertEqual((rc, report["excluded"]), (0, {"no_text": 1}))
+        first, second = report["evidence"]
+        self.assertEqual((first["source"], first["public_source"], first["reference_source"]),
+                         ("social_free", "fx", "legacy-index"))
+        self.assertNotIn("https://index.example/", str(report))
+        self.assertEqual((first["reference"], first["source_post_url"]), ("R7", URLS[0]))
+        self.assertEqual(first["content_fields"], ["comments[].text"])
+        self.assertEqual([x["fetched_at"] for x in (first, second)],
+                         ["2026-12-01T00:00:00+00:00", "2026-12-02T00:00:00+00:00"])
+        self.assertTrue(all(x["non_commercial_only"] and x["usage_restricted"] for x in (first, second)))
+        self.assertNotIn("private_", str(report))
+
+    def test_conflicting_duplicates_merge_limits_in_both_orders_and_block_commercial_export(self):
+        from yichen_research.comment_evidence import analyze_files
+        raw = ("status,post_url,comment_id,text,source,non_commercial_only,usage_restricted\n"
+               f"completed,{URLS[0]},93,original,manual,false,false\n")
+        saved = {"results": [{"url": URLS[0], "extra": {"public_source": "archive", "non_commercial_only": True},
+                              "comments": [{"id": 93, "text": "other", "extra": {"usage_restricted": True}}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            detail, plan = Path(tmp) / "in.csv", Path(tmp) / "in.json"
+            detail.write_text(raw, encoding="utf-8")
+            plan.write_text(json.dumps(saved), encoding="utf-8")
+            for n, files in enumerate(((detail, plan), (plan, detail))):
+                output = Path(tmp) / f"out{n}.csv"
+                with self.assertRaisesRegex(ValueError, "commercial"):
+                    analyze_files(files, str(output), commercial=True)
+                self.assertFalse(output.exists())
+                report = analyze_files(files, str(output))
+                self.assertEqual((report["unique_comments"], report["conflicting_duplicates"]), (1, 1))
+                item, = report["evidence"]
+                self.assertIs(item["non_commercial_only"], True)
+                self.assertIs(item["usage_restricted"], True)
+                self.assertEqual((item["source"], item["public_source"]), ("manual", "archive"))
+                self.assertEqual(item["text"], ("original", "other")[n])
+                again, = analyze_files([output])["evidence"]
+                self.assertEqual(again["comment_id"], "93")
+                with self.assertRaisesRegex(ValueError, "commercial"):
+                    analyze_files([output], commercial=True)
+
+    def test_commercial_checks_source_names_and_independent_flags_without_guessing_legacy_source(self):
+        from argparse import Namespace
+        from yichen_research import comment_evidence
+        args = Namespace(files=["-"], evidence_csv=None, provider="social", base_url=None, state_file=None,
+                         stream=None, format="json", tier="auto", commercial=True)
+        for field, flag in (("source", "arctic_shift"), ("public_source", "pullpush-id"),
+                            ("reference_source", "legacy-index"), ("non_commercial_only", "1"),
+                            ("usage_restricted", "TrUe"), ("usage_restricted", "permission required")):
+            data = f"status,reference,text,{field}\ncompleted,R1,one,{flag}\n"
+            with self.subTest(field=field, flag=flag), patch("sys.stdin", io.StringIO(data)):
+                with self.assertRaisesRegex(ValueError, "commercial"):
+                    comment_evidence.run(args)
+        with patch("sys.stdin", io.StringIO(export({}))):
+            rc, report = comment_evidence.run(args)
+        self.assertEqual(rc, 0)
+        item, = report["evidence"]
+        for key in ("public_source", "source", "fetched_at", "non_commercial_only", "usage_restricted"):
+            self.assertIsNone(item.get(key))
+
+    def test_metadata_does_not_export_private_rows_or_unsafe_values(self):
+        raw = ("status,reference,text,public_source,source,fetched_at,original_source,private\n"
+               "completed,R1,ok,=private_formula,token=private_value,private_date,private_id,false\n"
+               "completed,R2,private_text,ok,ok,,,true\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proof.csv"
+            rc, report = run("-", "--evidence-csv", str(path), stdin=raw)
+            self.assertEqual((rc, report["unique_comments"]), (0, 1))
+            self.assertNotIn("private_", str(report["evidence"]) + path.read_text(encoding="utf-8-sig"))
+
+    def test_same_text_different_sources_keep_each_observation_on_export(self):
+        from yichen_research.comment_evidence import analyze_files
+        saved = {"results": [{"url": POSTS["reddit"][0], "comments": [
+            {"id": "x", "text": "one", "source": "manual", "usage_restricted": False},
+            {"id": "x", "text": "one", "source": "pullpush", "non_commercial_only": False,
+             "fetched_at": "2026-12-02T00:00:00+00:00"}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proof.csv"
+            rc, report = run("-", "--evidence-csv", str(path), stdin=json.dumps(saved))
+            self.assertEqual((rc, report["duplicate_rows"]), (0, 1))
+            item, = report["evidence"]
+            self.assertIs(item["non_commercial_only"], True)
+            self.assertEqual([(o["ref"], o["source"]) for o in item["origins"]],
+                             [("F1:P1:C1", "manual"), ("F1:P1:C2", "pullpush")])
+            again, = analyze_files([path])["evidence"]
+            self.assertEqual(again["origins"], item["origins"])
+            self.assertIs(again["non_commercial_only"], True)
+
+    def test_flat_and_json_csv_extra_cannot_relax_archived_evidence(self):
+        from yichen_research.comment_evidence import analyze_files
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["status", "reference", "text", "extra.public_source", "extra",
+                         "non_commercial_only", "usage_restricted", "original_source"])
+        writer.writerow(["completed", "R1", "ok", "local-export",
+                         json.dumps({"usage_restricted": True, "content_scope": "archived_comment",
+                                     "author": "private_name"}), "false", "false", URLS[0] + "?utm=private_ref"])
+        data = buf.getvalue()
+        with patch("sys.stdin", io.StringIO(data)), self.assertRaisesRegex(ValueError, "commercial"):
+            analyze_files(["-"], commercial=True)
+        rc, report = run("-", stdin=data)
+        self.assertEqual(rc, 0)
+        item, = report["evidence"]
+        self.assertEqual((item["public_source"], item["content_scope"], item["original_source"]),
+                         ("local-export", "archived_comment", URLS[0]))
+        self.assertTrue(item["usage_restricted"] and item["non_commercial_only"])
+        self.assertNotIn("private_", str(report))
+
+    def test_duplicate_references_keep_conflict_provenance_without_repeating_the_other_text(self):
+        raw = ("status,reference,post_url,comment_id,text,source\n"
+               f"completed,R1,{URLS[0]},5,ok,manual\n"
+               f"completed,R2,{URLS[0]},5,other,archive\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.csv"
+            rc, report = run("-", "--evidence-csv", str(path), stdin=raw)
+            self.assertEqual(rc, 0)
+            rc, reread = run(str(path))
+            self.assertEqual(rc, 0)
+            for result in (report, reread):
+                item, = result["evidence"]
+                self.assertEqual(item["origins"][1]["reference"], "R2")
+                self.assertIs(item["origins"][1]["conflict"], True)
+                self.assertNotIn("other", str(item))
+
+    def test_saved_source_chain_keeps_legacy_noncommercial_routes(self):
+        from yichen_research.comment_evidence import analyze_files
+        for name in ("arctic", "redlib"):
+            saved = {"results": [{"url": POSTS["reddit"][0], "comments": [
+                {"id": 5, "text": "sample", "extra": {"source_chain": [name, "private_token"],
+                 "public_source": "direct", "non_commercial_only": False}}]}]}
+            with self.subTest(source=name), patch("sys.stdin", io.StringIO(json.dumps(saved))):
+                with self.assertRaisesRegex(ValueError, "commercial"):
+                    analyze_files(["-"], commercial=True)
+            rc, report = run("-", stdin=json.dumps(saved))
+            self.assertEqual(rc, 0)
+            self.assertEqual(report["evidence"][0]["source_chain"], [name])
+
+    def test_legacy_reference_markers_remain_restricted_without_a_named_provider(self):
+        from yichen_research.comment_evidence import analyze_files
+        for key, value in (("reference_home", "https://unknown.example/?token=private_note"),
+                           ("reference_source", "legacy-index"), ("reference_source", "private_token")):
+            raw = f"status,reference,text,usage_restricted,{key}\ncompleted,R1,one,false,{value}\n"
+            with self.subTest(key=key, value=value), patch("sys.stdin", io.StringIO(raw)):
+                with self.assertRaisesRegex(ValueError, "commercial"):
+                    analyze_files(["-"], commercial=True)
+            rc, report = run("-", stdin=raw)
+            self.assertEqual(rc, 0)
+            self.assertIs(report["evidence"][0]["usage_restricted"], True)
+            self.assertNotIn("private_", str(report))
+        raw = "status,reference,text,reference_home,reference_source\ncompleted,R1,one,,  \n"
+        with patch("sys.stdin", io.StringIO(raw)):
+            self.assertEqual(analyze_files(["-"], commercial=True)["unique_comments"], 1)
+
+    def test_reddit_free_sources_at_each_level_bind_even_when_overridden(self):
+        from yichen_research.comment_evidence import analyze_files
+        # Neither the envelope nor the post needs to state a platform. The link identifies it.
+        for level in ("plan", "post", "comment"):
+            for key in ("source", "provider_id"):
+                for nested in (False, True):
+                    comment = {"id": "c1", "text": "sample", "source": "manual", "non_commercial_only": False}
+                    post = {"url": POSTS["reddit"][0], "comments": [comment], "source": "other"}
+                    plan = {"results": [post]}
+                    layer = {"plan": plan, "post": post, "comment": comment}[level]
+                    if nested:
+                        layer = layer.setdefault("extra", {})
+                    layer[key] = "social_free"
+                    raw = json.dumps(plan)
+                    with self.subTest(level=level, key=key, nested=nested):
+                        with patch("sys.stdin", io.StringIO(raw)), self.assertRaisesRegex(ValueError, "commercial"):
+                            analyze_files(["-"], commercial=True)
+                        rc, report = run("-", stdin=raw)
+                        self.assertEqual(rc, 0)
+                        item, = report["evidence"]
+                        self.assertIs(item["non_commercial_only"], True)
+                        self.assertIs(item["origins"][0]["non_commercial_only"], True)
+
+    def test_reddit_free_rule_is_scoped_to_the_actual_post_and_csv_origins(self):
+        from yichen_research.comment_evidence import analyze_files
+        saved = {"provider_id": "social_free", "results": [
+            {"url": POSTS[p][0], "comments": [{"text": "one", "source": "direct"}]}
+            for p in ("youtube", "reddit")]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proof.csv"
+            rc, report = run("-", "--evidence-csv", str(path), stdin=json.dumps(saved))
+            self.assertEqual(rc, 0)
+            first, second = report["evidence"]
+            self.assertFalse(first.get("non_commercial_only"))
+            self.assertIs(second["non_commercial_only"], True)
+            with self.assertRaisesRegex(ValueError, "commercial"):
+                analyze_files([path], commercial=True)
+        for field in ("provider_id", "extra.provider_id", "extra.source"):
+            raw = (f"status,post_url,comment_id,text,source,{field}\n"
+                   f"completed,{POSTS['reddit'][0]},1,sample,manual,social_free\n")
+            with self.subTest(field=field), patch("sys.stdin", io.StringIO(raw)):
+                with self.assertRaisesRegex(ValueError, "commercial"):
+                    analyze_files(["-"], commercial=True)
+        saved["results"].pop()
+        with patch("sys.stdin", io.StringIO(json.dumps(saved))):
+            self.assertEqual(analyze_files(["-"], commercial=True)["unique_comments"], 1)
+
+    def test_reddit_parent_and_saved_origin_cannot_lose_a_restriction(self):
+        from yichen_research.comment_evidence import analyze_files
+        saved = {"platform": "reddit", "extra": {"provider_id": "social_free"},
+                 "results": [{"comments": [{"reference": "R1", "source": "manual", "text": "sample"}]}]}
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["status", "post_url", "comment_id", "text", "identity", "refs", "origins"])
+        writer.writerow(["completed", POSTS["reddit"][0], "c1", "sample", "id", "F1:R2",
+                         json.dumps([{"ref": "F1:R2", "provider_id": "social_free"}])])
+        for data in (json.dumps(saved), buf.getvalue()):
+            with self.subTest(data=data), patch("sys.stdin", io.StringIO(data)):
+                with self.assertRaisesRegex(ValueError, "commercial"):
+                    analyze_files(["-"], commercial=True)
+
+    def test_anonymous_comment_roundtrip_keeps_distinct_authors_without_author_identifiers(self):
+        common = {"comment_id": "", "published_at": "2026-12-01", "text": "same"}
+        raw = export(*[dict(common, author_handle=name) for name in ("private_anna", "private_ben", "private_anna")])
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "first.csv", Path(tmp) / "second.csv"
+            rc, original = run("-", "--evidence-csv", str(first), stdin=raw)
+            self.assertEqual((rc, original["unique_comments"], original["duplicate_rows"]), (0, 2, 1))
+            rc, again = run(str(first), "--evidence-csv", str(second))
+            self.assertEqual((rc, again["unique_comments"], again["duplicate_rows"]), (0, 2, 0))
+            rc, combined = run(str(first), str(second))
+            self.assertEqual((rc, combined["unique_comments"], combined["duplicate_rows"]), (0, 2, 2))
+            codes = [x["anonymous_ref"] for x in original["evidence"]]
+            self.assertEqual(len(set(codes)), 2)
+            for report in (original, again, combined):
+                self.assertEqual([x["anonymous_ref"] for x in report["evidence"]], codes)
+                self.assertEqual(report["without_comment_id"], 2)
+                self.assertTrue(all(not x["comment_id"] and not x["reference"] for x in report["evidence"]))
+                self.assertNotIn("private_", str(report))
+            for path in (first, second):
+                raw_csv = path.read_text(encoding="utf-8-sig")
+                self.assertNotIn("private_", raw_csv)
+                for name in ("private_anna", "private_ben"):
+                    self.assertNotIn(hashlib.sha256(name.encode()).hexdigest(), raw_csv)
+
     def test_every_platform_is_counted_under_its_own_post(self):
         self.assertEqual(set(POSTS), {"wechat_mp" if p == "wechat" else p for p in PLATFORM_FUNCTION_MATRIX})
         rows = []

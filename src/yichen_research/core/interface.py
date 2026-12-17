@@ -339,14 +339,6 @@ class NormalizedItem:
             return proof
         identity = self.extra.get("profile_identity")
         scope, source = self.extra.get("content_scope"), self.extra.get("public_source")
-        if (self.platform == "x" and self.item_type == "search_hit" and source == "fx" and scope == "body"
-                and self.extra.get("reference_source") == "aihot" and isinstance(self.text, str) and self.text
-                and isinstance(self.author_handle, str) and re.fullmatch(r"[A-Za-z0-9_]{1,15}", self.author_handle)
-                and re.fullmatch(r"[1-9][0-9]{0,23}", str(self.item_id))
-                and re.fullmatch(r"https://(?:www\.)?(?:twitter|x)\.com/" + re.escape(self.author_handle)
-                                 + r"/status/" + str(self.item_id) + r"/?", str(self.canonical_url), re.I | re.ASCII)):
-            # Reconstruct attribution. Never forward arbitrary URLs from a saved response.
-            proof.update(reference_source="aihot", reference_home="https://aihot.news/", usage_restricted=True)
         if self.platform == "x" and self.item_type == "profile" and source == "fx-media" and scope == "post_author":
             count = self.extra.get("corroborating_posts")
             handle = self.author_handle
@@ -414,6 +406,8 @@ class NormalizedItem:
     def to_public_dict(self) -> Dict[str, Any]:
         """Minimal, zero-noise public dictionary for CLI and AI Agents."""
         out: Dict[str, Any] = {"platform": self.platform, "item_type": self.item_type}
+        if self.platform == "reddit" and self.provider_id in ("social_free", "social_official", "social_sba"):
+            out["source_tier"] = self.provider_id.split("_", 1)[1]
         if self.canonical_url:
             out["canonical_url"] = self.canonical_url
         if self.item_id:
@@ -458,6 +452,11 @@ class NormalizedItem:
             "length_seconds",
             "subreddit",
             "non_commercial_only",
+            "usage_restricted",
+            "source_chain",
+            "evidence_providers",
+            "source_credit",
+            "retrieved_at",
             "content_scope",
             "cached_at",
             "chart_updated_at",
@@ -570,6 +569,9 @@ class ResearchEnvelope:
         if self.coverage.get("supplement_inputs"):
             out["supplement_inputs"] = self.coverage["supplement_inputs"]
             out["supplement_plan"] = self.coverage.get("supplement_plan")
+        if self.coverage.get("source_contribution"):
+            from .provenance import contributions
+            out["source_contribution"] = contributions(it for it in self.items if it.provider_id == "social_free")
         if self.provider_id == "social_free":
             for key in ("attempts", "leads"):
                 if self.coverage.get(key):

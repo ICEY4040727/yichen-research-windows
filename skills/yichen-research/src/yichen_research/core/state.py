@@ -154,13 +154,17 @@ def aggregate_for_agent(
 
     Prevents blowing LLM context windows when researching hundreds of posts or comments.
     """
+    from .provenance import inherit
+    from dataclasses import replace
     deduped: List[NormalizedItem] = []
-    seen_keys: Set[str] = set()
+    seen = {}
     for item in items:
         key = IncrementalCursorStore.item_key(item)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            deduped.append(item)
+        if key in seen:
+            inherit(seen[key].extra, item.extra)
+        else:
+            seen[key] = replace(item, extra=dict(item.extra))
+            deduped.append(seen[key])
 
     platforms: Dict[str, int] = {}
     authors: Set[str] = set()
@@ -211,7 +215,8 @@ def aggregate_for_agent(
             entry["approx_metrics"] = flags
         for field in ("content_scope", "query_match", "match_fields", "public_source", "search_scope", "cached_at",
                       "root_id", "chart_label", "chart_updated_at", "source_post_url", "transcript_source", "parent_id",
-                      "non_commercial_only"):
+                      "non_commercial_only", "usage_restricted", "source_chain", "evidence_providers",
+                      "source_credit", "retrieved_at"):
             if it.extra.get(field):
                 entry[field] = it.extra[field]
         entry.update(it.public_evidence())
@@ -222,6 +227,7 @@ def aggregate_for_agent(
                     "platform", "item_type", "url", "title", "metrics", "approx_metrics", "views_vs_median",
                     "content_scope", "query_match", "match_fields", "public_source", "search_scope", "cached_at",
                       "root_id", "chart_label", "chart_updated_at", "source_post_url", "non_commercial_only", "parent_id",
+                    "source_chain", "source_credit", "retrieved_at", "evidence_providers",
                     "corroborating_posts", "reference_source", "reference_home", "usage_restricted",
                 ) if k in entry}
                 slim_tok = estimate_tokens(slim)

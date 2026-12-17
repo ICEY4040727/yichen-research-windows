@@ -1,0 +1,179 @@
+"""Policy on actual destinations, including redirects. No URLs or query text in the journal."""
+from contextvars import ContextVar
+from functools import wraps
+from urllib.parse import urlsplit
+
+from ...core.interface import utc_now_iso
+from .discovery import PublicSourceError
+
+# host -> (public id, request fields, activation, use boundary)
+SOURCES = {
+    "api.anysearch.com": ("anysearch", "site, keyword", "opt_in", "no API resale"),
+    "nitter.mie.foundation": ("nitter", "keyword", "opt_in", "review"),
+    "api.carryfeed.com": ("carryfeed", "Threads author URL", "opt_in", "review"),
+    "v1.apizero.cn": ("apizero", "author URL, chart, explicit article URL", "article_explicit", "review"),
+    "uapis.cn": ("uapi", "video, account or chart ID", "fallback", "credit source, no API resale"),
+    "arctic-shift.photon-reddit.com": ("arctic", "query, post, account or community", "automatic", "noncommercial"),
+    "api.pullpush.io": ("pullpush", "post, account or community", "fallback", "noncommercial"),
+    "redlib.hbubli.cc": ("redlib", "RSS search, account or community", "automatic", "noncommercial"),
+    "www.wikidata.org": ("wikidata", "person name", "fallback", "structured CC0 data only"),
+    "api.fxtwitter.com": ("fx", "post, handle or chart", "automatic", "review"),
+    "www.tikwm.com": ("tikwm", "keyword, topic, video ID or URL", "automatic", "review"),
+    "mastodon.social": ("fediverse", "Threads handle, post URL or ID", "automatic", "review"),
+    "newsnow.busiyi.world": ("newsnow", "chart ID", "fallback", "review"),
+    "trends24.in": ("trends24", "chart", "fallback", "review"),
+    "qnmlgb.tech": ("wechat-curated", "chart", "automatic", "review"),
+    "getdaytrends.com": ("getdaytrends", "chart", "special_board", "review"),
+}
+OPT_IN = tuple(row[0] for row in SOURCES.values() if row[2] == "opt_in")
+_CURRENT = ContextVar("research_source_policy", default=None)
+
+
+def catalog():
+    rows = [dict(host=h, source=n, sends=f, activation=a, use=u)
+            for h, (n, f, a, u) in SOURCES.items()]
+    return dict(auxiliary_http=rows, optional_cli=["monid", "yt-dlp", "ego-flow", "ego-browser"],
+                note="Free tier only. Endpoints inside external programs depend on their own configuration. "
+                     "Use --tier free --platform-only for platform HTTP without these helpers. "
+                     "Commercial permissions for the platform and content must be checked separately.")
+
+
+def restricted(message):
+    return PublicSourceError("source_restricted", message)
+
+
+def check_hop(url, previous=None):
+    active = _CURRENT.get()
+    if active is None:
+        return
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower().rstrip(".")
+    entry = SOURCES.get(host)
+    if previous:
+        origin = (urlsplit(previous).hostname or "").lower().rstrip(".")
+        if origin != host and (entry or origin in SOURCES):
+            active.blocked.add((entry or SOURCES[origin])[0])
+            raise restricted("Cross-service redirects are disabled for auxiliary sources.")
+    if not entry:
+        if active.strict:
+            from .http_utils import _ALLOWED_OUTBOUND_HOST_RE
+            if not _ALLOWED_OUTBOUND_HOST_RE.search(host):
+                active.blocked.add("external")
+                raise restricted("Only platform requests are allowed.")
+        return
+    name = entry[0]
+    blocked = (active.strict or (name in OPT_IN and name not in active.allowed)
+               or (active.no_index and name in {"anysearch", "wikidata"})
+               or (name == "apizero" and parts.path.rstrip("/") == "/api/content-extract" and active.explicit != name)
+               or (name == "getdaytrends" and active.board != "global-links"))
+    if blocked:
+        active.blocked.add(name)
+        raise restricted("Source disabled by the current sharing policy: " + name)
+    active.attempted.append(name)
+
+
+def guarded(transport):
+    def send(method, url, *args, **kwargs):
+        check_hop(url)
+        return transport(method, url, *args, **kwargs)
+    return send
+
+
+def _deny_command(*args, **kwargs):
+    raise restricted("External tools disabled for this request.")
+
+
+class ReadScope:
+    def __init__(self, provider, options):
+        self.commercial = provider.commercial or bool(options.get("commercial"))
+        self.strict = self.commercial or provider.platform_only or bool(options.get("platform_only"))
+        self.explicit = options.get("free_source") or provider.free_source
+        self.no_index = provider.no_index or provider.no_primary_index or options.get("no_index") or options.get("no_primary_index")
+        self.board = options.get("board")
+        self.allowed = set(provider.allow_sources) | set(options.get("allow_sources") or ())
+        if self.explicit:
+            self.allowed.add(self.explicit)
+        self.attempted = []
+        self.blocked = set()
+
+    def begin(self, platform):
+        self.attempted.clear()
+        self.blocked.clear()
+        return not (platform == "reddit" and self.commercial)
+
+    def finish(self, items, meta, errors, warnings):
+        if self.blocked:
+            warnings.extend("source_disabled:" + name for name in sorted(self.blocked))
+            if not items:
+                for err in errors:
+                    if err["code"] not in ("invalid_target", "unsupported_filter"):
+                        err.update(code="source_restricted", message="An auxiliary source was disabled. See sources.")
+        backend = str(meta.get("backend") or "")
+        chain = list(dict.fromkeys(self.attempted))
+        stamp = utc_now_iso()
+        for item in items:
+            extra = item.extra
+            if item.platform == "reddit":
+                extra["non_commercial_only"] = True
+            if chain:
+                extra["source_chain"] = list(dict.fromkeys(extra.get("source_chain", []) + chain))
+            extra.setdefault("retrieved_at", stamp)
+            if "uapi" in chain:
+                extra.setdefault("source_credit", "UAPI https://uapis.cn")
+            if extra.get("public_source") not in (None, "direct"):
+                continue
+            source = None
+            for token, label in (("arctic", "arctic"), ("reddit_feed", "redlib"),
+                                 ("pullpush", "pullpush"), ("redlib", "redlib"), ("carryfeed", "carryfeed"),
+                                 ("apizero", "apizero"), ("uapi", "uapi"), ("monid", "monid"),
+                                 ("fxtwitter", "fx"), ("nitter", "nitter"), ("tikwm", "tikwm"),
+                                 ("federated", "fediverse"), ("ytdlp", "ytdlp"), ("curated_articles", "wechat-curated"),
+                                 ("newsnow", "newsnow"), ("trends24", "trends24")):
+                if token in backend:
+                    source = label
+                    break
+            if backend == "public_discovery":
+                if "anysearch" in chain and extra.get("content_scope") in ("snippet", "indexed_links"):
+                    source = "anysearch"
+            if backend == "history":
+                source = "history"
+            if source:
+                extra["public_source"] = source
+            elif not chain and backend not in {"public_discovery", "within"}:
+                extra.setdefault("public_source", "direct")
+
+
+def scoped(fn):
+    @wraps(fn)
+    def run(self, *args, **options):
+        parent = _CURRENT.get()
+        scope = ReadScope(self, options)
+        if parent:
+            scope.allowed.update(parent.allowed)
+            scope.strict |= parent.strict
+            scope.commercial |= parent.commercial
+            scope.no_index = scope.no_index or parent.no_index
+        token = _CURRENT.set(scope)
+        try:
+            if scope.strict and (self.browser_read or self.allow_monid or scope.explicit in {"monid", "ytdlp", "ego"}
+                                 or options.get("browser_read")):
+                raise ValueError("External tools conflict with platform-only or commercial mode.")
+            result = fn(self, *args, **options)
+            if self.explain or options.get("explain"):
+                result.coverage["source_contribution"] = True
+            return result
+        finally:
+            _CURRENT.reset(token)
+            if parent:
+                parent.attempted.extend(scope.attempted)
+                parent.blocked.update(scope.blocked)
+    return run
+
+
+def current():
+    return _CURRENT.get()
+
+
+def runner(command):
+    scope = current()
+    return _deny_command if scope and scope.strict else command

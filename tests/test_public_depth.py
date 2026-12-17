@@ -1,5 +1,7 @@
 """Fallback and secondary reads must preserve scope, user intent and cost."""
 import json
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
 import unittest
 from unittest.mock import Mock, patch
 
@@ -70,14 +72,16 @@ class PublicDepth(unittest.TestCase):
             self.assertIn("--no-cookies",cmd.call_args.args[0])
 
     def test_zhihu_chart_second_fallback_filters_foreign_links(self):
-        def wire(method,url,*_):
-            if "tophub.today" in url:
-                return reply('<td class="al"><a href="https://example.org/1">Noise</a></td>'
-                             '<td class="al"><a href="https://www.zhihu.com/question/123">Question</a></td>')
-            return reply({},503)
-        p=SocialFreeProvider(transport=wire)
-        e=p.fetch("hot",["zhihu"])
-        self.assertEqual([it.title for it in e.items],["Question"])
+        rows = [{"url": "https://example.org/1", "title": "Noise"},
+                {"url": "https://www.zhihu.com/question/123", "title": "Question", "index": 2}]
+        chart = {"type": "zhihu", "update_time": datetime.now(timezone.utc).isoformat(), "list": rows}
+        wire = Mock(side_effect=[reply({}, 503), reply({}, 503), reply(chart)])
+        result = SocialFreeProvider(wire).fetch("hot", ["zhihu"], limit=1)
+        self.assertEqual([urlsplit(c.args[1]).hostname for c in wire.call_args_list],
+                         ["api.zhihu.com", "newsnow.busiyi.world", "uapis.cn"])
+        self.assertEqual([it.title for it in result.items], ["Question"])
+        self.assertEqual(result.items[0].extra["hot_rank"], 2)
+        self.assertIn("chart_fallback_uapi", result.coverage["warnings"])
 
     def test_subreddit_preview_is_scoped_and_labelled(self):
         p = SocialFreeProvider(transport=lambda *_:reply({},422))
@@ -95,6 +99,9 @@ class PublicDepth(unittest.TestCase):
         ]}}))
         p = SocialFreeProvider(transport=wire)
         self.assertEqual(build_site_discovery_query("threads","topic"), "site:threads.com topic")
-        self.assertEqual([i.title for i in p.search(["threads:topic"], limit=1, read_limit=0).items], ["Update"])
+        self.assertFalse(p.search(["threads:topic"], limit=1, read_limit=0).items)
+        wire.assert_not_called()
+        allowed = p.search(["threads:topic"], limit=1, read_limit=0, allow_sources=("anysearch",))
+        self.assertEqual([i.title for i in allowed.items], ["Update"])
         wire.assert_called_once()
         self.assertEqual(wire.call_args.args[1], "https://api.anysearch.com/v1/search")

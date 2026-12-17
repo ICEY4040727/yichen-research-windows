@@ -8,7 +8,7 @@ import json
 import os
 import re
 import shlex
-import shutil
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -22,7 +22,10 @@ from ...core.interface import (
 )
 from ...core.normalize import clean_text, compute_hygiene_stats, extract_metrics, normalize_timestamp
 from ..social_free.catalog import detect_platform_from_url, normalize_platform, parse_target_with_platform
-from ..social_free.http_utils import CmdRunner, HttpResponse, default_cmd_runner, redact_secrets
+from ..social_free.http_utils import (
+    CmdRunner, HttpResponse, _NoRedirectHandler, configured_tool, default_cmd_runner,
+    resolve_binary, sensitive_argument, trusted_tool_path,
+)
 from ..social_free.enrichment import OPTIONAL_ERRORS
 from .archive import read_archive
 
@@ -31,26 +34,68 @@ LocalHttpFetcher = Callable[[str, float], HttpResponse]
 
 def _default_local_http_fetcher(url: str, timeout: float = 12.0) -> HttpResponse:
     req = urllib.request.Request(url, headers={"Accept": "application/json, application/rss+xml, text/xml, */*"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
         raw = resp.read(4 * 1024 * 1024)
         hdrs = {k.lower(): v for k, v in resp.headers.items()}
         return HttpResponse(status=int(resp.status), headers=hdrs, body=raw, url=resp.geturl())
 
 
-def _discover_binary(explicit: str, name: str) -> str:
-    if explicit:
-        return explicit
-    found = shutil.which(name)
-    if found:
-        return found
-    home = Path.home()
-    for candidate in (
-        home / ".npm-global" / "bin" / name,
-        home / ".local" / "bin" / name,
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+def _feed_base(value: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        if (parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None
+                and not parsed.query and not parsed.fragment and not sensitive_argument(value)):
+            return value
+    except ValueError:
+        pass
     return ""
+
+
+def _extractor_args(command: str, runner: CmdRunner) -> List[str]:
+    """Allow a standalone extractor or a fixed, absolute script, never an inline command."""
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return []
+    if not args or any(sensitive_argument(arg) or re.search(r"[|;&<>\x60$]", arg) for arg in args):
+        return []
+    tool = Path(args[0])
+    if not tool.is_absolute() and not re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", args[0]):
+        return []
+    if runner is default_cmd_runner:
+        args[0] = resolve_binary(args[0])
+        if not args[0]:
+            return []
+        tool = Path(args[0]).resolve()
+    name = tool.name.lower().removesuffix(".exe")
+    if name in {"sh", "bash", "zsh", "dash", "csh", "tcsh", "fish", "env", "sudo", "xargs", "osascript",
+                "cmd", "powershell", "pwsh", "busybox", "open", "curl", "wget", "ssh", "npx", "npm", "uv"}:
+        return []
+    if re.fullmatch(r"python[\d.]*|node(?:js)?|ruby|perl|php", name):
+        if (len(args) < 2 or not Path(args[1]).is_absolute()
+                or Path(args[1]).suffix not in {".py", ".js", ".mjs", ".cjs", ".rb", ".pl", ".php"}):
+            return []
+        if runner is default_cmd_runner and not trusted_tool_path(Path(args[1])):
+            return []
+    elif tool.parent in {Path("/bin"), Path("/usr/bin"), Path("/sbin"), Path("/usr/sbin")}:
+        return []
+    if any(a in {"-c", "-e", "-m", "-H", "-p", "-u", "-b", "-x", "-K"}
+           or a.split("=")[0] in {"--eval", "--exec", "--command", "--config", "--config-location"}
+           for a in args[1:]):
+        return []
+    return args
+
+
+def _safe_results(items: List[NormalizedItem]) -> None:
+    for item in items:
+        for key in ("video_url", "audio_url"):
+            url = item.extra.get(key)
+            if url is not None and (not isinstance(url, str) or not url.startswith(("http://", "https://"))
+                                    or sensitive_argument(url)):
+                item.extra.pop(key)
+        if sensitive_argument(json.dumps(item.to_public_dict(), ensure_ascii=False)):
+            raise ValueError("Private output from local extension.")
 
 
 class SocialLocalExtProvider(ResearchProvider):
@@ -83,9 +128,9 @@ class SocialLocalExtProvider(ResearchProvider):
         self._xreach_raw = raw_xreach
         archive = archive_path if archive_path is not None else os.environ.get("YICHEN_WECHAT_ARCHIVE")
         self._archive = Path(archive).expanduser() if archive else Path.home() / "Downloads" / "WeChatArticles"
-        self._wewe_base = (
+        self._wewe_base = _feed_base((
             wewe_rss_base_url if wewe_rss_base_url is not None else os.environ.get("WEWE_RSS_BASE_URL", "")
-        ).strip().rstrip("/")
+        ).strip().rstrip("/"))
         self._sph_cmd = (
             sph_extractor_cmd if sph_extractor_cmd is not None else os.environ.get("YICHEN_SPH_EXTRACTOR_CMD", "")
         ).strip()
@@ -95,16 +140,15 @@ class SocialLocalExtProvider(ResearchProvider):
     def resolve_xreach_bin(self) -> str:
         if self.disabled:
             return ""
-        if self._xreach_explicit:
-            return self._xreach_raw
-        return _discover_binary(self._xreach_raw, "xreach")
+        if self._xreach_explicit and not self._xreach_raw:
+            return ""
+        return configured_tool(self._xreach_raw, "xreach", self.cmd_runner)
 
     def detected_extensions(self) -> Dict[str, Dict[str, Any]]:
         xreach_path = self.resolve_xreach_bin()
         return {
             "xreach_cli": {
                 "detected": bool(xreach_path),
-                "location": xreach_path or None,
                 "platform": "x",
                 "actions": ["search", "profile", "post"],
             },
@@ -115,13 +159,11 @@ class SocialLocalExtProvider(ResearchProvider):
             },
             "wewe_rss": {
                 "detected": bool(self._wewe_base) and not self.disabled,
-                "location": self._wewe_base or None,
                 "platform": "wechat",
                 "actions": ["collection", "profile"],
             },
             "sph_yuanbao_extractor": {
-                "detected": bool(self._sph_cmd) and not self.disabled,
-                "location": self._sph_cmd or None,
+                "detected": not self.disabled and bool(_extractor_args(self._sph_cmd, self.cmd_runner)),
                 "platform": "wechat_channels",
                 "actions": ["post"],
             },
@@ -190,6 +232,9 @@ class SocialLocalExtProvider(ResearchProvider):
                 qtext = str(raw_q.get("query") or "").strip()
             else:
                 plat, qtext = parse_target_with_platform(str(raw_q), default_platform=default_platform)
+            if sensitive_argument(qtext):
+                errors.append({"platform": plat, "code": "invalid_query", "message": "Private query rejected."})
+                continue
             try:
                 if self.disabled:
                     raise RuntimeError("Local extensions are disabled via YICHEN_DISABLE_LOCAL_EXT=1.")
@@ -206,11 +251,12 @@ class SocialLocalExtProvider(ResearchProvider):
                     raise RuntimeError(f"No local extension configured for search on platform '{plat}'.")
                 if not items:
                     raise RuntimeError("No matching local results.")
+                _safe_results(items)
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:{meta['backend']}")
-            except Exception as exc:
-                errors.append({"platform": plat, "query": qtext, "code": "local_ext_failed", "message": redact_secrets(exc)})
+            except Exception:
+                errors.append({"platform": plat, "query": qtext, "code": "local_ext_failed", "message": "Local extension failed. Check the tool and target."})
             finally:
                 self.record_input(plat, qtext, all_items[first_item:])
 
@@ -249,6 +295,9 @@ class SocialLocalExtProvider(ResearchProvider):
             plat, val = parse_target_with_platform(tgt, default_platform=default_platform)
             if not plat and val.startswith(("http://", "https://")):
                 plat = detect_platform_from_url(val)
+            if sensitive_argument(val):
+                errors.append({"platform": plat, "code": "invalid_target", "message": "Private target rejected."})
+                continue
             try:
                 if self.disabled:
                     raise RuntimeError("Local extensions are disabled via YICHEN_DISABLE_LOCAL_EXT=1.")
@@ -284,11 +333,12 @@ class SocialLocalExtProvider(ResearchProvider):
                     warnings.append("recent_posts_unavailable")
                 if act == "post" and options.get("include_transcript") and not any(it.transcript for it in items):
                     warnings.append("transcript_unavailable")
+                _safe_results(items)
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:{meta['backend']}")
-            except Exception as exc:
-                errors.append({"platform": plat, "target": tgt, "code": "local_ext_failed", "message": redact_secrets(exc)})
+            except Exception:
+                errors.append({"platform": plat, "target": tgt, "code": "local_ext_failed", "message": "Local extension failed. Check the tool and target."})
             finally:
                 self.record_input(plat, val, all_items[first_item:], warnings[first_warning:])
 
@@ -409,8 +459,9 @@ class SocialLocalExtProvider(ResearchProvider):
 
     def _xreach_tweet(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         clean_t = target.strip()
-        if not clean_t or clean_t.startswith("-"):
-            raise ValueError("Invalid tweet target.")
+        if not re.fullmatch(r"[0-9]{1,24}", clean_t):
+            from ...comment_evidence import public_post
+            clean_t = public_post(clean_t, "x")[2]
         binary = self.resolve_xreach_bin()
         rc, stdout, _stderr = self.cmd_runner([binary, "tweet", "--json", "--", clean_t], 20.0)
         if rc != 0 or not stdout.strip():
@@ -427,7 +478,7 @@ class SocialLocalExtProvider(ResearchProvider):
             json_url = f"{self._wewe_base}/feeds/{feed_id}"
         resp = self.local_fetcher(json_url, 12.0)
         if resp.status != 200:
-            raise RuntimeError(f"WeWe-RSS returned HTTP {resp.status} for {json_url}")
+            raise RuntimeError(f"WeWe-RSS returned HTTP {resp.status}")
         raw_txt = resp.text().strip()
         items: List[NormalizedItem] = []
         if raw_txt.startswith("{"):
@@ -482,10 +533,12 @@ class SocialLocalExtProvider(ResearchProvider):
         return items, {"rss_items": len(items)}, {"backend": "local_wewe_rss_xml"}
 
     def _sph_extract(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-        clean_t = target.strip()
-        if not clean_t or clean_t.startswith("-"):
-            raise ValueError("Invalid WeChat Channels target.")
-        argv = shlex.split(self._sph_cmd) + [clean_t]
+        from ...comment_evidence import public_post
+        argv = _extractor_args(self._sph_cmd, self.cmd_runner)
+        if not argv:
+            raise ValueError("Invalid WeChat Channels extractor.")
+        clean_t = public_post(target.strip(), "wechat_channels")[2]
+        argv.append(clean_t)
         rc, stdout, _stderr = self.cmd_runner(argv, 30.0)
         if rc != 0 or not stdout.strip():
             raise RuntimeError("WeChat Channels extractor failed")
@@ -511,7 +564,7 @@ class SocialLocalExtProvider(ResearchProvider):
                     provider_id=self.provider_id,
                     platform="wechat_channels",
                     item_type="post",
-                    canonical_url=clean_text(data.get("url")) or target,
+                    canonical_url=clean_t,
                     item_id=str(data.get("id") or data.get("export_id") or ""),
                     title=clean_text(data.get("title")),
                     text=clean_text(data.get("text") or data.get("description")),

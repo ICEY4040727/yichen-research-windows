@@ -65,7 +65,8 @@ def load(transport: HttpTransport, endpoint: str, params: Optional[dict] = None,
 
 def apizero(transport: HttpTransport, route: str, fields: dict) -> dict:
     # Different endpoints use different business codes even for HTTP 200.
-    post = route in {"wechat-archive", "hot-search"}
+    require(route in {"hot-search", "content-extract", "douyin-user"}, "unsupported_filter")
+    post = route == "hot-search"
     data = load(transport, "https://v1.apizero.cn/api/" + route,
                 None if post else fields, payload=fields if post else None)
     require(str(data.get("code")) == ("200" if post else "0")

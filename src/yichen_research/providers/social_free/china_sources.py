@@ -94,16 +94,11 @@ def douyin_author(target: str, transport: HttpTransport) -> Result:
     return [item], {}, {"backend": "apizero_douyin", "warnings": ["third_party_metadata"]}
 
 
-def public_article(target: str, transport: HttpTransport, *, archive: bool = False) -> Result:
+def public_article(target: str, transport: HttpTransport) -> Result:
     """No signed, parameterised, preview or private URL can be relayed."""
     require(re.fullmatch(ARTICLE, target), "invalid_target")
-    if archive:
-        data = apizero(transport, "wechat-archive", {"url": target, "format": "text", "timeout": 10})
-        meta = data.get("meta") or {}
-        body = (data.get("content") or {}).get("text")
-    else:
-        meta = apizero(transport, "content-extract", {"url": target})
-        body = meta.get("content")
+    meta = apizero(transport, "content-extract", {"url": target})
+    body = meta.get("content")
     require(meta.get("url") == target and meta.get("final_url", target) == target)
     text = visible_body(body)
     require(visible_body(meta.get("title")) and text and len(text) >= 40 and not any(
@@ -111,7 +106,7 @@ def public_article(target: str, transport: HttpTransport, *, archive: bool = Fal
     item = NormalizedItem("social", "social_free", "wechat", "post", target,
                           title=clean_text(meta["title"]), text=text, published_at=normalize_timestamp(meta.get("publish_time")),
                           extra={"content_scope": "extracted_text"})
-    return [item], {}, {"backend": "apizero_archive" if archive else "apizero_text",
+    return [item], {}, {"backend": "apizero_text",
                         "warnings": ["third_party_text"]}
 
 

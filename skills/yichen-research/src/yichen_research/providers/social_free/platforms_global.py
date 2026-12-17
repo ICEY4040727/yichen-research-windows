@@ -2,12 +2,12 @@
 
 Covered platforms:
 1. youtube: InnerTube IOS+?key= transcripts, hidden UULF/UUSH/UULV/UULP Atom RSS,
-   Return YouTube Dislike, oEmbed, optional yt-dlp (search/post/comments/channel/heatmap).
+   oEmbed, optional yt-dlp (search/post/comments/channel/heatmap).
 2. reddit: Arctic Shift API (posts/comments tree <=25k/subreddit/user/url lookup, strictly
    tagged non_commercial_only=True) + oEmbed.
 3. x: FxTwitter v2 (status + full X Article DraftJS, thread, conversation replies, profile,
-   statuses timeline), VxTwitter fallback, Syndication timeline-list (90 tweets), surviving
-   Nitter Fork search RSS (nitter.mie.foundation / nitter.mizuki.st).
+   statuses timeline), X oEmbed, Syndication timeline-list (90 tweets),
+   Nitter search RSS (nitter.mie.foundation).
 4. tiktok: Unsigned official /api/comment/list & /api-live/user/room, web SSR itemStruct
    (with native WebVTT subtitles & imagePost), TikWM 10 open endpoints, optional yt-dlp.
 5. linkedin: jobs-guest search + typeaheadHits + jobPosting JD, /company JSON-LD (employees +
@@ -32,7 +32,7 @@ from datetime import timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import NormalizedItem
-from . import youtube_feeds
+from . import source_policy, youtube_feeds
 from .public_data import load as load_public, require
 from .quality import (facebook_comment_total_if_empty, facebook_id, facebook_nodes, instagram_comments,
                       linkedin_people, threads_replies, visible_body)
@@ -57,6 +57,15 @@ from .http_utils import (
     run_ytdlp_json,
     strip_html,
 )
+
+
+def _skip_auxiliary(name: str) -> bool:
+    """Record the restriction for ReadScope.finish without aborting native fallback."""
+    scope = source_policy.current()
+    if scope is None or not scope.strict:
+        return False
+    scope.blocked.add(name)
+    return True
 
 
 def _parse_rfc2822_iso(raw: Optional[str]) -> Optional[str]:
@@ -217,23 +226,14 @@ def youtube_post(
             if include_transcript:
                 with suppress(*OPTIONAL_ERRORS):
                     transcript = _yt_fetch_ios_transcript(vid, html_text, transport)
-            dislikes = ryd_likes = None
-            with suppress(*OPTIONAL_ERRORS):
-                ryd = transport("GET", f"https://returnyoutubedislikeapi.com/votes?videoId={vid}",
-                                {"Accept": "application/json"}, None, 6.0, True)
-                if ryd.status == 200:
-                    rdata = ryd.json()
-                    dislikes = rdata.get("dislikes")
-                    ryd_likes = rdata.get("likes")
-            metrics, approx, missing = extract_metrics(
-                {"views": vd.get("viewCount"), "likes": ryd_likes}
-            )
+            metrics, approx, missing = extract_metrics({
+                "views": vd.get("viewCount"), "likes": vd.get("likeCount"), "comments": vd.get("commentCount"),
+            })
             heatmap_peaks = []
             with suppress(*OPTIONAL_ERRORS):
                 heatmap_peaks = _yt_extract_heatmap_peaks(html_text)
             yt_extra: Dict[str, Any] = {
                 "length_seconds": vd.get("lengthSeconds"),
-                "estimated_dislikes": dislikes,
                 "is_live": vd.get("isLiveContent"),
             }
             if heatmap_peaks:
@@ -259,7 +259,7 @@ def youtube_post(
             return [item], vd, {"backend": "youtube_watch_and_innertube_ios"}
 
     # Fallback: optional local yt-dlp, then oEmbed
-    ytd = run_ytdlp_json(canonical, cmd_runner=cmd_runner)
+    ytd = None if _skip_auxiliary("ytdlp") else run_ytdlp_json(canonical, cmd_runner=cmd_runner)
     if ytd:
         if ytd.get("id") and ytd["id"] != vid:
             raise PublicSourceError("public_identity_mismatch", "YouTube metadata belongs to a different video.")
@@ -708,16 +708,19 @@ def reddit_post(
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     m = re.search(r"/comments/([a-z0-9]+)", url_or_id, re.IGNORECASE)
     pid = m.group(1) if m else url_or_id.strip()
-    resp = transport("GET", f"{_ARCTIC_BASE}/posts/ids?ids={urllib.parse.quote(pid)}", {"Accept": "application/json"}, None, 15.0, True)
-    if resp.status == 200:
-        payload = resp.json()
-        rows = payload.get("data") or []
-        if rows:
-            if str(rows[0].get("id") or "").lower() != pid.lower():
-                raise PublicSourceError("public_identity_mismatch", "Reddit returned a different post.")
-            return [_reddit_norm_post(rows[0], "arctic_shift")], payload, {"backend": "reddit_arctic_shift_ids", "non_commercial_only": True}
-    # Fallback: official zero-login oEmbed
-    oe = transport("GET", f"https://www.reddit.com/oembed?url={urllib.parse.quote(url_or_id, safe='')}", {"Accept": "application/json"}, None, 10.0, True)
+    if not _skip_auxiliary("arctic"):
+        resp = transport("GET", f"{_ARCTIC_BASE}/posts/ids?ids={urllib.parse.quote(pid)}", {"Accept": "application/json"}, None, 15.0, True)
+        if resp.status == 200:
+            payload = resp.json()
+            rows = payload.get("data") or []
+            if rows:
+                if str(rows[0].get("id") or "").lower() != pid.lower():
+                    raise PublicSourceError("public_identity_mismatch", "Reddit returned a different post.")
+                return [_reddit_norm_post(rows[0], "arctic_shift")], payload, {"backend": "reddit_arctic_shift_ids", "non_commercial_only": True}
+    # oEmbed takes a post URL, including when the caller supplied a bare ID.
+    canonical = f"https://www.reddit.com/comments/{pid}/" if re.fullmatch(r"[a-zA-Z0-9]+", url_or_id) else url_or_id
+    oe = transport("GET", f"https://www.reddit.com/oembed?url={urllib.parse.quote(canonical, safe='')}",
+                   {"Accept": "application/json"}, None, 10.0, True)
     if oe.status != 200:
         raise RuntimeError(f"Reddit post lookup failed (oEmbed HTTP {oe.status})")
     od = oe.json()
@@ -731,7 +734,7 @@ def reddit_post(
                 provider_id="social_free",
                 platform="reddit",
                 item_type="post",
-                canonical_url=url_or_id,
+                canonical_url=canonical,
                 item_id=pid,
                 title=clean_text(od.get("title")),
                 author_handle=clean_text(od.get("author_name")),
@@ -814,10 +817,7 @@ def reddit_comments(
 # 3. X (TWITTER) — FxTwitter v2 + Syndication List + Surviving Nitter RSS
 # =====================================================================
 
-_NITTER_SEARCH_INSTANCES: Tuple[str, ...] = (
-    "https://nitter.mie.foundation",
-    "https://nitter.mizuki.st",
-)
+_NITTER_SEARCH_BASE = "https://nitter.mie.foundation"
 
 
 _FX_HIDDEN = ("protected", "suspended", "deleted", "private", "is_private",
@@ -973,51 +973,25 @@ def _x_v2_check(payload: dict) -> None:
     _x_consistent(payload.get("status"), payload.get("tweet"))
 
 
-def _x_post_fallback(tid: str, transport: HttpTransport, owner: str, *,
-                     embed_only: bool = False) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
+def _x_post_fallback(tid: str, transport: HttpTransport, owner: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     # The first-party embed is an excerpt. Never treat its HTML as a full post or a video.
     params = {"url": f"https://x.com/i/status/{tid}", "omit_script": "true", "dnt": "true"}
-    try:
-        payload = load_public(transport, "https://publish.x.com/oembed", params)
-    except OPTIONAL_ERRORS:
-        payload = {}
-    if payload:
-        require(str(payload.get("code", 200)) == "200", "public_access_required")
-        link = str(payload.get("url") or "")
-        require(_x_post_url(link, owner, tid))
-        if payload.get("author_url") is not None:
-            require(re.fullmatch(r"https://(?:www\.)?(?:twitter|x)\.com/" + re.escape(_x_requested_author(link)) + "/?",
-                                 str(payload["author_url"]), re.I | re.ASCII))
-        para = re.search(r"<p\b[^>]*>(.*?)</p>", str(payload.get("html") or ""), re.I | re.S)
-        text = clean_text(strip_html(para.group(1))) if para else None
-        if text:
-            metrics, approx, missing = extract_metrics({})
-            item = NormalizedItem("social", "social_free", "x", "post", link, item_id=tid, text=text,
-                                  author_name=clean_text(payload.get("author_name")), metrics=metrics,
-                                  approx_metrics=approx, missing_fields=missing, extra={"content_scope": "snippet"})
-            return [item], payload, {"backend": "x_oembed", "warnings": ["metadata_only"]}
-
-    if embed_only:
-        raise PublicSourceError("public_access_required", "No matching public embed was available.")
-    vx = transport("GET", f"https://api.vxtwitter.com/i/status/{tid}", {"Accept": "application/json"}, None, 10.0, False)
-    if vx.status >= 500:
-        raise RuntimeError("X post services are unavailable.")
-    vp = vx.json() if vx.status == 200 else {}
-    link = str(vp.get("tweetURL") or "")
-    handle = vp.get("user_screen_name")
-    if (not isinstance(handle, str) or not re.fullmatch(r"[a-zA-Z0-9_]{1,15}", handle)
-            or (owner and owner.casefold() != handle.casefold()) or not _x_post_url(link, handle, tid)
-            or str(vp.get("tweetID", tid)) != tid or str(vp.get("code", 200)) != "200"
-            or _fx_hidden(vp) or not clean_text(vp.get("text"))):
-        raise PublicSourceError("public_access_required", "No matching public X post. See yichen-research setup x.")
-    metrics, approx, missing = extract_metrics(
-        {"likes": vp.get("likes"), "comments": vp.get("replies"), "shares": vp.get("retweets")}
-    )
-    item = NormalizedItem("social", "social_free", "x", "post", link, item_id=tid, text=clean_text(vp["text"]),
-                          author_name=clean_text(vp.get("user_name")), author_handle=clean_text(vp.get("user_screen_name")),
-                          published_at=normalize_timestamp(vp.get("date_epoch")), metrics=metrics,
-                          approx_metrics=approx, missing_fields=missing)
-    return [item], vp, {"backend": "vxtwitter_fallback"}
+    payload = load_public(transport, "https://publish.x.com/oembed", params)
+    require(payload, "empty_result")
+    require(str(payload.get("code", 200)) == "200", "public_access_required")
+    link = str(payload.get("url") or "")
+    require(_x_post_url(link, owner, tid))
+    if payload.get("author_url") is not None:
+        require(re.fullmatch(r"https://(?:www\.)?(?:twitter|x)\.com/" + re.escape(_x_requested_author(link)) + "/?",
+                             str(payload["author_url"]), re.I | re.ASCII))
+    para = re.search(r"<p\b[^>]*>(.*?)</p>", str(payload.get("html") or ""), re.I | re.S)
+    text = clean_text(strip_html(para.group(1))) if para else None
+    require(text, "empty_result")
+    metrics, approx, missing = extract_metrics({})
+    item = NormalizedItem("social", "social_free", "x", "post", link, item_id=tid, text=text,
+                          author_name=clean_text(payload.get("author_name")), metrics=metrics,
+                          approx_metrics=approx, missing_fields=missing, extra={"content_scope": "snippet"})
+    return [item], payload, {"backend": "x_oembed", "warnings": ["metadata_only"]}
 
 
 def x_post(
@@ -1034,9 +1008,13 @@ def x_post(
     except OPTIONAL_ERRORS as exc:
         if single_read or isinstance(exc, PublicSourceError) and exc.code in {"public_read_limited", "invalid_target"}:
             raise
-        # A first-party public embed is a separate, excerpt-only source.
-        gate = isinstance(exc, PublicSourceError) and exc.code == "public_access_required"
-        return _x_post_fallback(tid, transport, owner, embed_only=gate)
+        # A separate public embed may still work. Its outage must not undo an Fx access gate.
+        try:
+            return _x_post_fallback(tid, transport, owner)
+        except OPTIONAL_ERRORS:
+            if isinstance(exc, PublicSourceError) and exc.code == "public_access_required":
+                raise exc from None
+            raise
     _x_v2_check(payload)
     root = payload.get("tweet") or payload.get("status")
     rows = payload.get("thread") if expand_thread else None
@@ -1271,77 +1249,71 @@ def x_search_nitter_rss(
     transport: HttpTransport = default_http_transport,
     mirror_pool: MirrorHealthPool = GLOBAL_MIRROR_POOL,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
-    limited = any(mirror_pool.limited(base) for base in _NITTER_SEARCH_INSTANCES)
-    for base in mirror_pool.ordered(_NITTER_SEARCH_INSTANCES):
-        if mirror_pool.limited(base):
-            continue
-        url = f"{base}/search/rss?f=tweets&q={urllib.parse.quote(query)}"
-        try:
-            resp = transport("GET", url, {"Accept": "application/rss+xml, application/xml"}, None, 15.0, True)
-            if resp.status == 429:
-                mirror_pool.mark_limited(base, retry_after(resp.headers))
-                limited = True
-                continue
-            if resp.status != 200 or "<rss" not in resp.text()[:500].lower():
-                mirror_pool.mark_failed(base)
-                continue
-            root = ET.fromstring(resp.text())
-            items: List[NormalizedItem] = []
-            seen = set()
-            nodes = root.findall("./channel/item")
-            for node in nodes:
-                if len(items) >= limit:
-                    break
-                link = (node.findtext("link") or "").strip()
-                try:
-                    parsed = urllib.parse.urlsplit(urllib.parse.urljoin(base + "/", link))
-                except ValueError:
-                    continue
-                if parsed.scheme not in {"http", "https"} or (
-                    parsed.netloc.lower() not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
-                    and "https://" + parsed.netloc.lower() not in _NITTER_SEARCH_INSTANCES
-                ):
-                    continue
-                canonical = "https://x.com" + parsed.path
-                m_id = re.search(r"/status/(\d+)", parsed.path)
-                if not m_id or m_id[1] in seen or not is_deep_platform_content_url(canonical, "x"):
-                    continue
-                creator = clean_text(node.findtext("{http://purl.org/dc/elements/1.1/}creator") or "")
-                handle = creator.lstrip("@") if creator else None
-                desc = clean_text(strip_html(node.findtext("description") or node.findtext("title")))
-                if not desc and not handle:
-                    continue
-                seen.add(m_id[1])
-                metrics, approx, missing = extract_metrics({})
-                items.append(
-                    NormalizedItem(
-                        source_domain="social",
-                        provider_id="social_free",
-                        platform="x",
-                        item_type="search_hit",
-                        canonical_url=canonical,
-                        item_id=m_id[1],
-                        text=desc,
-                        author_handle=handle,
-                        extra={"content_scope": "rss_excerpt"},
-                        published_at=_parse_rfc2822_iso(node.findtext("pubDate")),
-                        metrics=metrics,
-                        approx_metrics=approx,
-                        missing_fields=missing,
-                    )
-                )
-            if not items and (nodes or limited):
-                continue
-            mirror_pool.mark_ok(base)
-            meta: Dict[str, Any] = {"backend": "x_nitter_search_rss", "instance": base}
-            if limited:
-                meta["warnings"] = ["public_search_limited"]
-            return items, {"instance": base, "count": len(items)}, meta
-        except OPTIONAL_ERRORS:
-            mirror_pool.mark_failed(base)
-    if limited:
+    base = _NITTER_SEARCH_BASE
+    if mirror_pool.limited(base):
         raise PublicSourceError("public_search_limited", "X public search is rate limited. Wait before retrying.")
-    raise RuntimeError("X public search temporarily unavailable in free tier.")
+    url = f"{base}/search/rss?f=tweets&q={urllib.parse.quote(query)}"
+    try:
+        resp = transport("GET", url, {"Accept": "application/rss+xml, application/xml"}, None, 15.0, True)
+        if resp.status == 429:
+            mirror_pool.mark_limited(base, retry_after(resp.headers))
+            raise PublicSourceError("public_search_limited", "X public search is rate limited. Wait before retrying.")
+        if resp.status != 200 or "<rss" not in resp.text()[:500].lower():
+            raise ValueError("Expected an RSS feed.")
+        root = ET.fromstring(resp.text())
+        items: List[NormalizedItem] = []
+        seen = set()
+        nodes = root.findall("./channel/item")
+        for node in nodes:
+            if len(items) >= limit:
+                break
+            link = (node.findtext("link") or "").strip()
+            try:
+                parsed = urllib.parse.urlsplit(urllib.parse.urljoin(base + "/", link))
+            except ValueError:
+                continue
+            if parsed.scheme not in {"http", "https"} or (
+                parsed.netloc.lower() not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
+                and "https://" + parsed.netloc.lower() != base
+            ):
+                continue
+            canonical = "https://x.com" + parsed.path
+            m_id = re.search(r"/status/(\d+)", parsed.path)
+            if not m_id or m_id[1] in seen or not is_deep_platform_content_url(canonical, "x"):
+                continue
+            creator = clean_text(node.findtext("{http://purl.org/dc/elements/1.1/}creator") or "")
+            handle = creator.lstrip("@") if creator else None
+            desc = clean_text(strip_html(node.findtext("description") or node.findtext("title")))
+            if not desc and not handle:
+                continue
+            seen.add(m_id[1])
+            metrics, approx, missing = extract_metrics({})
+            items.append(
+                NormalizedItem(
+                    source_domain="social",
+                    provider_id="social_free",
+                    platform="x",
+                    item_type="search_hit",
+                    canonical_url=canonical,
+                    item_id=m_id[1],
+                    text=desc,
+                    author_handle=handle,
+                    extra={"content_scope": "rss_excerpt"},
+                    published_at=_parse_rfc2822_iso(node.findtext("pubDate")),
+                    metrics=metrics,
+                    approx_metrics=approx,
+                    missing_fields=missing,
+                )
+            )
+        if nodes and not items:
+            raise ValueError("No valid X post links in the feed.")
+    except PublicSourceError:
+        raise
+    except OPTIONAL_ERRORS:
+        mirror_pool.mark_failed(base)
+        raise RuntimeError("X public search temporarily unavailable in free tier.") from None
+    mirror_pool.mark_ok(base)
+    return items, {"instance": base, "count": len(items)}, {"backend": "x_nitter_search_rss", "instance": base}
 
 
 # =====================================================================

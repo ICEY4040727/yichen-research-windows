@@ -794,8 +794,10 @@ class SocialBatchProvider(ResearchProvider):
     def _to_envelope(self, action: str, payload: Dict[str, Any], status_code: int, *,
                      binding=None, offset=0, expected_mode=None) -> ResearchEnvelope:
         from ...core.delivery import confirmed_empty_comments
+        from ...core.provenance import nested_limits
 
         batch = payload.get("batch") or {}
+        envelope_limits = nested_limits([batch, {k: v for k, v in payload.items() if k not in ("batch", "items", "result")}])
         batch_id = _extract_batch_id(payload)
         raw_items = payload.get("items") or []
         if not raw_items and isinstance(payload.get("result"), dict):
@@ -879,6 +881,11 @@ class SocialBatchProvider(ResearchProvider):
                 if mode and isinstance(result, dict) and "search_type" not in result:
                     result = dict(result, search_type=mode)
                 records = self._normalize_result(action, platform, target, result) if isinstance(result, dict) else []
+                # A normalized list can lose the correspondence to individual wire rows.
+                # Keep the strictest usage limit within the job, never across unrelated jobs.
+                limits = {**envelope_limits, **nested_limits(entry)}
+                for item in records:
+                    item.extra.update(limits)
                 records = [item for item in records if (
                     item.title or item.text or item.transcript or item.author_name or item.author_handle
                     or item.item_id or item.extra.get("article_products") or any(v is not None for v in item.metrics.values())

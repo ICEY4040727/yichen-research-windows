@@ -27,12 +27,13 @@ from ..social_free.enrichment import OPTIONAL_ERRORS
 from ..social_free.platforms_cn import douyin_video_id
 from ..social_free.http_utils import (
     CmdRunner,
+    HttpResponse,
     HttpTransport,
     default_cmd_runner,
     default_http_transport,
-    has_binary,
+    configured_tool,
     redact_secrets,
-    resolve_binary,
+    sensitive_argument,
 )
 
 
@@ -100,18 +101,26 @@ class SocialOfficialProvider(ResearchProvider):
         self.transport = transport
         self.cmd_runner = cmd_runner
 
+    def _safe_error(self, error: Exception) -> str:
+        message = redact_secrets(error)
+        for secret in (self._youtube_key, self._meta_token, self._threads_token, self._zhihu_token,
+                       self._reddit_secret, self._reddit_token_cache[0]):
+            if secret and (secret in message or secret in urllib.parse.unquote_plus(message)):
+                return "Official request failed."
+        return message
+
     def _has_reddit_oauth(self) -> bool:
         return bool(self._reddit_cid and self._reddit_secret)
 
     def _has_zhihu_official(self) -> bool:
-        return bool(self._zhihu_token) or bool(self._zhihu_bin) or has_binary("zhihu-cli")
+        return bool(self._zhihu_token or configured_tool(self._zhihu_bin, "zhihu-cli", self.cmd_runner))
 
     def _has_douyin_cli(self) -> bool:
-        return bool(self._douyin_bin) or has_binary("douyin-open-cli")
+        return bool(configured_tool(self._douyin_bin, "douyin-open-cli", self.cmd_runner))
 
     def douyin_authorized(self) -> bool:
         """Check only local official CLI status. Do not enumerate personal videos."""
-        binary = self._douyin_bin or resolve_binary("douyin-open-cli")
+        binary = configured_tool(self._douyin_bin, "douyin-open-cli", self.cmd_runner)
         if not binary:
             return False
         rc, stdout, _ = self.cmd_runner([binary, "auth", "status"], 12.0)
@@ -229,6 +238,9 @@ class SocialOfficialProvider(ResearchProvider):
                 qtext = str(raw_q.get("query") or "").strip()
             else:
                 plat, qtext = parse_target_with_platform(str(raw_q), default_platform=default_platform)
+            if sensitive_argument(qtext):
+                errors.append({"platform": plat, "code": "invalid_query", "message": "Private query rejected."})
+                continue
             if not qtext:
                 errors.append({"platform": plat, "query": qtext, "code": "invalid_query",
                                "message": "Provide a nonempty search query."})
@@ -260,6 +272,9 @@ class SocialOfficialProvider(ResearchProvider):
                 if not items:
                     errors.append({"platform": plat, "query": qtext, "code": "empty_result", "message": "Official search returned no matching items."})
                     continue
+                if plat in {"zhihu", "douyin"} and any(
+                        sensitive_argument(json.dumps(item.to_public_dict(), ensure_ascii=False)) for item in items):
+                    raise ValueError("Official tool returned private data.")
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:official")
@@ -268,7 +283,7 @@ class SocialOfficialProvider(ResearchProvider):
             except _MetaAccessError as exc:
                 errors.append({"platform": plat, "query": qtext, "code": exc.code, "message": str(exc)})
             except Exception as exc:
-                errors.append({"platform": plat, "query": qtext, "code": "official_channel_failed", "message": redact_secrets(exc)})
+                errors.append({"platform": plat, "query": qtext, "code": "official_channel_failed", "message": self._safe_error(exc)})
             finally:
                 self.record_input(plat, qtext, all_items[first_item:])
 
@@ -314,6 +329,9 @@ class SocialOfficialProvider(ResearchProvider):
                 plat, val = parse_target_with_platform(target, default_platform=default_platform)
                 if not plat and val.startswith(("http://", "https://")):
                     plat = detect_platform_from_url(val)
+            if sensitive_argument(val):
+                errors.append({"platform": plat, "code": "invalid_target", "message": "Private target rejected."})
+                continue
             if (options.get("include_replies") or options.get("feed_kind", "all") != "all"
                     or options.get("include_media") or options.get("expand_thread")):
                 errors.append({"platform": plat, "target": target, "code": "unsupported_filter",
@@ -363,13 +381,16 @@ class SocialOfficialProvider(ResearchProvider):
                     warnings.append("recent_posts_unavailable")
                 if act == "post" and options.get("include_transcript") and not any(it.transcript for it in items):
                     warnings.append("transcript_unavailable")
+                if plat in {"zhihu", "douyin"} and any(
+                        sensitive_argument(json.dumps(item.to_public_dict(), ensure_ascii=False)) for item in items):
+                    raise ValueError("Official tool returned private data.")
                 all_items.extend(items)
                 raw_blobs.append(raw)
                 backends.append(f"{plat}:official")
             except _MetaAccessError as exc:
                 errors.append({"platform": plat, "target": target, "code": exc.code, "message": str(exc)})
             except Exception as exc:
-                errors.append({"platform": plat, "target": target, "code": "official_channel_failed", "message": redact_secrets(exc)})
+                errors.append({"platform": plat, "target": target, "code": "official_channel_failed", "message": self._safe_error(exc)})
             finally:
                 self.record_input(plat, val, all_items[first_item:], warnings[first_warning:])
 
@@ -502,6 +523,11 @@ class SocialOfficialProvider(ResearchProvider):
             {"backend": "threads_official_profile_lookup"},
         )
 
+    def _youtube_get(self, endpoint: str, params: str) -> HttpResponse:
+        headers = {"Accept": "application/json", "X-Goog-Api-Key": self._youtube_key}
+        return self.transport("GET", f"https://www.googleapis.com/youtube/v3/{endpoint}?{params}",
+                              headers, None, 15.0, False)
+
     def _youtube_most_popular(self, *, region: str, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         params = urllib.parse.urlencode(
             {
@@ -509,10 +535,9 @@ class SocialOfficialProvider(ResearchProvider):
                 "chart": "mostPopular",
                 "regionCode": region,
                 "maxResults": min(limit, 50),
-                "key": self._youtube_key,
             }
         )
-        resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/videos?{params}", {"Accept": "application/json"}, None, 15.0, True)
+        resp = self._youtube_get("videos", params)
         if resp.status != 200:
             raise RuntimeError(f"YouTube Data API mostPopular returned HTTP {resp.status}")
         payload = resp.json()
@@ -547,9 +572,9 @@ class SocialOfficialProvider(ResearchProvider):
 
     def _youtube_search(self, query: str, *, limit: int) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         params = urllib.parse.urlencode(
-            {"part": "snippet", "type": "video", "q": query, "maxResults": min(limit, 50), "key": self._youtube_key}
+            {"part": "snippet", "type": "video", "q": query, "maxResults": min(limit, 50)}
         )
-        resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/search?{params}", {"Accept": "application/json"}, None, 15.0, True)
+        resp = self._youtube_get("search", params)
         if resp.status != 200:
             raise RuntimeError(f"YouTube Data API search returned HTTP {resp.status}")
         payload = resp.json()
@@ -582,13 +607,13 @@ class SocialOfficialProvider(ResearchProvider):
         """Quota-optimized channel fetch: channels.list (1u) + uploads playlistItems (1u) = 2 units for 50 items."""
         raw = target.strip().rstrip("/")
         m_uc = re.search(r"(UC[A-Za-z0-9_-]{22})", raw)
-        qs: Dict[str, Any] = {"part": "snippet,statistics,contentDetails", "key": self._youtube_key}
+        qs: Dict[str, Any] = {"part": "snippet,statistics,contentDetails"}
         if m_uc:
             qs["id"] = m_uc.group(1)
         else:
             handle = re.sub(r"^https?://(?:www\.)?youtube\.com/", "", raw).lstrip("@")
             qs["forHandle"] = f"@{handle}"
-        ch_resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/channels?{urllib.parse.urlencode(qs)}", {}, None, 15.0, True)
+        ch_resp = self._youtube_get("channels", urllib.parse.urlencode(qs))
         if ch_resp.status != 200:
             raise RuntimeError(f"YouTube channels.list returned HTTP {ch_resp.status}")
         ch_data = ch_resp.json()
@@ -623,9 +648,9 @@ class SocialOfficialProvider(ResearchProvider):
         if uploads_pl and include_posts:
             with suppress(*OPTIONAL_ERRORS):
                 pl_qs = urllib.parse.urlencode(
-                    {"part": "snippet", "playlistId": uploads_pl, "maxResults": min(limit, 50), "key": self._youtube_key}
+                    {"part": "snippet", "playlistId": uploads_pl, "maxResults": min(limit, 50)}
                 )
-                pl_resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/playlistItems?{pl_qs}", {}, None, 15.0, True)
+                pl_resp = self._youtube_get("playlistItems", pl_qs)
                 if pl_resp.status == 200:
                     for row in (pl_resp.json().get("items") or [])[:limit]:
                         psn = row.get("snippet") or {}
@@ -656,9 +681,9 @@ class SocialOfficialProvider(ResearchProvider):
         vid = m.group(1) if m else url_or_id.strip()
         order = "time" if sort == "latest" else "relevance"
         qs = urllib.parse.urlencode(
-            {"part": "snippet", "videoId": vid, "maxResults": min(limit, 100), "order": order, "key": self._youtube_key}
+            {"part": "snippet", "videoId": vid, "maxResults": min(limit, 100), "order": order}
         )
-        resp = self.transport("GET", f"https://www.googleapis.com/youtube/v3/commentThreads?{qs}", {}, None, 15.0, True)
+        resp = self._youtube_get("commentThreads", qs)
         if resp.status != 200:
             raise RuntimeError(f"YouTube commentThreads returned HTTP {resp.status}")
         payload = resp.json()
@@ -686,6 +711,12 @@ class SocialOfficialProvider(ResearchProvider):
             )
         return items, payload, {"backend": "youtube_data_api_v3_comments", "quota_units": 1}
 
+    # Both Business Discovery and Ads Archive document access_token in the query.
+    # Keep it on the original HTTPS request only, never in diagnostics or redirects.
+    def _meta_get(self, endpoint: str, params: str) -> HttpResponse:
+        url = f"https://graph.facebook.com/v25.0/{endpoint}?{params}"
+        return self.transport("GET", url, {"Accept": "application/json"}, None, 15.0, False)
+
     def _ig_business_discovery(self, target: str, *, limit: int, include_posts: bool = True) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         handle = re.sub(r"^https?://(?:www\.)?instagram\.com/", "", target.strip()).strip("/").lstrip("@")
         fields = (
@@ -694,8 +725,7 @@ class SocialOfficialProvider(ResearchProvider):
             f"media.limit({min(limit, 25)}){{id,caption,like_count,comments_count,timestamp,permalink,media_type}}}}"
         )
         qs = urllib.parse.urlencode({"fields": fields, "access_token": self._meta_token})
-        url = f"https://graph.facebook.com/v25.0/{urllib.parse.quote(self._meta_ig_uid)}?{qs}"
-        resp = self.transport("GET", url, {"Accept": "application/json"}, None, 15.0, True)
+        resp = self._meta_get(urllib.parse.quote(self._meta_ig_uid, safe=""), qs)
         if resp.status != 200:
             raise RuntimeError(f"Instagram Business Discovery returned HTTP {resp.status}")
         payload = resp.json()
@@ -758,7 +788,7 @@ class SocialOfficialProvider(ResearchProvider):
                 "access_token": self._meta_token,
             }
         )
-        resp = self.transport("GET", f"https://graph.facebook.com/v25.0/ads_archive?{qs}", {}, None, 15.0, True)
+        resp = self._meta_get("ads_archive", qs)
         if resp.status in (400, 401, 403):
             try:
                 denied = resp.json()
@@ -854,7 +884,7 @@ class SocialOfficialProvider(ResearchProvider):
         else:
             if query.strip().startswith("-"):
                 raise ValueError("Invalid search query starting with '-'.")
-            binary = self._zhihu_bin or (resolve_binary("zhihu-cli") if self.cmd_runner is default_cmd_runner else "zhihu-cli") or "zhihu-cli"
+            binary = configured_tool(self._zhihu_bin, "zhihu-cli", self.cmd_runner)
             rc, stdout, _stderr = self.cmd_runner([binary, "search", "zhihu", query, "--limit", str(min(limit, 10)), "--json"], 20.0)
             if rc != 0 or not stdout.strip():
                 raise RuntimeError("zhihu-cli search returned non-zero status")
@@ -896,7 +926,7 @@ class SocialOfficialProvider(ResearchProvider):
 
     def _douyin_open_cli_text(self, target: str) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
         video_id = douyin_video_id(target, transport=self.transport)
-        binary = self._douyin_bin or (resolve_binary("douyin-open-cli") if self.cmd_runner is default_cmd_runner else "douyin-open-cli") or "douyin-open-cli"
+        binary = configured_tool(self._douyin_bin, "douyin-open-cli", self.cmd_runner)
         rc, stdout, _stderr = self.cmd_runner([binary, "video", "text", "--video-id", video_id], 25.0)
         if rc != 0 or not stdout.strip():
             raise RuntimeError("douyin-open-cli video text failed or requires authorization")

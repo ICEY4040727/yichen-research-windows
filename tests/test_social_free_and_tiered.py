@@ -7,6 +7,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stdout
+from urllib.parse import urlsplit
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from yichen_research.cli import build_parser, main as cli_main
@@ -43,6 +44,10 @@ else:
 RouteHandler = Callable[[str, str, Dict[str, str], Optional[bytes], bool], HttpResponse]
 
 
+RETIRED_HOSTS = ("api.vxtwitter.com", "nitter.mizuki.st", "tophub.today", "hn.algolia.com",
+                 "v2.xxapi.cn", "returnyoutubedislikeapi.com")
+
+
 class _RouteTransport:
     """Deterministic pattern-based HTTP transport for Tier-1 / Tier-2 offline tests."""
 
@@ -69,6 +74,9 @@ class _RouteTransport:
                 "follow_redirects": follow_redirects,
             }
         )
+        host = urlsplit(url).hostname
+        if host in RETIRED_HOSTS:
+            raise AssertionError(f"Unexpected request to retired host {host}")
         return self.handler(method, url, headers, body, follow_redirects)
 
 
@@ -173,6 +181,11 @@ class TestCatalogAndSecurity(unittest.TestCase):
         self.assertEqual(parse_target_with_platform("xhs:65f01122"), ("xiaohongshu", "65f01122"))
         self.assertEqual(parse_target_with_platform("https://www.rednote.com/en/trends"), ("xiaohongshu", "https://www.rednote.com/en/trends"))
         self.assertEqual(parse_target_with_platform("ai agent", default_platform="bili"), ("bilibili", "ai agent"))
+
+    def test_retired_hosts_are_not_allowed_as_redirect_targets(self) -> None:
+        for host in RETIRED_HOSTS:
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                validate_public_url(f"https://{host}/", enforce_allowlist=True)
 
     def test_ssrf_guard_blocks_non_public_urls(self) -> None:
         self.assertEqual(validate_public_url("https://api.fxtwitter.com/2/trends"), "https://api.fxtwitter.com/2/trends")
@@ -482,8 +495,6 @@ class TestTier1Global8Platforms(unittest.TestCase):
                 return _json_resp({"captions": {"playerCaptionsTracklistRenderer": {"captionTracks": [{"languageCode": "en", "baseUrl": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ"}]}}})
             if "youtube.com/api/timedtext" in url:
                 return _json_resp({"events": [{"segs": [{"utf8": "We are no strangers to love"}]}]})
-            if "returnyoutubedislikeapi.com" in url:
-                return _json_resp({"likes": 18000000, "dislikes": 400000})
             if "youtube.com/feeds/videos.xml?playlist_id=UULF" in url:
                 return _text_resp(
                     '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">'
@@ -583,12 +594,17 @@ class TestTier1Global8Platforms(unittest.TestCase):
                 return 0, json.dumps({"entries": [{"id": "yt123456789", "title": "YT Search Hit", "channel": "TechChan", "view_count": 12000}]}), ""
             return 1, "", "err"
 
-        prov = SocialFreeProvider(transport=_RouteTransport(handler), cmd_runner=cmd_runner)
+        transport = _RouteTransport(handler)
+        prov = SocialFreeProvider(transport=transport, cmd_runner=cmd_runner)
 
         # 1. YouTube
         yt_p = prov.fetch("post", ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"], include_transcript=True)
         self.assertEqual(yt_p.items[0].transcript, "We are no strangers to love")
-        self.assertEqual(yt_p.items[0].extra["estimated_dislikes"], 400000)
+        self.assertEqual([urlsplit(c["url"]).hostname for c in transport.calls], ["www.youtube.com"] * 3)
+        self.assertEqual(yt_p.items[0].metrics["views"], 1500000)
+        self.assertIsNone(yt_p.items[0].metrics["likes"])
+        self.assertIn("metrics.likes", yt_p.items[0].missing_fields)
+        self.assertNotIn("estimated_dislikes", yt_p.items[0].extra)
         yt_rss = prov.fetch("collection", ["youtube:UC1234567890123456789012"], feed_kind="long")
         self.assertEqual(yt_rss.items[0].title, "Long Form Video")
         yt_s = prov.search(["youtube:agent"])
@@ -615,7 +631,7 @@ class TestTier1Global8Platforms(unittest.TestCase):
         self.assertEqual(len(x_pr.items), 2)
         x_ls = prov.fetch("collection", ["x:12345678"])
         self.assertEqual(x_ls.items[0].text, "List tweet")
-        x_sr = prov.search(["x:AI agent"])
+        x_sr = prov.search(["x:AI agent"], allow_sources=("nitter",))
         self.assertEqual(x_sr.items[0].canonical_url, "https://x.com/bob/status/88888")
 
         # 4. TikTok
@@ -987,8 +1003,6 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
                 return _text_resp('<a href="/weibo?q=%23%E7%A4%BE%E4%BC%9A%E8%A6%81%E9%97%BB1%23">社会要闻1</a>')
             if "qnmlgb.tech" in url:
                 return _text_resp("", status=502)
-            if "tophub.today/n/WnBe01o371" in url:
-                return _text_resp('<table><tr><td class="al"><a href="https://mp.weixin.qq.com/s/TopWx1">公众号24h热文第1篇</a></td></tr></table>')
             raise AssertionError(f"Unhandled Step1 URL: {url}")
 
         tr = _RouteTransport(handler)
@@ -1002,7 +1016,7 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
         self.assertNotIn("scoped_query", items_xhs[0].extra)
 
         prov = SocialFreeProvider(transport=tr)
-        wx_srch = prov.search(["wechat:Agent架构"])
+        wx_srch = prov.search(["wechat:Agent架构"], allow_sources=("anysearch",))
         # Only the index title matched. A successful read must not transfer
         # the index's claim to text that never mentions the search term.
         self.assertEqual(wx_srch.status, "partial")
@@ -1011,15 +1025,18 @@ class TestV2Step1DiscoveryMirrorsAndPacer(unittest.TestCase):
         self.assertEqual(wx_srch.items[0].canonical_url, "https://mp.weixin.qq.com/s/WxDeepArticle1")
         self.assertEqual(wx_srch.items[0].text, "Article content")
         self.assertEqual([call["url"] for call in tr.calls], [
-            "https://api.anysearch.com/v1/search", "https://qnmlgb.tech/", "https://tophub.today/n/WnBe01o371",
+            "https://api.anysearch.com/v1/search", "https://qnmlgb.tech/",
             "https://api.anysearch.com/v1/search", "https://mp.weixin.qq.com/s/WxDeepArticle1"])
 
         dy_hot = fetch_hot("douyin", limit=3, transport=tr)
         self.assertEqual(dy_hot.items[0].title, "抖音热榜镜像兜底")
         wb_soc = fetch_hot("weibo", board="social", limit=3, transport=tr)
         self.assertEqual(wb_soc.items[0].title, "社会要闻1")
+        before = len(tr.calls)
         wx_hot = fetch_hot("wechat", limit=3, transport=tr)
-        self.assertEqual(wx_hot.items[0].title, "公众号24h热文第1篇")
+        self.assertEqual(wx_hot.status, "failed")
+        self.assertFalse(wx_hot.items)
+        self.assertEqual([c["url"] for c in tr.calls[before:]], ["https://qnmlgb.tech/"])
 
 
 class TestV2Step2DeepMediaTranscriptsAndFeeds(unittest.TestCase):
@@ -1130,8 +1147,6 @@ class TestV2Step2DeepMediaTranscriptsAndFeeds(unittest.TestCase):
                 player = {"videoDetails": {"videoId": "HEATMAP0001", "title": "Heatmap Video", "author": "Chan", "channelId": "UC0000000000000000000001", "viewCount": "500"}}
                 init_data = {"heatMarkers": [{"heatMarkerRenderer": {"timeRangeStartMillis": 60000, "markerDurationMillis": 5000, "heatMarkerIntensityScoreNormalized": 0.98}}]}
                 return _text_resp(f"<script>var ytInitialPlayerResponse = {json.dumps(player)};var ytInitialData = {json.dumps(init_data)};</script>")
-            if "returnyoutubedislikeapi.com" in url:
-                return _json_resp({"likes": 50, "dislikes": 1})
             if "youtube.com/@commchan" in url:
                 channel = {"title": "CommChan", "externalId": "UC9999999999999999999999", "vanityChannelUrl": url}
                 page = {"metadata": {"channelMetadataRenderer": channel}}
@@ -1333,6 +1348,7 @@ class TestV2Step3And4RedditOAuthDoctorAndLocalExt(unittest.TestCase):
                 )
             )
         )
+        free_fallback.allow_sources = ("nitter",)
         router = TieredSocialProvider(
             free_provider=free_fallback,
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_cli_bin="", douyin_cli_bin=""),
@@ -1496,13 +1512,46 @@ class TestAstraReleaseGates(unittest.TestCase):
         for noisy_key in ("provider_id", "source_domain", "missing_fields", "fetched_at"):
             self.assertNotIn(noisy_key, pub)
 
+    def test_connection_failure_never_creates_an_automatic_order(self):
+        from unittest.mock import Mock
+        from yichen_research.providers.social_free.http_utils import PublicTransportError
+        for error in (TimeoutError(), ConnectionError(), OSError(), PublicTransportError("No response")):
+            with self.subTest(error=type(error).__name__):
+                paid = _MockSbaTransport([])
+                router = TieredSocialProvider(
+                    free_provider=SocialFreeProvider(transport=Mock(side_effect=error)),
+                    local_provider=SocialLocalExtProvider(auto_enabled=False, disabled=True),
+                    sba_provider=SocialBatchProvider(api_key="fixture", transport=paid, receipt_dir=receipt_dir(self)),
+                )
+                result = router.fetch("post", ["https://x.com/u/status/1"], max_credits=10)
+                self.assertEqual(paid.calls, [])
+                self.assertEqual(result.status, "failed")
+                self.assertIn(result.errors[0]["code"], {"public_timeout", "public_search_unavailable"})
+                self.assertEqual(result.billing["charged_credits"], 0)
+
+    def test_unavailable_x_services_never_switch_to_retired_or_paid_sources(self) -> None:
+        free = _RouteTransport(lambda *_: _text_resp("", status=500))
+        paid = _MockSbaTransport([])
+        router = TieredSocialProvider(
+            free_provider=SocialFreeProvider(transport=free),
+            local_provider=SocialLocalExtProvider(auto_enabled=False, disabled=True),
+            sba_provider=SocialBatchProvider(api_key="fixture", transport=paid, receipt_dir=receipt_dir(self)),
+        )
+        result = router.fetch("post", ["https://x.com/u/status/1"], max_credits=10)
+        self.assertEqual([urlsplit(c["url"]).hostname for c in free.calls],
+                         ["api.fxtwitter.com", "publish.x.com", "api.fxtwitter.com"])
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.errors[0]["code"], "public_search_unavailable")
+        self.assertEqual(result.billing["charged_credits"], 0)
+        self.assertEqual(paid.calls, [])
+
     def test_round2_all_nine_residual_gates(self) -> None:
         import os
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
 
-        from yichen_research.core.interface import NormalizedItem, QuoteResult
+        from yichen_research.core.interface import NormalizedItem, QuoteResult, ResearchEnvelope
         from yichen_research.core.normalize import render_envelope_markdown
         from yichen_research.core.state import IncrementalCursorStore
         from yichen_research.providers.social_free.http_utils import _url_origin
@@ -1566,6 +1615,7 @@ class TestAstraReleaseGates(unittest.TestCase):
         sba_tr_auto = _MockSbaTransport([])
 
         def free_x_handler(m: str, u: str, h: Dict[str, str], b: Optional[bytes], f: bool) -> HttpResponse:
+            self.assertEqual(urlsplit(u).hostname, "nitter.mie.foundation")
             free_calls[0] += 1
             return _text_resp(
                 '<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><item>'
@@ -1573,8 +1623,10 @@ class TestAstraReleaseGates(unittest.TestCase):
                 "<description>Free X search result about AI Agent</description></item></channel></rss>"
             )
 
+        free_x = SocialFreeProvider(transport=_RouteTransport(free_x_handler))
+        free_x.allow_sources = ("nitter",)
         router_auto_x = TieredSocialProvider(
-            free_provider=SocialFreeProvider(transport=_RouteTransport(free_x_handler)),
+            free_provider=free_x,
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
             local_provider=SocialLocalExtProvider(auto_enabled=False, disabled=True),
             sba_provider=SocialBatchProvider(api_key="mock_key_configured", transport=sba_tr_auto, receipt_dir=receipt_dir(self)),
@@ -1582,7 +1634,7 @@ class TestAstraReleaseGates(unittest.TestCase):
         auto_x_env = router_auto_x.search(["x:AI Agent"], max_credits=10)
         self.assertEqual(auto_x_env.status, "completed")
         self.assertEqual(auto_x_env.items[0].extra["match_fields"], ["text"])
-        self.assertGreaterEqual(free_calls[0], 1)
+        self.assertEqual(free_calls[0], 1)
         self.assertEqual(len(sba_tr_auto.calls), 0)
 
         # R2-4: 202 without a status field under wait=False makes one submission and no poll.
@@ -1594,6 +1646,17 @@ class TestAstraReleaseGates(unittest.TestCase):
         self.assertEqual(len(tr_202_nostat.calls), 3)
         self.assertTrue(tr_202_nostat.calls[2]["url"].endswith("/v1/posts"))
         self.assertEqual(ns_env.status, "queued")
+
+        def fetch_after_free_failure(router):
+            # Simulate the free provider's eligible failure contract. HTTP 500 is now a no-charge outcome.
+            target = "https://x.com/u/status/1"
+            failure = ResearchEnvelope("social_free", "social", "post", "failed",
+                                       errors=[dict(platform="x", target=target, code="fetch_failed")])
+            with patch.object(router.free, "fetch", return_value=failure) as attempt:
+                result = router.fetch("post", [target], max_credits=10)
+            attempt.assert_called_once()
+            self.assertEqual(attempt.call_args.args, ("post", [target]))
+            return result
 
         # R2-5: Short-read pagination (empty page 2 or duplicate job_199 on page 2) -> partial + next_offset=200 propagated by router
         p1 = [{"id": f"job_{i}", "status": "completed", "platform": "x", "target": f"https://x.com/u/status/{i}", "result": {"id": str(i), "text": "ok"}} for i in range(200)]
@@ -1608,7 +1671,7 @@ class TestAstraReleaseGates(unittest.TestCase):
                 official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
                 sba_provider=SocialBatchProvider(api_key="k", transport=tr_short, receipt_dir=receipt_dir(self)),
             )
-            sh_env = r_short.fetch("post", ["https://x.com/u/status/1"], max_credits=10)
+            sh_env = fetch_after_free_failure(r_short)
             self.assertEqual(sh_env.status, "partial")
             self.assertEqual(len(sh_env.items), 200)
             self.assertEqual(sh_env.to_public_dict().get("next_offset"), 200)
@@ -1647,7 +1710,7 @@ class TestAstraReleaseGates(unittest.TestCase):
             official_provider=SocialOfficialProvider(threads_token="", youtube_api_key="", reddit_client_id="", reddit_client_secret="", meta_graph_token="", zhihu_open_token="", zhihu_cli_bin="", douyin_cli_bin=""),
             sba_provider=SocialBatchProvider(api_key="k", transport=boom_transport, receipt_dir=receipt_dir(self)),
         )
-        boom_env = r_boom.fetch("post", ["https://x.com/u/status/1"], max_credits=10)
+        boom_env = fetch_after_free_failure(r_boom)
         self.assertEqual(len(submitted), 1)
         self.assertEqual(submitted[0][0], "POST")
         self.assertTrue(submitted[0][1].endswith("/v1/posts"))

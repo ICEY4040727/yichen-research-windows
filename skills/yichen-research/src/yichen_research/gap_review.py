@@ -119,7 +119,7 @@ def _scope_issue(args):
             or getattr(args, "location", "") or getattr(args, "feed_kind", "all") != "all"
             or any(getattr(args, k, None) for k in (
                 "expand_thread", "include_media", "include_replies", "within",
-                "allow_aihot", "candidates", "no_index", "no_primary_index", "cache_hours",
+                "candidates", "no_index", "no_primary_index", "cache_hours",
                 "recheck_cache", "state_file", "browser_read", "plan"))):
         return "different_scope"
     return None

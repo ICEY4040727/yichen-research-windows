@@ -12,9 +12,10 @@ import ipaddress
 import json
 import os
 import re
-import shutil
+import stat
 import socket
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,8 +41,10 @@ _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 # Supplemental services are exact-host only. They must not broaden the
 # general-purpose redirect or media allowlist to other subdomains.
 _PUBLIC_SOURCE_HOSTS = {
-    "aihot.news", "redlib.hbubli.cc", "api.anysearch.com", "uapis.cn", "v1.apizero.cn", "api.carryfeed.com",
-    "v2.xxapi.cn", "api.pullpush.io", "www.wikidata.org", "getdaytrends.com", "hn.algolia.com",
+    "redlib.hbubli.cc", "api.anysearch.com", "uapis.cn", "v1.apizero.cn", "api.carryfeed.com",
+    "api.pullpush.io", "www.wikidata.org", "getdaytrends.com", "arctic-shift.photon-reddit.com",
+    "api.fxtwitter.com", "trends24.in", "nitter.mie.foundation", "www.tikwm.com", "mastodon.social",
+    "newsnow.busiyi.world", "qnmlgb.tech", "www.googleapis.com", "socialbatchapi.com",
 }
 
 # Strict outbound domain allowlist for public platforms, official APIs, CDNs, and discovery endpoints.
@@ -54,16 +57,14 @@ _ALLOWED_OUTBOUND_HOST_RE = re.compile(
     r"douyin\.com|iesdouyin\.com|douyincdn\.com|byteimg\.com|"
     r"xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com|xhscdn\.com|"
     r"kuaishou\.com|chenzhongtech\.com|gifshow\.com|yximgs\.com|"
-    r"youtube\.com|youtu\.be|googleapis\.com|googlevideo\.com|ytimg\.com|returnyoutubedislikeapi\.com|"
-    r"reddit\.com|redd\.it|redditmedia\.com|redd\.it|photon-reddit\.com|"
-    r"x\.com|twitter\.com|twimg\.com|fxtwitter\.com|vxtwitter\.com|trends24\.in|"
-    r"nitter\.net|nitter\.mizuki\.st|mie\.foundation|poast\.org|privacydev\.net|"
-    r"tiktok\.com|tiktokcdn\.com|tiktokv\.com|tikwm\.com|"
+    r"youtube\.com|youtu\.be|googlevideo\.com|ytimg\.com|"
+    r"reddit\.com|redd\.it|redditmedia\.com|"
+    r"x\.com|twitter\.com|twimg\.com|"
+    r"tiktok\.com|tiktokcdn\.com|tiktokv\.com|"
     r"linkedin\.com|licdn\.com|"
     r"instagram\.com|cdninstagram\.com|"
     r"facebook\.com|fb\.com|fb\.watch|fbcdn\.net|"
-    r"threads\.com|threads\.net|mastodon\.social|"
-    r"busiyi\.world|tophub\.today|qnmlgb\.tech|socialbatchapi\.com"
+    r"threads\.com|threads\.net"
     r")$",
     re.IGNORECASE,
 )
@@ -82,6 +83,23 @@ _SECRET_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _SECRET_BASIC_RE = re.compile(r"(Basic\s+)[A-Za-z0-9+/=]+", re.IGNORECASE)
 
 
+_SENSITIVE_OPTION = re.compile(
+    r"(?i)^--?(?:[a-z0-9]+[-_])*(?:token|key|password|passwd|secret|cookie[s]?|session|"
+    r"authorization|auth|header[s]?|proxy|netrc|credential[s]?)(?:[-_=:\s]|$)"
+)
+_PRIVATE_ARG = re.compile(
+    r"""(?ix)(?:\b(?:x-goog-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|
+    client[_-]?secret|token|secret|key|sig|auth|password|passwd|cookie|sessionid|authorization)
+    ['"]?\s*[:=]|\b[a-z]+://[^\s/]+@|\b(?:sb_live_|sk-[a-z0-9]{12}|AIza[\w-]{30}))"""
+)
+
+
+def sensitive_argument(value: str) -> bool:
+    decoded = urllib.parse.unquote(value)
+    return bool(re.search(r"[\x00-\x1f\x7f]", value) or PRIVATE_TEXT.search(decoded)
+                or _PRIVATE_ARG.search(decoded) or _SENSITIVE_OPTION.match(decoded.strip()))
+
+
 def redact_secrets(text: Any) -> str:
     """Remove query tokens, Bearer/Basic credentials, and URL secrets from error text."""
     s = str(text or "").strip()
@@ -90,6 +108,11 @@ def redact_secrets(text: Any) -> str:
     s = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", s)
     s = _SECRET_BEARER_RE.sub(r"\1[REDACTED]", s)
     s = _SECRET_BASIC_RE.sub(r"\1[REDACTED]", s)
+    # Do not try to split cookie jars, proxy credentials or an echoed argv.
+    decoded = urllib.parse.unquote(s)
+    if (_PRIVATE_ARG.search(decoded) or any(_SENSITIVE_OPTION.match(w.strip("'\"[],"))
+                                             for w in decoded.split() if "-" in w)):
+        return "[REDACTED]"
     return s
 
 
@@ -201,9 +224,9 @@ def validate_public_url(
         try:
             infos = socket.getaddrinfo(host, eff_port, type=socket.SOCK_STREAM)
         except OSError as exc:
-            raise RuntimeError(f"DNS lookup failed for {host}") from exc
+            raise PublicTransportError(f"DNS lookup failed for {host}") from exc
         if not infos:
-            raise RuntimeError(f"DNS returned no addresses for {host}")
+            raise PublicTransportError(f"DNS returned no addresses for {host}")
         for info in infos:
             addr_str = info[4][0].split("%", 1)[0]
             resolved_ip = ipaddress.ip_address(addr_str)
@@ -220,7 +243,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _read_bounded(stream: Any, max_bytes: int = MAX_HTTP_BYTES) -> bytes:
     chunk = stream.read(max_bytes + 1)
     if len(chunk) > max_bytes:
-        raise RuntimeError("Upstream response exceeded size limit.")
+        raise PublicTransportError("Upstream response exceeded size limit.")
     return chunk
 
 
@@ -235,7 +258,7 @@ def _decompress_bounded_gzip(raw: bytes, max_bytes: int) -> bytes:
                 break
             out.extend(buf)
             if len(out) > max_bytes:
-                raise RuntimeError("Decompressed response exceeded size limit.")
+                raise PublicTransportError("Decompressed response exceeded size limit.")
     return bytes(out)
 
 
@@ -243,7 +266,7 @@ def _decompress_bounded_zlib(raw: bytes, wbits: int, max_bytes: int) -> bytes:
     decomp = zlib.decompressobj(wbits)
     out = decomp.decompress(raw, max_bytes + 1)
     if len(out) > max_bytes or decomp.unconsumed_tail:
-        raise RuntimeError("Decompressed response exceeded size limit.")
+        raise PublicTransportError("Decompressed response exceeded size limit.")
     return out
 
 
@@ -265,6 +288,10 @@ def _decompress_body(raw: bytes, headers: Dict[str, str], max_bytes: int = MAX_H
     return raw
 
 
+class PublicTransportError(RuntimeError):
+    """No conclusive public response. Never use this failure to authorise a purchase."""
+
+
 def default_http_transport(
     method: str,
     url: str,
@@ -282,9 +309,13 @@ def default_http_transport(
         "Accept-Encoding": "gzip, deflate",
     }
     cur_headers.update(headers)
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
+    from .source_policy import check_hop
+    previous = None
     for _hop in range(MAX_REDIRECT_HOPS + 1):
+        check_hop(cur_url, previous)
+        previous = cur_url
         safe_url = validate_public_url(cur_url, enforce_allowlist=True, check_dns=True)
         req = urllib.request.Request(safe_url, data=cur_body, headers=cur_headers, method=cur_method)
         try:
@@ -300,13 +331,12 @@ def default_http_transport(
             except Exception:
                 raw = b""
         except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
-            raise RuntimeError(f"Network error contacting {safe_url_for_log(safe_url)}: {redact_secrets(exc)}") from exc
+            raise PublicTransportError(f"Network error contacting {safe_url_for_log(safe_url)} ({type(exc).__name__})") from None
 
         if follow_redirects and status in {301, 302, 303, 307, 308} and resp_headers.get("location"):
             next_url = urllib.parse.urljoin(safe_url, resp_headers["location"])
-            validate_public_url(next_url, enforce_allowlist=True, check_dns=True)
             if _url_origin(safe_url) != _url_origin(next_url):
-                for hdr_key in [k for k in list(cur_headers) if k.lower() in {"authorization", "cookie"}]:
+                for hdr_key in [k for k in list(cur_headers) if k.lower() in {"authorization", "cookie", "x-goog-api-key", "x-api-key", "proxy-authorization"}]:
                     cur_headers.pop(hdr_key, None)
             if status == 303 or (status in {301, 302} and cur_method == "POST"):
                 cur_method = "GET"
@@ -314,44 +344,116 @@ def default_http_transport(
             cur_url = next_url
             continue
 
+        if _SECRET_QUERY_RE.search(safe_url):
+            safe_url = safe_url_for_log(safe_url)
+            if not follow_redirects:
+                resp_headers.pop("location", None)
         return HttpResponse(status=status, url=safe_url, headers=resp_headers, body=raw)
 
-    raise RuntimeError(f"Too many redirects calling {safe_url_for_log(cur_url)}")
+    raise PublicTransportError(f"Too many redirects calling {safe_url_for_log(cur_url)}")
 
 
-def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str, str]:
-    """Run a bounded subprocess with array argv (never shell=True)."""
-    # Public media and browser helpers never need the parent process's provider credentials.
-    allowed = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP",
-               "SSL_CERT_FILE", "SSL_CERT_DIR")
-    if argv and os.path.basename(argv[0]).lower() in {"monid", "monid.exe"}:
-        allowed += ("XDG_CONFIG_HOME", "APPDATA", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
-                    "https_proxy", "http_proxy", "no_proxy")
-    proc = subprocess.run(
-        argv,
-        env={k: os.environ[k] for k in allowed if k in os.environ},
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
+def trusted_tool_path(path: Path, *, directory: bool = False) -> bool:
+    """Check both a launcher (including npm/Homebrew links) and its destination."""
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+        cwd = Path.cwd()
+        if cwd not in {Path(cwd.anchor), Path.home()} and (cwd in resolved.parents or cwd == resolved or cwd in path.parents):
+            return False
+        if not (resolved.is_dir() if directory else resolved.is_file()):
+            return False
+        for entry in {path, *path.parents, resolved, *resolved.parents}:
+            info = entry.stat()
+            # macOS installs app bundles and their helpers as admin (gid 80) writable.
+            app_admin = (sys.platform == "darwin" and info.st_gid == 80
+                         and entry.resolve().is_relative_to("/Applications"))
+            if ((hasattr(os, "geteuid") and info.st_uid not in {0, os.geteuid()})
+                    or info.st_mode & stat.S_IWOTH or (info.st_mode & stat.S_IWGRP and not app_admin)):
+                return False
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _tool_dirs() -> List[str]:
+    # Never search the working tree, empty/relative entries, or temporary PATH overrides.
+    home = Path.home()
+    roots = {Path(p) for p in ("/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin")}
+    roots.update(home / p for p in ("bin", ".local/bin", ".npm-global/bin", ".cargo/bin", ".volta/bin"))
+    return [p for p in os.get_exec_path() if (Path(p) in roots or
+            (p.endswith("/bin") and home / ".nvm/versions/node" in Path(p).parents))
+            and trusted_tool_path(Path(p), directory=True)]
 
 
 def resolve_binary(name: str) -> str:
-    """Resolve an executable in PATH or common user bin dirs (~/.local/bin, ~/.npm-global/bin, /opt/homebrew/bin)."""
-    found = shutil.which(name)
-    if found:
-        return found
-    home = Path.home()
-    for candidate in (
-        home / ".local" / "bin" / name,
-        home / ".npm-global" / "bin" / name,
-        Path("/opt/homebrew/bin") / name,
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+    """Resolve an installed tool or a user-specified absolute executable, never a relative path."""
+    if not name or sensitive_argument(name):
+        return ""
+    if name.startswith("~") and not name.startswith("~/"):
+        return ""
+    binary = Path(name).expanduser()
+    if binary.is_absolute():
+        candidates = [binary]
+    elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name):
+        home = Path.home()
+        candidates = [Path(d) / name for d in _tool_dirs()]
+        candidates.extend(d / name for d in (home / ".local/bin", home / ".npm-global/bin", Path("/opt/homebrew/bin")))
+    else:
+        return ""
+    for candidate in candidates:
+        if trusted_tool_path(candidate) and os.access(candidate, os.X_OK):
             return str(candidate)
     return ""
+
+
+def configured_tool(value: str, name: str, runner: CmdRunner) -> str:
+    """A custom runner owns its own filesystem. Never fall back from a rejected override."""
+    if not value:
+        return resolve_binary(name)
+    if (sensitive_argument(value) or (value != Path(value).name and not Path(value).is_absolute()
+                                      and not value.startswith("~/"))):
+        return ""
+    if Path(value).name not in {name, name + ".exe"}:
+        # Adapter tests and remote runners can supply an opaque tool identifier.
+        return value if runner is not default_cmd_runner and re.fullmatch(r"[\w.-]+", value) else ""
+    if runner is not default_cmd_runner:
+        return value
+    return resolve_binary(value)
+
+
+def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str, str]:
+    """Run array argv with a minimal environment. Never echo commands on failure."""
+    if not argv or not argv[0] or sensitive_argument(argv[0]):
+        raise ValueError("Missing local tool.")
+    binary = resolve_binary(argv[0])
+    if not binary:
+        # Do not retry a rejected explicit path or an unsafe link via PATH.
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", argv[0])
+                or any(os.path.lexists(os.path.join(d, argv[0])) for d in _tool_dirs())):
+            raise ValueError("Untrusted local tool.")
+        binary = argv[0]
+    for index, arg in enumerate(argv[1:], 1):
+        if arg == "--no-cookies" or (Path(binary).name == "ego-flow" and argv[index - 1] == "--expr"):
+            continue
+        if sensitive_argument(arg):
+            raise ValueError("Refusing private command arguments.")
+    allowed = ("HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP")
+    if Path(binary).name in {"monid", "monid.exe"}:
+        allowed += ("XDG_CONFIG_HOME", "APPDATA")
+    env = {k: os.environ[k] for k in allowed if k in os.environ}
+    env["PATH"] = os.pathsep.join(_tool_dirs()) or os.defpath
+    try:
+        proc = subprocess.run(
+            [binary, *argv[1:]], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise subprocess.TimeoutExpired("local tool", timeout) from None
+    except (OSError, UnicodeError):
+        raise OSError("Local tool failed.") from None
+    return proc.returncode, proc.stdout, redact_secrets(proc.stderr) if proc.stderr else ""
 
 
 def has_binary(name: str) -> bool:
@@ -367,13 +469,15 @@ def run_ytdlp_json(
 ) -> Optional[Dict[str, Any]]:
     """Invoke local yt-dlp safely (--ignore-config --no-cookies --dump-single-json)."""
     clean_target = (target or "").strip()
+    if sensitive_argument(clean_target):
+        raise ValueError("Refusing private media arguments.")
     if clean_target.lower().startswith(("http://", "https://")):
         validate_public_url(
             clean_target,
             enforce_allowlist=True,
             check_dns=(cmd_runner is default_cmd_runner),
         )
-    elif clean_target.startswith("-"):
+    elif not re.fullmatch(r"ytsearch[1-9][0-9]?:.+|[A-Za-z0-9_][A-Za-z0-9_-]{10}", clean_target):
         raise ValueError("Invalid yt-dlp target.")
     if cmd_runner is default_cmd_runner:
         yt_bin = resolve_binary("yt-dlp")
@@ -392,6 +496,16 @@ def run_ytdlp_json(
         "15",
     ]
     if extra_args:
+        options = iter(extra_args)
+        for opt in options:
+            if opt in {"--no-playlist", "--simulate", "--no-cache-dir", "--flat-playlist", "--write-comments"}:
+                continue
+            if opt in {"--retries", "--playlist-end"} and re.fullmatch(r"[0-9]+", next(options, "")):
+                continue
+            if opt == "--extractor-args" and re.fullmatch(
+                    r"youtube:comment_sort=(?:top|new);max_comments=\d+(?:,\d+){4}", next(options, "")):
+                continue
+            raise ValueError("Unsupported media option.")
         argv.extend(extra_args)
     argv.extend(["--", clean_target])
     rc, stdout, _stderr = cmd_runner(argv, timeout)

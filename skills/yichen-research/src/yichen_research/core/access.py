@@ -18,25 +18,25 @@ _PUBLIC = {
         "热门视频用 --board popular，排行用 ranking，热词用 hotword。热词编号不代表播放量。",
         "hot bilibili --board popular --limit 3"),
     "weibo": (
-        "微博热搜、社会榜、移动检索、公开主页、照片墙、长文、评论与网页索引。综合榜可回退 NewsNow、TopHub。",
+        "微博热搜、社会榜、移动检索、公开主页、照片墙、长文、评论与网页索引。综合榜可回退 NewsNow。",
         "作者照片墙需要数字 UID。先从照片墙取去重后的编号，最多补读五条并核对作者。photo_posts 只含带图作品，缺失时可能只有索引。"
         "可用 profiles weibo:@个性域名 --no-posts 核对账号。按昵称查用户时先尝试精确匹配，核对名称和 UID，失败后再查索引。exact_user_only 仅覆盖单个账号，verified_profile 表示已核对公开主页。--read-limit 0 关闭昵称回读。"
-        "社会榜用 --board social，主站需要登录时只尝试同名的 TopHub 社会榜。"
+        "社会榜用 --board social，主站需要登录时停止。"
         "要看综合榜请另查 --board all。主页没有公开作品时可用 --no-posts 只取资料。",
         "hot weibo --limit 3"),
     "wechat": (
-        "公众号公开文章、相册、文章索引、qnmlgb 精选和 TopHub 备用榜。",
+        "公众号公开文章、相册、文章索引、qnmlgb 精选。",
         "详情使用 mp.weixin.qq.com/s/ 或带齐标识的 /s? 链接。相册需保留 __biz 和 album_id。公开索引受限时可匹配精选标题，或用 --within collection:相册链接 指定范围。"
         "失效、受限文章或验证码页不能算作正文。本地导出可用 --tier local 和 YICHEN_WECHAT_ARCHIVE。",
         "search --query 'wechat:人工智能' --limit 3 --read-limit 2"),
     "zhihu": (
-        "站内热榜、搜索建议、用户、想法、专栏、知乎日报及网页索引。综合榜可回退 NewsNow、TopHub。",
+        "站内热榜、搜索建议、用户、想法、专栏、知乎日报及网页索引。综合榜可回退 NewsNow。",
         "--board search 查热搜。主站文章有时返回 403。免费评论限知乎日报。"
         "可用 --within collection:zhihu:daily 搜索当前日报条目。搜索建议只计入 leads。"
         "如需检索原文，检查每条 extra.content_scope 和正文，公开建议与索引均不能证明全文可读。",
         "collection zhihu:daily --limit 3"),
     "douyin": (
-        "站内热榜、网页索引、yt-dlp 和公开分享页。综合榜异常时依次尝试抖音轻量总榜、NewsNow、TopHub。",
+        "站内热榜、网页索引、yt-dlp 和公开分享页。综合榜异常时依次尝试抖音轻量总榜、NewsNow。",
         "实时榜支持 all、ent、social、challenge、seeding、city 六种 --board，city 当前固定北京。"
         "轻量总榜要求有效更新时间且不超过 24 小时，时间见 chart_updated_at。专题榜失败不切总榜。"
         "单条用作品 ID 或公开链接。详情可能只有空页面。只有作品 ID 匹配且有内容才保留分享资料。"
@@ -63,7 +63,7 @@ _PUBLIC = {
         "featured_author 不证明正在直播。缺卡片时不推断作者不存在。",
         "collection kuaishou:brilliant --limit 3"),
     "youtube": (
-        "yt-dlp、频道与播放列表 Atom、视频页、字幕、社区、oEmbed、Return YouTube Dislike 辅助统计和网页索引。",
+        "yt-dlp、频道与播放列表 Atom、视频页、字幕、社区、oEmbed和网页索引。",
         "安装可在 PATH 找到的 yt-dlp 可提高搜索和详情覆盖。频道用 @名称或 UC 标识。补读会核对视频 ID，video_description 只表示简介。"
         "部分频道无短视频或直播订阅源。字幕须由平台公开。免费评论依赖可用的 yt-dlp。热榜请单独配置官方通道。",
         "profiles youtube:@3blue1brown --no-posts"),
@@ -73,7 +73,7 @@ _PUBLIC = {
         "查资料要求用户名精确匹配。exact_user_only 表示仅取到同名用户。oEmbed 只给摘要。商业用途需另外核实许可。",
         "collection reddit:r/MachineLearning --limit 2"),
     "x": (
-        "Nitter RSS、FxTwitter、X oEmbed、VxTwitter、Trends24、列表 Syndication 与公开网页索引。",
+        "Nitter RSS、FxTwitter、X oEmbed、Trends24、列表 Syndication 与公开网页索引。",
         "部分镜像会失效或转到不受信任域名。用原始 status 链接核实。列表须用 /i/lists/ 链接。"
         "搜索镜像遇到 429 时，按该镜像返回的等待时间跨进程暂停，未指定时默认 15 分钟。可改用已知帖子链接。"
         "repost_original 的互动量属于原帖，source_post_url 保留转发链接。评论请用原帖网址查询。oEmbed 只给摘要。"
@@ -123,8 +123,7 @@ _SUPPLEMENT = {
         "posts bilibili:BV1GJ411x7h7 --free-source bili-basic"),
     "weibo": ("综合热搜可选 uapi、apizero。搜人可用 wikidata 找候选，再核对主页。"
               "仅命中用户名或昵称不能证明本人身份。", "hot weibo --free-source uapi --limit 3"),
-    "wechat": ("仅将公开的短路径文章链接交给 apizero 提取正文。apizero-archive 会把文章提交给第三方归档，"
-               "只在显式指定时运行。两者均拒绝携带查询参数的链接。", ""),
+    "wechat": ("只在用户同意向 APIZero 分享公开短链接后，使用 --free-source apizero 提取正文。拒绝带参数的链接，不提供第三方转存。", ""),
     "zhihu": ("综合榜可选 uapi、apizero。合集支持 daily/年月日（8 位数字，取该日归档）、"
               "related/问题编号（相关问题）。相关问题和热搜词入口可能返回 403，综合榜不能代替它们。"
               "公开专栏、答案和主页可选择 ego 读取可见文字。可用 profiles zhihu:zhihu --no-posts --browser-read。"
@@ -137,9 +136,9 @@ _SUPPLEMENT = {
                "已装 Swift 开发工具的 macOS 还会用系统 Vision 在内存中识别可见帧的局部文字。"
                "video_frame_text 是多帧重复的取样，可能有错字，未达到门槛时仅保留可核实的参数或标题。不要作为字幕或完整转写引用。"
                "获授权后，在 posts 或 preview 里同时加 --browser-read --include-transcript，可逐条尝试连续播放 3 至 60 秒的中文公开视频。每条都需要播放时间和本机识别时间。原说明仍单独保留。Apple 芯片 Mac 需 ego-flow、ego-browser、ffmpeg，本机 ~/.local/share/yichen-research/local-whisper/ 下需 env/bin/python（装有 mlx-whisper）及 whisper-large-v3-turbo/（含 config.json、weights.safetensors）。可链接到可信的外接盘目录。不会自动下载模型。video_local_asr 是本地机器稿，有听错或漏词的可能。缺配置或受限时不调用云端转写。"
-               "综合榜可选 uapi、xxapi。"
+               "综合榜可选 uapi。"
                "--board music-archive 仅为历史音乐样本，不提供当前排名。",
-               "hot douyin --free-source xxapi --limit 3"),
+               "hot douyin --free-source uapi --limit 3"),
     "xiaohongshu": ("普通搜索可由第三方补读不带参数的笔记链接。公开笔记页也可显式选 ego，按页面路径、编号和正文元素核对。"
                     "出现登录或验证要求时停止。此路径不保证任何笔记均可读取。", ""),
     "wechat_channels": ("公开分享预览和文章中的嵌卡均不能替代已失效的原分享。没有合规、免登录的任意用户全站检索保证。", ""),
@@ -154,10 +153,7 @@ _SUPPLEMENT = {
                "collection reddit:r/python/rules --limit 3"),
     "x": ("备用详情和主页用 fx。fx-zh 只在点名时尝试翻译。media/账号 查媒体合集。检索受限时，若关键词符合账号格式，可在同名账号的媒体帖及已核回的帖子中查找正文关键词。覆盖范围仅限该账号。"
           "--board global-links 只提供全球趋势链接，不能解释成指定地区排名。"
-          "单条免费 X 内容检索可选 --allow-aihot 作为最后备用，或单独指定 --free-source aihot。AIHOT 仅在个人非商业、公益非商业或组织内部使用时免费。"
-          "对外商业服务、客户交付或再分发须先取得书面授权，参见 [AIHOT 使用条款](https://aihot.news/terms)。"
-          "它会收到公开关键词，只从最近 7 天的一页 AI 新闻提取 X 链接。逐条按剩余 --read-limit 核验原帖作者、编号和正文关键词，摘要不计入。"
-          "不能配合 --no-index、导入、浏览器或历史使用。", "collection x:media/NASA --limit 3"),
+          "Nitter RSS 须加 --allow-source nitter。", "collection x:media/NASA --limit 3"),
     "tiktok": ("详情可用 ytdlp。话题搜索可指定 tikwm-topic 核对同名话题，不能推断视频命中量。",
                "search --query 'tiktok:OpenAI' --search-type topic --free-source tikwm-topic"),
     "linkedin": ("动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，"
@@ -167,8 +163,7 @@ _SUPPLEMENT = {
     "facebook": ("视频详情可选 ytdlp。oembed 仅检验嵌卡链接。评论必须能归属所查帖子，"
                  "推荐帖的评论会被剔除。public_comment_count_only 表示有评论总数、公开列表没有正文，用 --explain 查 reported_total。"
                  "public_comments_empty 表示该帖公开页明确显示零条且列表为空，无法断言其他访问环境也没有评论。嵌卡不能证明广告投放。", ""),
-    "threads": ("索引没有可靠命中时，可把符合格式的检索词发给 Hacker News 的 Algolia 搜索，"
-                "只保留回到 Threads 核对过作者、帖号与正文的帖子。用 --no-index 关闭。"
+    "threads": ("仅经用户同意后向 Carryfeed 分享主页链接。"
                 "公开联邦帖子和回复可选 fediverse。主页、时间线或已知帖可用 carryfeed 补读。"
                 "oembed 仅检验嵌卡链接。未开启联邦共享的帖子可能缺失。",
                 "collection threads:@mosseri --free-source carryfeed --limit 3"),
@@ -265,8 +260,8 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
             "账号作品已含账号资料。文字稿随作品请求，现成字幕收作品价和字幕加价，音频转写收作品价、适用的媒体费和每开始一分钟的转写费。先看报价，避免另买相同作品。",
             "本页离线生成，只列配置条件。需要 Python 3.9 或更新版本。公开层默认无需账号或 API 密钥。"
             "使用 --tier free 限定公开来源。搜索词可能发给第三方索引，请勿输入私密内容。",
-            "加 --explain 查看 attempts 中各条路径的结果。anonymous_index 为免密钥直连的 AnySearch，只用于公开检索词。"
-            "用 --no-index 停用 AnySearch、Wikidata 和 Hacker News 的 Algolia 搜索。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。"
+            "用 sources 查辅助来源和发送字段。--tier free --platform-only 只走平台 HTTP。客户交付加 --commercial，另核授权。加 --explain 看尝试和来源贡献。AnySearch 仅在允许 --allow-source anysearch 后接收公开检索词。"
+            "用 --no-index 停用 AnySearch 和 Wikidata。站内接口、公开 RSS 和第三方平台工具仍可能接收关键词。"
             "只想在已知来源里匹配时可用 --within，私密资料请用本地层。",
             "公开搜索或微博、Reddit 合集可加 --plan 离线生成站点检索式。用可靠公开来源填好 input.results 后，将 input 对象交给 --candidates 文件名。"
             "导入不会重复检索。用 --read-limit 0 可关闭搜索的可选补读。仅在明确需要故障时的历史链接时启用 --cache-hours 1 到 168。",
@@ -320,7 +315,7 @@ def render_setup(guide: Dict[str, Any]) -> str:
     if len(rows) > 2:
         lines.extend(notes)
     else:
-        lines.append("公开示例限定免费层。加 `--explain` 查路径和限流，`--no-index` 可关闭 AnySearch、Wikidata 和 Hacker News 的 Algolia 搜索。官方示例仅在已获授权且有额度时运行。")
+        lines.append("公开示例限定免费层。加 `--explain` 查路径和限流，`--no-index` 可关闭 AnySearch 和 Wikidata。官方示例仅在已获授权且有额度时运行。")
     shared_ads = "facebook" in rows and "instagram" in rows
     if shared_ads:
         ads = [next(op for op in rows[p]["official"] if op["operation"] == "ads")

@@ -3,76 +3,17 @@ from __future__ import annotations
 
 from html.parser import HTMLParser
 import re
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlsplit
 
 from ... import __version__
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics
-from .discovery import GLOBAL_PACER, PublicSourceError, public_transport
-from .free_state import retry_after
+from .discovery import GLOBAL_PACER, public_transport
 from .discussion import THREAD_LINK
-from .http_utils import HttpTransport, PRIVATE_TEXT, default_http_transport, extract_meta_tags
-from .public_data import fresh, load, require, response
+from .http_utils import HttpTransport, default_http_transport, extract_meta_tags
+from .public_data import load, require, response
 from .quality import visible_body
 from .recovery import Result
-
-
-def aihot_query(term: str) -> bool:
-    """Finite public terms only. Never forward a handle, contact, URL or opaque parameter."""
-    return bool(isinstance(term, str) and re.fullmatch(r"[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff _-]{1,63}", term)
-                and not re.search(r"\d{7}|[A-Za-z0-9_-]{33}|(?:api[_-]?key|bearer|token|cookie|session|password)\b|"
-                                  r"^(?:sk-|ghp_|github_pat_)", term, re.I)
-                and not PRIVATE_TEXT.search(term))
-
-
-def aihot_references(term: str, transport: HttpTransport) -> Result:
-    """Only candidate URLs leave this reader. AIHOT titles, summaries and scores never become evidence."""
-    from .x_sources import POST
-    require(aihot_query(term), "invalid_target")
-    params = {"mode": "all", "limit": 30, "window": "7d", "by": "published", "q": term}
-    url = "https://aihot.news/api/v1/items?" + urlencode(params)
-    headers = {"Accept": "application/json", "Accept-Encoding": "gzip",
-               "User-Agent": "YichenResearch/" + __version__ + " (public AI research)"}
-    r = transport("GET", url, headers, None, 18.0, False)
-    if r.status in (429, 503, 566, 567):
-        delay = max(3600 if r.status in (566, 567) else 60, retry_after(r.headers) or 0)
-        raise PublicSourceError("public_read_limited", "AIHOT is cooling down.", delay=delay)
-    require(r.status not in (401, 403, 451), "public_access_required")
-    require(r.status == 200 and (not r.url or r.url == url), "public_search_unavailable")
-    data = r.json()
-    require(isinstance(data, dict) and type(data.get("schemaVersion")) is int and data["schemaVersion"] == 1,
-            "public_parse_failed")
-    query, page, items = data.get("query"), data.get("page"), data.get("items")
-    require(isinstance(query, dict) and query.get("q") == term and query.get("category") is None and
-            (query.get("mode"), query.get("window"), query.get("by"), query.get("ordering")) ==
-            ("all", "7d", "published", "publishedAtDesc"), "public_parse_failed")
-    require(isinstance(items, list) and len(items) <= 30 and isinstance(page, dict)
-            and type(page.get("count")) is int and page["count"] == len(items)
-            and type(page.get("hasMore")) is bool, "public_parse_failed")
-    refs, owners, conflicts = {}, {}, set()
-    for candidate in items:
-        if not isinstance(candidate, dict) or not isinstance(candidate.get("links"), dict):
-            continue
-        url = candidate["links"].get("original")
-        match = re.fullmatch(POST, url) if isinstance(url, str) else None
-        if not match:
-            continue
-        name, key = match.groups()
-        if name.lower() in {"i", "home", "intent", "search", "share", "explore", "settings"} or key.startswith("0"):
-            continue
-        if owners.setdefault(key, name.lower()) != name.lower():
-            conflicts.add(key)
-            continue
-        try:
-            fresh(candidate.get("publishedAt"), hours=7 * 24)
-        except PublicSourceError:
-            continue
-        rank = tuple(term.casefold() in value.casefold() if isinstance(value, str) else False
-                     for value in (candidate.get("title"), candidate.get("summary")))
-        if key not in refs or rank > refs[key][0]:
-            refs[key] = (rank, "https://x.com/" + name + "/status/" + key)
-    ordered = sorted((key for key in refs if key not in conflicts), key=lambda k: refs[k][0], reverse=True)
-    return [refs[k][1] for k in ordered], {}, {}
 
 
 class _Card(HTMLParser):

@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 from ...core.interface import NormalizedItem
 from ...core.normalize import clean_text, extract_metrics, normalize_timestamp
+from ...core.provenance import restrictions
 from .catalog import SITE_QUERY_TEMPLATES, detect_platform_from_url, normalize_platform
 from .free_state import FreeState, free_state_path, retry_after
 from .quality import literal_post_text, without_links
@@ -474,7 +475,7 @@ def discover_platform_links(
     disabled: bool = False,
 ) -> Tuple[List[NormalizedItem], Any, Dict[str, Any]]:
     """Filter supplied links locally or query the anonymous public index once."""
-    from .handoff import _clean_url, bare_link_supported
+    from .handoff import _clean_url, bare_candidate, bare_link_supported
 
     plat = normalize_platform(platform)
     if candidates is not None:
@@ -515,6 +516,7 @@ def discover_platform_links(
             raise failure from None
 
     term = query_term(plat, query, search_type)
+    scope_flags = restrictions({"platform": plat}, free=True)
     by_identity: Dict[tuple, NormalizedItem] = {}
     subreddit = re.match(r"^(r/[A-Za-z0-9_]+)(?:\s|$)", query, re.I) if plat == "reddit" else None
     for row in rows:
@@ -524,8 +526,6 @@ def discover_platform_links(
         if not is_deep_platform_content_url(url, plat, search_type):
             continue
         identity = _content_identity(url, plat)
-        if identity in by_identity and by_identity[identity].extra.get("query_match") != "unverified":
-            continue
         path = urllib.parse.urlsplit(url).path
         if plat == "weibo" and search_type == "collection" and not path.startswith(f"/{query}/"):
             continue
@@ -541,14 +541,22 @@ def discover_platform_links(
         )
         if not (item.title or item.text or item.author_name):
             # A URL-only import is a pending read. No titles or text are inferred from its path.
-            if candidates is None or set(row) != {"url"}:
+            if candidates is None or not bare_candidate(row):
                 continue
             if not bare_link_supported(plat, search_type) or _clean_url(url, plat, search_type) != url:
                 continue
             item.extra["_pending_read"] = True
+        # Programmatic callers can supply raw rows without passing through load_candidates.
+        item.extra.update(restrictions(row, free=True))
+        item.extra.update(scope_flags)
         label_query_match(item, term)
-        if identity not in by_identity or item.extra.get("query_match") == "literal":
-            by_identity[identity] = item
+        previous = by_identity.get(identity)
+        if previous is not None:
+            previous.extra.update(restrictions(item.extra))
+            if previous.extra.get("query_match") != "unverified" or item.extra.get("query_match") != "literal":
+                continue
+            item.extra.update(restrictions(previous.extra))
+        by_identity[identity] = item
     record(attempts, role, "ok" if by_identity else "empty_result", len(by_identity))
 
     def rank(item: NormalizedItem) -> tuple:
