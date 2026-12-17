@@ -634,7 +634,7 @@ class TieredSocialProvider(ResearchProvider):
                     errs.append({"target": str(t), "code": code, "message": msg})
             rejected = code in {
                 "unsupported_filter", "action_unavailable", "invalid_quote", "budget_exceeded",
-                "scope_required", "receipt_unavailable", "budget_unknown", "budget_required", "tier_conflict", "missing_api_key", "preflight_failed",
+                "scope_required", "receipt_unavailable", "budget_unknown", "transcript_budget_required", "budget_required", "tier_conflict", "missing_api_key", "preflight_failed",
             }
             return ResearchEnvelope(
                 provider_id=self.sba.provider_id,

@@ -50,7 +50,7 @@ def _candidate(url: str, platform: str) -> str:
 
 def _call(transport, *, params=None, urls=None):
     scope = source_policy.current()
-    if (not scope or scope.explicit != "tinyfish" or scope.strict or scope.no_index
+    if (not scope or scope.explicit != "tinyfish" or not scope.wallet_consent or scope.strict or scope.no_index
             or (urls is not None and "tinyfish-fetch" not in scope.allowed)):
         raise PublicSourceError("source_restricted", "TinyFish requires explicit sharing permission.")
     key = os.environ.get("TINYFISH_API_KEY", "")
@@ -59,6 +59,9 @@ def _call(transport, *, params=None, urls=None):
     headers = {"X-API-Key": key, "Accept": "application/json"}
     try:
         if urls is None:
+            if scope.search_calls:
+                raise PublicSourceError("source_restricted", "A new search requires fresh consent.")
+            scope.search_calls += 1
             response = transport("GET", _SEARCH + "?" + urlencode(params), headers, None, 20, False)
         else:
             headers["Content-Type"] = "application/json"
@@ -66,6 +69,9 @@ def _call(transport, *, params=None, urls=None):
             # send additional URLs when a page fails.
             payload = dict(urls=urls, format="markdown", links=False, image_links=False,
                            ttl=0, per_url_timeout_ms=20000)
+            if scope.search_calls != 1 or scope.fetch_urls or not 1 <= len(urls) <= 10:
+                raise PublicSourceError("source_restricted", "Only one matching batch is allowed.")
+            scope.fetch_urls += len(urls)
             response = transport("POST", _FETCH, headers, json.dumps(payload).encode(), 30, False)
         if response.status in (401, 403):
             raise PublicSourceError("access_denied", "Check your TinyFish key and access.")

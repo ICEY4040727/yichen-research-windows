@@ -148,10 +148,10 @@ _SUPPLEMENT = {
                "collection reddit:r/python/rules --limit 3"),
     "x": ("备用详情和主页用 fx。fx-zh 只在点名时尝试翻译。media/账号 查媒体合集。检索受限时，若关键词符合账号格式，可在同名账号的媒体帖及已核回的帖子中查找正文关键词。覆盖范围仅限该账号。"
           "--board global-links 只提供全球趋势链接，不能解释成指定地区排名。"
-          "Nitter RSS 须加 --allow-source nitter。", "collection x:media/NASA --limit 3"),
+          "X 搜索受限时先用 --plan 离线生成检索式，或提供具体公开原帖。经同意分享后才可加 --allow-source nitter。", "collection x:media/NASA --limit 3"),
     "tiktok": ("详情可用 ytdlp。话题搜索可指定 tikwm-topic 核对同名话题，不能推断视频命中量。",
                "search --query 'tiktok:OpenAI' --search-type topic --free-source tikwm-topic"),
-    "linkedin": ("用 --free-source tinyfish 搜公开动态需授权并自备密钥。动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，"
+    "linkedin": ("TinyFish 搜索动态需自备密钥，单独批准可能产生的钱包费用。动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，"
                  "回读公开 Person 资料时须核对姓名与主页标识，处理同名时请另查本人网站或所属机构。", "search --query 'linkedin:Andrew Ng' --search-type user --free-source wikidata --limit 2"),
     "instagram": ("当关键词也可作用户名时，可在同名公开主页补查正文命中的近期帖子。该样本不代表全站搜索。"
                   "显式选 oembed 可核对嵌卡指向的贴文。仅能验证链接时，不提供正文或互动量。", ""),
@@ -264,8 +264,8 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
             "备用来源在免费层内使用。加 --free-source 来源名 可单独查一条路径。交叉核对时可能访问多个服务。"
             "缺少参数、来源不适用或限流时不会自动换成付费来源。外部服务可能收到公开链接、编号或搜索词。"
             "匿名服务有额度限制，源站拒绝、限额或时效检查未通过时会报告失败。不要提交私密或带授权信息的链接。",
-            "TinyFish 需用户自备 TINYFISH_API_KEY 并明确授权。--tier free search --free-source tinyfish "
-            "仅搜指定社媒平台的作品。另获准读取结果页时加 --allow-source tinyfish-fetch --read-limit 1。"
+            "TinyFish 需自备 TINYFISH_API_KEY。仅限免费时跳过。查询授权和第三方扣费许可分开，单次获准后才用 --tier free search --free-source tinyfish --accept-tinyfish-charges "
+            "仅搜指定社媒平台的作品。第三方钱包实际费用未知，SocialBatchAPI 积分不包含该费用。另获准读取结果页时加 --allow-source tinyfish-fetch --read-limit 1。"
             "仅发送本次检索中核对过的公开链接，第三方页面摘录不能当作已核实的完整正文或文字稿。",
             "搜索摘要只能作为线索。未能读到原文时，说明实际取得的是链接、标题还是摘要。",
             "可选的 yt-dlp 操作跳过下载，不从浏览器导入登录状态。",

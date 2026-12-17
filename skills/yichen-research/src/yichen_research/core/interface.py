@@ -97,6 +97,14 @@ class ProviderCapabilities:
         return dict(asdict(self), products=self.products)
 
 
+TRANSCRIPT_BUDGET_HELP = (
+    "The initial hold can increase. Ask for a per-video total in the budget field "
+    "(post, media and transcription). Requote with --transcript-budget-credits. "
+    "Obtain separate approval for the batch and --max-credits before ordering. "
+    "当前仅为起价。请用户在预算字段填写单条总上限，重新询价后另行确认整单上限。"
+)
+
+
 @dataclass
 class QuoteResult:
     """Zero-cost preflight validation and cost estimate before spending credits."""
@@ -115,6 +123,12 @@ class QuoteResult:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+    def needs_transcript_budget(self) -> bool:
+        terms = self.raw.get("transcript_pricing")
+        return bool(self.action == "post" and self.valid_items and not self.invalid_items
+                    and isinstance(terms, dict) and terms.get("paid_billing_mode") == "metered"
+                    and terms.get("transcript_budget_credits") is None)
 
     def to_public_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -175,6 +189,12 @@ class QuoteResult:
             }
             if pricing.get("speech_to_text_per_minute_credits"):
                 out["transcript_pricing"]["when_no_captions"] = "Speech recognition may be billed per minute instead of the caption add-on."
+            if pricing.get("paid_billing_mode") in ("metered", "capped"):
+                out["transcript_pricing"]["paid_billing_mode"] = pricing["paid_billing_mode"]
+            if self.needs_transcript_budget():
+                out.update(status="needs_transcript_budget", submitted=False,
+                           required_field="transcript_budget_credits",
+                           next_step=TRANSCRIPT_BUDGET_HELP)
         if self.invalid_items:
             from ..providers.social_free.http_utils import redact_secrets, sanitize_public_target
 
@@ -426,6 +446,8 @@ class ResearchEnvelope:
                 b_out.setdefault("charged_credits", None)
                 b_out["settlement"] = "pending"
             out["billing"] = b_out
+        if self.coverage.get("third_party_billing"):
+            out["third_party_billing"] = self.coverage["third_party_billing"]
         if self.coverage.get("product_delivery"):
             out["product_delivery"] = self.coverage["product_delivery"]
         if self.coverage.get("input_delivery"):

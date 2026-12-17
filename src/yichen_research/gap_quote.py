@@ -204,10 +204,19 @@ def quote_gaps(args):
         if "-" in args.inputs:
             raise ValueError("Use comma-separated input numbers.")
         plan += "~" + args.inputs.replace(",", "-")
+    plan = review.bind_quote(plan)
     positions, targets = review.selected(plan)
     # No ambient key, account lookup, .env or endpoint override even when a key exists.
     provider = SocialBatchProvider(api_key="", base_url=DEFAULT_BASE_URL)
     quote = provider.checked_quote(review.action, targets, review.params)
+    if (review.params.get("include_transcript") and "transcript_budget_credits" not in review.params
+            and quote.needs_transcript_budget()):
+        # No confirmation, retry, order or artificial ceiling for an open-ended quote.
+        info = quote.to_public_dict()
+        return dict(status=info["status"], action=review.action, requested_products=review.products,
+                    supplement_inputs=positions, quote=info, submitted=False, charged_credits=0,
+                    required_field=info["required_field"], next_step=info["next_step"],
+                    pricing=PRICING)
     ceiling = provider.quote_ceiling(quote, review.params)
     terms, expected = _terms(review, positions, targets, quote, ceiling, guarded=provider.client.guarded_orders)
     issued = int(time.time())
@@ -281,7 +290,7 @@ def fill_gaps(args, provider):
                             require_scope=not trusted)
 
     match.scope = scope
-    base = plan.split("~")[0]
+    base = plan.split("~")[0].split("!")[0]
     # The key of the order, and what ties this plan to its batch for good. It comes from the confirmation
     # alone, never from local records: the same confirmation sends the same order from any directory.
     replay = ("yr2-gap-" + binding) if guarded else "yr-gap-" + digest([base, positions, action])

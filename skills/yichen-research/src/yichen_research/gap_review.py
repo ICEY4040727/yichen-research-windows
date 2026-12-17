@@ -31,6 +31,7 @@ _RESTRICTED = {"public_login_required", "public_access_required", "public_identi
                "official_quota_unavailable", "private", "share_unavailable"}
 _ELIGIBLE = "符合条件的新账号通过 Google 登录可获免费试用积分，到账以账户为准。"
 PRICING = "https://socialbatchapi.com/zh/pricing"
+_SELECTOR = re.compile(r"g1\.[1-9]\d{0,5}(?:-[1-9]\d{0,5}){0,99}\.[0-9a-f]{32}", re.ASCII)
 
 
 def digest(value):
@@ -246,17 +247,37 @@ class Review:
             blocked = blocked or "check_access_or_scope"
         self.rows.setdefault(key, []).append((reason, code, items, blocked, "cooldown" in evidence, tuple(warnings)))
 
-    def selector(self, positions):
-        scope = digest([self.action, self.keys, self.params, positions])
+    def selector(self, positions, *, without_budget=False):
+        params = dict(self.params)
+        if without_budget:
+            params.pop("transcript_budget_credits", None)
+        scope = digest([self.action, self.keys, params, positions])
         return "g1." + "-".join(map(str, positions)) + "." + scope
+
+    def bind_quote(self, plan):
+        # A new cap may be supplied at quotation time for a previously uncapped
+        # free review. Keep the old public selector for merging, but bind the
+        # new value to every approval and recovery before any receipt lookup.
+        if "!" in plan:
+            raise ValueError("Use the original free review plan.")
+        if "transcript_budget_credits" in self.params:
+            head, sep, subset = plan.partition("~")
+            if _SELECTOR.fullmatch(head):
+                positions = list(map(int, head.split(".")[1].split("-")))
+                if self.selector(positions, without_budget=True) == head:
+                    return head + "!" + digest(self.params) + sep + subset
+        return plan
 
     def selected(self, selector, lookup=False):
         selector, sep, subset = selector.partition("~")
-        if not re.fullmatch(r"g1\.[1-9]\d{0,5}(?:-[1-9]\d{0,5}){0,99}\.[0-9a-f]{32}", selector, re.ASCII):
+        selector, added, binding = selector.partition("!")
+        if added and ("transcript_budget_credits" not in self.params or digest(self.params) != binding):
+            raise ValueError("The approved per-video budget changed. Request a new quote.")
+        if not _SELECTOR.fullmatch(selector):
             raise ValueError("Invalid gap plan. Review the original public inputs again.")
         positions = [int(s) for s in selector.split(".")[1].split("-")]
         if (positions != sorted(set(positions)) or positions[-1] > len(self.keys)
-                or self.selector(positions) != selector):
+                or self.selector(positions, without_budget=bool(added)) != selector):
             raise ValueError("The action, targets, filters or limits changed. Review again.")
         if sep:
             if not re.fullmatch(r"[1-9][0-9]{0,5}(?:-[1-9][0-9]{0,5}){0,99}", subset):

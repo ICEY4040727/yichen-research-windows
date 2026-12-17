@@ -37,11 +37,11 @@ class TinyFishTest(unittest.TestCase):
         for options in (dict(no_index=True), dict(no_primary_index=True), dict(platform_only=True),
                         dict(commercial=True), dict(cache_hours=12), dict(within=["post:" + POST])):
             with self.assertRaises(ValueError):
-                provider.search(["reddit:Moon"], free_source="tinyfish", **options)
+                provider.search(["reddit:Moon"], free_source="tinyfish", accept_tinyfish_charges=True, **options)
         with self.assertRaises(ValueError):
-            provider.fetch("post", [POST], free_source="tinyfish")
+            provider.fetch("post", [POST], free_source="tinyfish", accept_tinyfish_charges=True)
         with patch.dict(os.environ, {}, clear=True):
-            out = provider.search(["reddit:Moon"], free_source="tinyfish")
+            out = provider.search(["reddit:Moon"], free_source="tinyfish", accept_tinyfish_charges=True)
             self.assertEqual(out.errors[0]["code"], "missing_credentials")
         transport.assert_not_called()
 
@@ -50,18 +50,18 @@ class TinyFishTest(unittest.TestCase):
                      ["--allow-source", "anysearch"], ["--search-type", "user"]):
             with self.subTest(opts=opts), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(main(["--tier", "free", "search", "--query", "reddit:Moon",
-                                       "--free-source", "tinyfish", *opts]), 2)
+                                       "--free-source", "tinyfish", "--accept-tinyfish-charges", *opts]), 2)
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(main(["--tier", "free", "search", "--query", "reddit:Moon",
                                    "--allow-source", "tinyfish-fetch"]), 2)
             self.assertEqual(main(["--tier", "sba", "search", "--query", "reddit:Moon",
-                                   "--free-source", "tinyfish"]), 2)
+                                   "--free-source", "tinyfish", "--accept-tinyfish-charges"]), 2)
 
     def test_bound_to_supported_platform_posts(self):
         self.assertEqual(set(tinyfish._DOMAINS), set(ALL_SOCIAL_PLATFORMS))
         for platform in ALL_SOCIAL_PLATFORMS:
             transport = Mock(return_value=reply({"results": []}))
-            SocialFreeProvider(transport).search([platform + ":Moon"], free_source="tinyfish")
+            SocialFreeProvider(transport).search([platform + ":Moon"], free_source="tinyfish", accept_tinyfish_charges=True)
             transport.assert_called_once()
             method, url, headers, body, timeout, redirects = transport.call_args.args
             params = parse_qs(urlsplit(url).query)
@@ -74,7 +74,7 @@ class TinyFishTest(unittest.TestCase):
     def test_no_arbitrary_query_or_external_url(self):
         wire = Mock(side_effect=AssertionError)
         for text in ("site:invalid.test", "https://invalid.test", "password=test", "site%3Aoutside.test"):
-            self.assertFalse(SocialFreeProvider(wire).search(["reddit:" + text], free_source="tinyfish").items)
+            self.assertFalse(SocialFreeProvider(wire).search(["reddit:" + text], free_source="tinyfish", accept_tinyfish_charges=True).items)
         wire.assert_not_called()
         for bad in ("https://other.reddit.com/comments/abc", "https://www.reddit.com/login",
                     "https://www.reddit.com@invalid.test/comments/abc", POST + "?token=private",
@@ -85,7 +85,7 @@ class TinyFishTest(unittest.TestCase):
     def test_search_alone_or_read_limit_zero_cannot_fetch(self):
         for opts in ({}, dict(allow_sources=["tinyfish-fetch"], read_limit=0)):
             transport = Mock(return_value=reply({"results": [hit(POST)]}))
-            out = SocialFreeProvider(transport).search(["reddit:Moon"], free_source="tinyfish", **opts)
+            out = SocialFreeProvider(transport).search(["reddit:Moon"], free_source="tinyfish", accept_tinyfish_charges=True, **opts)
             transport.assert_called_once()
             self.assertEqual(out.items[0].extra["content_scope"], "snippet")
             self.assertEqual(out.status, "partial")
@@ -96,7 +96,7 @@ class TinyFishTest(unittest.TestCase):
         wire = Mock(side_effect=[reply({"results": [hit("https://wrong.test/posts/42"),
                     hit(POST), hit(POST + "?utm_source=test"), hit(POST.replace("ab1234", "cd5678"))]}),
                                 reply({"results": pages, "errors": errors or []})])
-        out = SocialFreeProvider(wire).search(["reddit:Moon"], free_source="tinyfish",
+        out = SocialFreeProvider(wire).search(["reddit:Moon"], free_source="tinyfish", accept_tinyfish_charges=True,
                 allow_sources=["tinyfish-fetch"], read_limit=1, explain=True)
         self.assertEqual(wire.call_count, 2)
         method, url, headers, payload, _, redirect = wire.call_args.args
@@ -145,11 +145,11 @@ class TinyFishTest(unittest.TestCase):
         for code in (301, 302, 307, 401, 402, 429, 500, 200):
             wire = Mock(return_value=reply({"results": [dict(hit(POST), title=TOKEN)], "error": TOKEN}, code))
             provider = SocialFreeProvider(wire)
-            out = provider.search(["reddit:Moon"], free_source="tinyfish")
+            out = provider.search(["reddit:Moon"], free_source="tinyfish", accept_tinyfish_charges=True)
             self.assertFalse(out.items)
             self.assertNotIn(TOKEN, str(out.to_public_dict()))
             if code in (429, 402):
-                provider.search(["reddit:Moon"], free_source="tinyfish")
+                provider.search(["reddit:Moon"], free_source="tinyfish", accept_tinyfish_charges=True)
             wire.assert_called_once()
 
 
@@ -164,7 +164,7 @@ class TinyFishQualityTest(unittest.TestCase):
         wire = Mock(side_effect=[reply({"results": [dict(url=url, title=title, snippet=snippet)]}),
                                  reply({"results": [dict(url=url, text=page)], "errors": []})])
         with patch.dict(os.environ, {"TINYFISH_API_KEY": TOKEN}, clear=True):
-            result = SocialFreeProvider(wire).search([platform + ":" + term], free_source="tinyfish",
+            result = SocialFreeProvider(wire).search([platform + ":" + term], free_source="tinyfish", accept_tinyfish_charges=True,
                          allow_sources=["tinyfish-fetch"], read_limit=1, explain=True)
         self.assertEqual(result.billing["charged_credits"], 0)
         return result, wire
@@ -239,7 +239,7 @@ class TinyFishQualityTest(unittest.TestCase):
                 wire = Mock(return_value=reply({"results": []}))
                 provider = SocialFreeProvider(wire)
                 for mode in ("content", "posts"):
-                    provider.search([platform + ":Moon"], free_source="tinyfish", search_type=mode)
+                    provider.search([platform + ":Moon"], free_source="tinyfish", accept_tinyfish_charges=True, search_type=mode)
                 self.assertEqual(wire.call_count, 2, platform)
                 self.assertEqual(wire.call_args_list[0].args[1], wire.call_args_list[1].args[1])
 

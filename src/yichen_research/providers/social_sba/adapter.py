@@ -11,6 +11,7 @@ import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.interface import (
+    TRANSCRIPT_BUDGET_HELP,
     NormalizedItem,
     ProviderCapabilities,
     QuoteResult,
@@ -309,6 +310,10 @@ class SocialBatchProvider(ResearchProvider):
             maxima = [q.raw[k] for k in ("max_total_credits_paid_tier", "max_total_credits_free_tier")
                       if q.raw.get(k) is not None]
             amount = _audio_budget("post", params).get("transcript_budget_credits")
+            if terms.get("paid_billing_mode") == "metered":
+                if amount is None and q.needs_transcript_budget():
+                    raise SocialBatchError(TRANSCRIPT_BUDGET_HELP, code="transcript_budget_required")
+                raise SocialBatchError("The server did not confirm capped billing.", code="budget_unknown")
             if minutes is None:
                 # Current servers bind a monetary ceiling per item. An absent
                 # legacy minute cap alone never authorizes an unlimited purchase.

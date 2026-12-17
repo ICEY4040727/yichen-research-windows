@@ -6,13 +6,20 @@ from urllib.parse import urlsplit
 from ...core.interface import ResearchEnvelope, utc_now_iso
 from .discovery import PublicSourceError
 
+TINYFISH_CONSENT = (
+    "TinyFish may bill your wallet even with zero SocialBatchAPI credits. "
+    "For free-only work skip TinyFish. Otherwise obtain separate approval for potential wallet charges "
+    "before adding --accept-tinyfish-charges. 仅限免费时请跳过 TinyFish，使用前须另行同意第三方可能扣费。"
+)
+
+
 # host -> (public id, request fields, activation, use boundary)
 SOURCES = {
     "api.anysearch.com": ("anysearch", "site, keyword", "opt_in", "no API resale"),
     "nitter.mie.foundation": ("nitter", "keyword", "opt_in", "review"),
     "api.carryfeed.com": ("carryfeed", "Threads author URL", "opt_in", "review"),
-    "api.search.tinyfish.ai": ("tinyfish", "social site and public search terms", "explicit", "BYOK, review"),
-    "api.fetch.tinyfish.ai": ("tinyfish-fetch", "verified search result URLs", "opt_in", "BYOK, review"),
+    "api.search.tinyfish.ai": ("tinyfish", "social site and public search terms", "explicit", "BYOK, possible wallet charges, separate approval"),
+    "api.fetch.tinyfish.ai": ("tinyfish-fetch", "verified search result URLs", "opt_in", "BYOK, possible wallet charges, separate approval"),
     "uapis.cn": ("uapi", "video, account or chart ID", "fallback", "credit source, no API resale"),
     "arctic-shift.photon-reddit.com": ("arctic", "query, post, account or community", "automatic", "noncommercial"),
     "api.pullpush.io": ("pullpush", "post, account or community", "fallback", "noncommercial"),
@@ -65,7 +72,7 @@ def check_hop(url, previous=None):
     name = entry[0]
     blocked = (active.strict or (name in OPT_IN and name not in active.allowed)
                or (active.no_index and name in {"anysearch", "wikidata", "tinyfish", "tinyfish-fetch"})
-               or (name in {"tinyfish", "tinyfish-fetch"} and active.explicit != "tinyfish")
+               or (name in {"tinyfish", "tinyfish-fetch"} and (active.explicit != "tinyfish" or not active.wallet_consent))
                or (name == "getdaytrends" and active.board != "global-links"))
     if blocked:
         active.blocked.add(name)
@@ -89,6 +96,9 @@ class ReadScope:
         self.commercial = provider.commercial or bool(options.get("commercial"))
         self.strict = self.commercial or provider.platform_only or bool(options.get("platform_only"))
         self.explicit = options.get("free_source") or provider.free_source
+        self.wallet_consent = options.get("accept_tinyfish_charges") is True
+        self.search_calls = 0
+        self.fetch_urls = 0
         self.no_index = provider.no_index or provider.no_primary_index or options.get("no_index") or options.get("no_primary_index")
         self.board = options.get("board")
         self.allowed = set(provider.allow_sources) | set(options.get("allow_sources") or ())
@@ -170,11 +180,25 @@ def scoped(fn):
                     or self.candidates is not None or self.within or options.get("within")
                     or self.cache_hours or options.get("cache_hours")):
                 raise ValueError("TinyFish requires a separate free social search with public indexes enabled.")
+            if scope.explicit == "tinyfish":
+                if not scope.wallet_consent:
+                    raise ValueError(TINYFISH_CONSENT)
+                queries = args[0] if args else options.get("queries")
+                if (not isinstance(queries, (list, tuple)) or len(queries) != 1
+                        or options.get("tier", "free") != "free"):
+                    raise ValueError("Approve one TinyFish search at a time on the explicit public route.")
             if "tinyfish-fetch" in scope.allowed and scope.explicit != "tinyfish":
                 raise ValueError("TinyFetch only reads results of a TinySearch request.")
             if scope.strict and scope.explicit == "ytdlp":
                 raise ValueError("External tools conflict with platform-only or commercial mode.")
             result = fn(self, *args, **options)
+            if scope.search_calls or scope.fetch_urls:
+                result.billing.pop("charged_usd", None)
+                result.coverage["third_party_billing"] = dict(
+                    provider="TinyFish", status="unknown", search_requests=scope.search_calls,
+                    requested_urls=scope.fetch_urls, socialbatch_credits=0)
+                result.coverage.setdefault("warnings", []).append(
+                    "TinyFish wallet cost unknown. Check your TinyFish account. SocialBatchAPI credits used: 0.")
             if self.explain or options.get("explain"):
                 result.coverage["source_contribution"] = True
             return result

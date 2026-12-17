@@ -354,6 +354,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_comm.add_argument("--idempotency-key", default=None)
 
     p_srch = sub.add_parser("search", parents=[shared_opts], help="Cross-platform keyword, creator, company, job, or ad search")
+    p_srch.allow_abbrev = False
+    p_srch.add_argument("--accept-tinyfish-charges", action="store_true",
+                        help="Allow possible charges to your TinyFish wallet for this search only. "
+                             "Never use for free-only work. Separate consent is required for URL reads.")
     p_srch.add_argument("--query", action="append", required=True, help="Format: platform:keyword (or pair with --platform)")
     p_srch.add_argument("--platform", default=None)
     p_srch.add_argument("--search-type", default="content", action=_Once,
@@ -538,6 +542,9 @@ def _run(argv: Optional[List[str]] = None) -> int:
             raise ValueError("Cannot allow AnySearch with --no-index.")
         explain = getattr(args, "explain", False)
         source = getattr(args, "free_source", "")
+        consent = getattr(args, "accept_tinyfish_charges", False)
+        if consent and source != "tinyfish":
+            raise ValueError("--accept-tinyfish-charges requires --free-source tinyfish.")
         if source == "tinyfish" or "tinyfish-fetch" in sharing:
             if (args.command != "search" or source != "tinyfish" or no_index or no_primary_index
                     or set(sharing) - {"tinyfish-fetch"} or getattr(args, "location", "")
@@ -545,6 +552,10 @@ def _run(argv: Optional[List[str]] = None) -> int:
                     or getattr(args, "search_type", "content") not in {"content", "posts"}):
                 raise ValueError("Use --tier free search --free-source tinyfish for social posts. "
                                  "Only --allow-source tinyfish-fetch may be combined with this index.")
+            if not consent:
+                raise ValueError(source_policy.TINYFISH_CONSENT)
+            if len(args.query) != 1 or not 0 <= args.read_limit <= 10:
+                raise ValueError("Approve one TinyFish query at a time, with --read-limit between 0 and 10.")
         if getattr(args, "inputs", None) is not None and not getattr(args, "quote_gaps", None):
             raise ValueError("--inputs requires --quote-gaps.")
         if getattr(args, "recover_batch", None) is not None and not getattr(args, "fill_gaps", None):
@@ -675,7 +686,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
             # Keep evidence gaps and recovery information when shortening a public result.
             source = {key: raw[key] for key in ("status", "batch_id", "next_offset", "warnings", "follow_up",
                                                "supplement_inputs", "review_required", "history_status", "product_delivery",
-                                               "input_delivery", "product_gaps",
+                                               "input_delivery", "product_gaps", "third_party_billing",
                                                "next_cursor", "has_more", "history_pages", "article_count")
                       if key in raw}
             if isinstance(raw.get("billing"), dict):
@@ -898,6 +909,8 @@ def _run(argv: Optional[List[str]] = None) -> int:
             )
             return _deliver(env, args)
         if args.command == "search":
+            if consent:
+                execution["accept_tinyfish_charges"] = True
             env = provider.search(
                 args.query,
                 platform=args.platform,

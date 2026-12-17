@@ -1,5 +1,7 @@
-# Yichen Research 0.15.1
+# Yichen Research 0.16.0
 
+- 文字稿提示 `needs_transcript_budget` 时沿用原清单补填单条预算，重新询价后再确认整单。TinyFish 单次搜索必须另行接受潜在扣费。
+- 发布前用 `python3 -IB scripts/check_public_contract.py` 联网核价，只做匿名询价。复审状态见 [安全说明](SECURITY.md)。
 - TinySearch 统一支持 16 平台 posts，先筛关键词。TinyFetch 校验同一作品的域名及路径，过滤状态、重复文案和无关页面。回归样本在 tests/golden/tinyfish.json。
 - 抖音资料不再提供免费直查。保留匿名 AnySearch。自备密钥的 TinySearch 只查社媒作品，TinyFetch 另须授权，只读本次候选。禁止在商业模式、平台直连或关闭索引时使用。
 - 仅发布社媒 Skill 和内置 CLI。免费层不启动浏览器，不提供本地视频帧识别或语音转写。抖音文字稿走已授权的官方来源或经用户确认的付费补查。

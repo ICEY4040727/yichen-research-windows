@@ -323,6 +323,14 @@ class SocialFreeProvider(ResearchProvider):
 
             finally:
                 source_policy.current().finish(all_items[first_item:], _meta, errors[first_error:], warnings)
+                if plat == "x" and not all_items[first_item:] and search_type in {"content", "posts"}:
+                    for error in errors[first_error:]:
+                        if error.get("code") == "source_restricted":
+                            error["message"] = (
+                                "The current source settings restrict X keyword search. No posts verified. "
+                                "Use --plan for an offline search plan or supply a public X post URL. "
+                                "当前来源设置限制了 X 关键词搜索，未核实到帖子。可用 --plan 离线生成检索式，或提供公开原帖链接。"
+                            )
                 self.record_input(plat, qtext, all_items[first_item:], warnings[first_warning:])
                 if self.gap_review is not None:
                     self.gap_review.observe(plat, qtext, all_items[first_item:], errors[first_error:],

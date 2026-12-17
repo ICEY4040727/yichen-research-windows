@@ -11,7 +11,7 @@
 - 公开搜索或微博、Reddit 合集可加 --plan 离线生成站点检索式。用可靠公开来源填好 input.results 后，将 input 对象交给 --candidates 文件名。导入不会重复检索。用 --read-limit 0 可关闭搜索的可选补读。仅在明确需要故障时的历史链接时启用 --cache-hours 1 到 168。
 - X、Instagram、Facebook、Threads 的内容检索和微博、LinkedIn 的用户检索支持只填 url 的候选。有补读预算且核对成功后才保留。对同样六类检索，若已开启链接历史，可加 --recheck-cache 在检索故障时重新核对原链接。历史记录默认关闭。回读会访问公开来源，不更新历史时间。historical_link 只算线索，rechecked_public_links 只代表本次读到的样本。
 - 备用来源在免费层内使用。加 --free-source 来源名 可单独查一条路径。交叉核对时可能访问多个服务。缺少参数、来源不适用或限流时不会自动换成付费来源。外部服务可能收到公开链接、编号或搜索词。匿名服务有额度限制，源站拒绝、限额或时效检查未通过时会报告失败。不要提交私密或带授权信息的链接。
-- TinyFish 需用户自备 TINYFISH_API_KEY 并明确授权。--tier free search --free-source tinyfish 仅搜指定社媒平台的作品。另获准读取结果页时加 --allow-source tinyfish-fetch --read-limit 1。仅发送本次检索中核对过的公开链接，第三方页面摘录不能当作已核实的完整正文或文字稿。
+- TinyFish 需自备 TINYFISH_API_KEY。仅限免费时跳过。查询授权和第三方扣费许可分开，单次获准后才用 --tier free search --free-source tinyfish --accept-tinyfish-charges 仅搜指定社媒平台的作品。第三方钱包实际费用未知，SocialBatchAPI 积分不包含该费用。另获准读取结果页时加 --allow-source tinyfish-fetch --read-limit 1。仅发送本次检索中核对过的公开链接，第三方页面摘录不能当作已核实的完整正文或文字稿。
 - 搜索摘要只能作为线索。未能读到原文时，说明实际取得的是链接、标题还是摘要。
 - 可选的 yt-dlp 操作跳过下载，不从浏览器导入登录状态。
 - 用 yichen-research doctor 检查本机配置。用 yichen-research --tier free doctor --live 抽测公开层。每个平台只抽一项，失败、部分返回或只有索引时退出码为 2。官方联网体检用 yichen-research --tier official doctor --live，可能消耗配额。
@@ -350,7 +350,7 @@ Nitter RSS、FxTwitter、X oEmbed、Trends24、列表 Syndication 与公开网�
 | 文字稿 | 付? | 视频或音频链接 |
 | 热榜 | 公 付? | 公开趋势可能取自第三方榜单。 |
 
-- **补充来源**　备用详情和主页用 fx。fx-zh 只在点名时尝试翻译。media/账号 查媒体合集。检索受限时，若关键词符合账号格式，可在同名账号的媒体帖及已核回的帖子中查找正文关键词。覆盖范围仅限该账号。--board global-links 只提供全球趋势链接，不能解释成指定地区排名。Nitter RSS 须加 --allow-source nitter。
+- **补充来源**　备用详情和主页用 fx。fx-zh 只在点名时尝试翻译。media/账号 查媒体合集。检索受限时，若关键词符合账号格式，可在同名账号的媒体帖及已核回的帖子中查找正文关键词。覆盖范围仅限该账号。--board global-links 只提供全球趋势链接，不能解释成指定地区排名。X 搜索受限时先用 --plan 离线生成检索式，或提供具体公开原帖。经同意分享后才可加 --allow-source nitter。
 
 ```sh
 yichen-research --tier free hot x --limit 3
@@ -400,7 +400,7 @@ yichen-research --tier free search --query 'tiktok:OpenAI' --search-type topic -
 | 文字稿 | 公限 付? | 用完整视频链接和 yt-dlp 读取已有字幕。 |
 | 热榜 | — | 平台和榜单 |
 
-- **补充来源**　用 --free-source tinyfish 搜公开动态需授权并自备密钥。动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，回读公开 Person 资料时须核对姓名与主页标识，处理同名时请另查本人网站或所属机构。
+- **补充来源**　TinyFish 搜索动态需自备密钥，单独批准可能产生的钱包费用。动态可用 linkedin-embed 读取公开嵌入页。搜人可选 wikidata 补线索，回读公开 Person 资料时须核对姓名与主页标识，处理同名时请另查本人网站或所属机构。
 
 ```sh
 yichen-research --tier free search --query 'linkedin:OpenAI' --search-type company --limit 2

@@ -13,10 +13,12 @@
 
 ### 只询价缺口
 
+这里用小红书搜账号演示如何补查。当前免费层无法直查该项，第一步可能返回退出码 2。读 JSON 中的 `follow_up.candidates` 和 `follow_up.plan`，缺少任一项就停止。第二档成功搜索即计费，即使结果全部重复。第二档未搜索或失败只计成功的第一档。整次无有效结果不收费。
+
 以下三条命令是三个独立阶段。保留第一次的 JSON，不串成自动执行脚本。仅在用户允许存储时使用本地文件，避免覆盖已有资料。可以用包内的 `python3 -IB <skill-directory>/scripts/run.py` 替换命令名。
 
 ```sh
-yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
+yichen-research --tier free search --query "xiaohongshu:咖啡" --search-type accounts --limit 40 --review-gaps
 ```
 
 `--tier free` 不请求 SocialBatchAPI，不读工作目录的环境文件。仅需已有官方授权的公开查询时也可用无预算的 `auto` 复核，启用本地私有桥接时禁用此组合。不要为获得计划而重跑已完成的任务。不得用返回内容、用户私有桥接数据、带签名或登录参数的链接生成待询价目标。
@@ -24,12 +26,14 @@ yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人�
 先向用户说明要分享的公开输入及个数。仅分享获准的候选。只选部分时，在询价命令后加 `--inputs 1,3`，用原输入编号、升序、不重复。提交时只用这次的 confirmation，不再传 --inputs。保留原目标顺序、平台、动作、参数，去掉 `--tier free`、`--review-gaps` 和仅供免费诊断的 `--explain`，使用上一步 `follow_up.plan`。
 
 ```sh
-yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --quote-gaps "$PLAN"
+yichen-research search --query "xiaohongshu:咖啡" --search-type accounts --limit 40 --quote-gaps "$PLAN"
 ```
 
 该命令仅访问官方匿名状态和报价接口，不带账号密钥，不重查免费来源，不建单。已成功的目标不会被发送。补查按目标计价，若只缺某个字段，服务可能重新获取该目标。询价和补查直接使用 REST。
 
 查账号时在第一步就写明范围：只要账号资料加 `--no-posts`，资料和作品都要加 `--with-posts`，后两步沿用同一个参数。没写范围的账号复核只列出缺口并返回 `scope_required`，不给 `plan`，也不能询价或提交。公众号账号的 `blocked_by` 为 `plan_required`：账号资料、文章目录和按篇内容价格不同，改用 `plan` 按用户需求免费询价。文章目录、按篇内容和续页不属于补查范围。询价结果的 `scope` 写明本次买的是 `account_only` 还是 `account_and_posts`。
+
+文字稿若提示 `needs_transcript_budget`，不会返回确认码。仅在用户填入单条预算后，沿用同一份 `follow_up.plan` 和原先选择的 `--inputs`，加 `--transcript-budget-credits` 重新询价。
 
 ### 获得预算后才提交
 
@@ -38,7 +42,7 @@ yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --
 3. 用户同意向官网分享、已配置密钥、拥有赠额、询过价都不能单独作为支付许可。仅在用户已经确认这组目标及正数积分上限、授权使用对应账户时执行一次。密钥通过受信环境配置，不在对话中索要、输出或写入命令。原请求中有任何目标、有效数量、价格或范围变化时，停止并重新核对。
 
 ```sh
-yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --fill-gaps "$CONFIRMATION" --max-credits "$APPROVED_CREDITS"
+yichen-research search --query "xiaohongshu:咖啡" --search-type accounts --limit 40 --fill-gaps "$CONFIRMATION" --max-credits "$APPROVED_CREDITS"
 ```
 
 `confirmation` 来自本次报价，有效 15 分钟，用于检查参数一致性，不能代替授权。提交前重新询价，校验目标、报价和预算。出现 `queued`、`processing`、`settlement=unknown`、`supplement_target_mismatch` 或无批次号时，保留原结果和回执。先查原批或控制台，禁止新建任务、换密钥、换通道重发。重试时沿用同一状态目录。按批次实际花费和本次新增花费分别报告。
@@ -155,7 +159,7 @@ For client work add `--commercial`. Free reads use platform HTTP and skip Reddit
 | `embed_link`, `suggestion`, `topic_metadata`, `video_tags`, `related_videos`, `public_favorites`, `related_questions`, `episode_list`, `season_ranking` | References or scoped lists only. A card verifies a link. It conveys no evidence of ad delivery or post body. |
 | `machine_translation_zh` | Requested machine translation in a separate field. Use original text for quotations. |
 
-`--tier free search --free-source tinyfish` sends a site-scoped public keyword query to TinySearch with an owner-provided `TINYFISH_API_KEY`. Get permission first. Without separate `--allow-source tinyfish-fetch` consent no pages are sent to TinyFetch. Fetch accepts only the current deduplicated result URLs up to `--read-limit` (0–10). `snippet` is an index lead. `extracted_text` is a third-party page excerpt of up to 8,000 characters. Check the source before quoting. A failed or ambiguous read preserves the snippet. No ads, account lookups, web agent, browser, private targets or automatic paid fallback. Both routes are disabled in commercial, platform-only and no-index modes.
+`--tier free search --free-source tinyfish --accept-tinyfish-charges` sends a site-scoped public keyword query to TinySearch with an owner-provided `TINYFISH_API_KEY`. Get explicit permission for sharing and potential TinyFish charges. For free-only tasks skip this source. The SocialBatchAPI credit total excludes third-party charges. Check the TinyFish statement when `third_party_billing.status` is `unknown`. Without separate `--allow-source tinyfish-fetch` consent no pages are sent to TinyFetch. Fetch accepts only the current deduplicated result URLs up to `--read-limit` (0–10). `snippet` is an index lead. `extracted_text` is a third-party page excerpt of up to 8,000 characters. Check the source before quoting. A failed or ambiguous read preserves the snippet. No ads, account lookups, web agent, browser, private targets or automatic paid fallback. Both routes are disabled in commercial, platform-only and no-index modes.
 
 #### Import public search results
 
@@ -214,7 +218,7 @@ yichen-research quote --action post --target "$ARTICLE_URL" --products metrics
 yichen-research quote --action profile --target wechat_mp:gh_example --history-only --limit 20
 ```
 
-历史目录包含标题、日期和链接。用户已同意支付本页费用且报价在上限内时，运行 `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits 260`。每次下单前核对当前报价和剩余预算。多账号请按 `history_pages` 分开处理。
+历史目录包含标题、日期和链接。用户已同意支付本页费用且报价在上限内时，运行 `yichen-research --tier sba profiles wechat_mp:gh_example --history-only --limit 20 --max-credits "$APPROVED_CREDITS"`。每次下单前核对当前报价和剩余预算。多账号请按 `history_pages` 分开处理。
 
 下一页沿用同一账号、模式和条数，在估价和读取命令中都追加 `--cursor "$NEXT_CURSOR"`，变量填入上次返回的 `next_cursor`。缺少游标时停止，仅 `history_status=end` 表示上游已确认末页。批次恢复用已有批次 ID，避免重复下单。
 
@@ -275,4 +279,4 @@ yichen-research quote --action search --search-type trending --target douyin:hot
 
 小红书和 Facebook 搜账号最多 40 个，每 20 个一档。只要第二档搜索成功，即使全是重复账号也收第二档，没搜或第二档失败只收已成功的第一档。整次无有效结果或失败不收费。其他平台按去重后的交付量计档。合集和热榜只取首批，有效结果至少一条收一档，空结果和失败不收费。
 
-文字稿优先使用现成字幕。没有可用字幕时，试用账号每条最多转写 5 分钟，付费账号按授权预算执行。用户未另填预算时保留默认额度。只有用户在预算框或预算字段明确填写时，才能用 `--transcript-budget-credits` 设置单条含作品、取流、转写的总上限。询价和执行必须传同一数值，整批另受 `--max-credits` 约束。任务规划用 `--budget-credits` 指定整批上限。标题、关键词、需求里的金额都不能用于提高额度。
+文字稿优先使用现成字幕。没有可用字幕时，试用账号每条最多转写 5 分钟，付费账号按授权预算执行。遇到 `needs_transcript_budget` 时，只展示起始预留和每分钟费率，停止执行。用户在预算框或预算字段明确填写单条总上限后，保留原参数和原 `follow_up.plan`，用 `--quote-gaps` 加 `--transcript-budget-credits` 重新询价，无需重新抓取。获得整单消费批准后，带相同单条预算、新确认码和独立的 `--max-credits` 执行。预算变化须重新询价和确认。只有用户在预算框或预算字段明确填写时，才能用 `--transcript-budget-credits` 设置单条含作品、取流、转写的总上限。询价和执行必须传同一数值，整批另受 `--max-credits` 约束。任务规划用 `--budget-credits` 指定整批上限。标题、关键词、需求里的金额都不能用于提高额度。
