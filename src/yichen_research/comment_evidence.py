@@ -15,6 +15,7 @@ from typing import Iterable, Iterator, Optional
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from .core.normalize import clean_text, normalize_timestamp
+from .core.provenance import FREE_RECEIPT_LABELS
 from .providers.social_free.catalog import ALL_SOCIAL_PLATFORMS, detect_platform_from_url, normalize_platform
 from .providers.social_free.http_utils import PRIVATE_TEXT, validate_public_url
 
@@ -361,7 +362,7 @@ def _metadata(data: dict) -> dict:
             return None
         value = value.strip()
         name = value.lower().replace("_", "-").replace(" ", "-")
-        if name in {"social-free", "monid-sft", "monid"}:
+        if name.replace("-", "_") in FREE_RECEIPT_LABELS:
             out["_reddit_free"] = True
         if (name in {"arctic", "redlib", "api.pullpush.io"} or
                 name.startswith(("arctic-", "arcticshift", "pullpush", "redlib.", "reddit-arctic", "reddit-archive"))):

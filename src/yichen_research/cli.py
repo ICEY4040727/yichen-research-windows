@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import os
 import sqlite3
 import sys
@@ -125,7 +124,7 @@ def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
             envelope.coverage.update(incremental_stream=args.stream, incremental_skipped_seen=skipped,
                                      incremental_new_items=len(items))
         _report_products(envelope, args, original=original)
-        if getattr(args, "_gap_review", None) is not None and not envelope.billing.get("monid_alert"):
+        if getattr(args, "_gap_review", None) is not None:
             args._gap_review.finish(envelope)
         _emit(envelope, as_markdown=args.format == "markdown", full_markdown=bool(args.state_file or envelope.coverage.get("history_pages")))
         sys.stdout.flush()
@@ -147,22 +146,6 @@ def _deliver(envelope: ResearchEnvelope, args: argparse.Namespace) -> int:
         write(envelope.items, 0)
     _acknowledge_output()
     return 0 if envelope.status != "failed" else 2
-
-
-def _saved_profile(item: NormalizedItem) -> bool:
-    key = item.item_id
-    if not (item.provider_id == "saved_public" and item.extra.get("public_source") == "ego"
-            and item.item_type == "profile" and isinstance(key, str)
-            and isinstance(item.title, str) and item.title and item.author_name == item.title
-            and all(k in {"followers", "following", "likes"} and type(v) is int and v >= 0
-                    for k, v in item.metrics.items())):
-        return False
-    if item.platform == "zhihu":
-        return bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", key) and item.author_handle == key
-                    and item.canonical_url == "https://www.zhihu.com/people/"+key)
-    return bool(item.platform == "douyin" and re.fullmatch(r"MS4[\w-]{16,196}", key, re.ASCII)
-                and item.author_id in (None, key) and item.canonical_url == "https://www.douyin.com/user/"+key
-                and "followers" in item.metrics and "following" in item.metrics)
 
 
 def _item_from_dict(raw: Dict[str, Any]) -> NormalizedItem:
@@ -191,20 +174,17 @@ def _item_from_dict(raw: Dict[str, Any]) -> NormalizedItem:
     item.extra.update(restrictions(raw, free=public))
     proof = item.public_evidence()
     scope = item.extra.get("content_scope")
-    if ((scope == "visible_profile" and not _saved_profile(item))
+    if (scope == "visible_profile"
             or (scope == "post_author" and "corroborating_posts" not in proof)):
         item.metrics, item.approx_metrics = {}, {}
         item.extra["content_scope"] = "unverified"
-    if (scope == "video_local_asr" or item.extra.get("transcript_source") == "local_whisper"):
-        if "speech" not in proof:
-            item.text, item.transcript = None, None
-            item.extra.pop("transcript_source", None)
-            item.extra["content_scope"] = "video_metadata" if proof.get("frame_loaded") else "unverified"
-    if item.platform == "douyin" and scope in ("video_metadata", "video_frame_text"):
+    # Historical browser results cannot establish a fresh profile, video or transcript.
+    if (scope == "video_local_asr" or item.extra.get("transcript_source") == "local_whisper"
+            or (item.platform == "douyin" and scope in ("video_metadata", "video_frame_text"))):
         item.text, item.transcript = None, None
-    if scope == "video_frame_text" and "frame_text" not in proof:
-        item.extra["content_scope"] = "video_metadata" if proof.get("frame_loaded") else "unverified"
-    if ((scope == "video_metadata" and not proof.get("frame_loaded"))
+        item.extra.pop("transcript_source", None)
+        item.extra["content_scope"] = "unverified"
+    if (scope in {"video_metadata", "video_frame_text"}
             or (item.platform == "linkedin" and scope == "verified_profile" and not proof.get("profile_identity"))
             or (item.platform == "douyin" and scope == "extracted_text" and not proof.get("work_type"))):
         item.extra["content_scope"] = "unverified"
@@ -270,10 +250,6 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Free tier only. Disable all built-in public indexes")
         group.add_argument("--no-primary-index", action="store_true", default=argparse.SUPPRESS,
                            help=argparse.SUPPRESS)
-        group.add_argument("--browser-read", action="store_true", default=argparse.SUPPRESS,
-                           help="Opt into ego-flow for visible text on supported public posts and Zhihu or Douyin profiles in the free tier")
-        group.add_argument("--allow-monid", action="store_true", default=argparse.SUPPRESS,
-                           help="Allow Monid SFT to supplement short free searches on Reddit, YouTube or TikTok")
         group.add_argument("--free-source", choices=SOURCES, default=argparse.SUPPRESS,
                            help="Free tier only. Run one supplemental source without automatic failover")
         group.add_argument("--explain", action="store_true", default=argparse.SUPPRESS,
@@ -486,7 +462,7 @@ def _run(argv: Optional[List[str]] = None) -> int:
         if args.commercial and (args.tier == "local" or (args.tier == "auto" and getattr(args, "max_credits", None))):
             raise ValueError("Choose an explicit authorised tier for commercial work. No automatic purchases.")
         if (platform_only or args.commercial) and (sharing or any(getattr(args, flag, None) for flag in
-                ("browser_read", "allow_monid", "free_source", "cache_hours", "candidates", "within"))):
+                ("free_source", "cache_hours", "candidates", "within"))):
             raise ValueError("Do not combine platform-only or commercial reads with external helpers or cached links.")
         if args.command == "quote" and args.intent is None:
             from . import task_plan
@@ -562,8 +538,6 @@ def _run(argv: Optional[List[str]] = None) -> int:
             raise ValueError("Cannot allow AnySearch with --no-index.")
         explain = getattr(args, "explain", False)
         source = getattr(args, "free_source", "")
-        browser_read = getattr(args, "browser_read", False)
-        allow_monid = getattr(args, "allow_monid", False)
         if getattr(args, "inputs", None) is not None and not getattr(args, "quote_gaps", None):
             raise ValueError("--inputs requires --quote-gaps.")
         if getattr(args, "recover_batch", None) is not None and not getattr(args, "fill_gaps", None):
@@ -572,21 +546,6 @@ def _run(argv: Optional[List[str]] = None) -> int:
                 args.review_gaps or args.quote_gaps or args.recover_batch is not None
                 or not args.max_credits or (not args.fill_gaps and args.tier != "sba")):
             raise ValueError("Retry requires the original budget and either --tier sba or --fill-gaps.")
-        if getattr(args, "quote_gaps", None) or getattr(args, "fill_gaps", None):
-            allow_monid = args.allow_monid = False
-            if source == "monid":
-                source = args.free_source = ""
-        if allow_monid or source == "monid":
-            if (args.tier != "free" or args.command not in {"search", "posts", "profiles", "comments", "collection"}
-                    or allow_monid and (source or args.command != "search") or no_index
-                    or browser_read or supplied is not None or within or cache_hours or has_cursor or offline_plan
-                    or getattr(args, "sort", "relevance") != ("popular" if args.command == "comments" else "relevance")
-                    or getattr(args, "search_type", "content") != "content"
-                    or getattr(args, "include_media", False) or getattr(args, "include_replies", False)):
-                raise ValueError("Use Monid only for public free reads with default filters and no history or imports.")
-        if browser_read and (source or args.tier != "free" or args.command not in {"posts", "profiles", "preview", "search"}
-                             or offline_plan or within or has_cursor or cache_hours):
-            raise ValueError("Use --browser-read with --tier free posts, profiles, preview or search without history or cursors.")
         if source and (args.tier != "free" or args.command not in {
                 "search", "collection", "posts", "profiles", "comments", "preview", "hot"}
                 or offline_plan or supplied is not None or within or cache_hours or has_cursor):
@@ -744,15 +703,13 @@ def _run(argv: Optional[List[str]] = None) -> int:
             args._gap_review = Review(args)
             reg.get("social_free").gap_review = args._gap_review
 
-        if args.tier == "free" and (allow_monid or browser_read or source or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
+        if args.tier == "free" and (source or explain or no_index or no_primary_index or cache_hours or supplied is not None or within):
             free = reg.get("social_free")
             free.within = within or []
             free.no_index = bool(no_index or within)
             free.no_primary_index = no_primary_index
             free.explain = explain
             free.free_source = source
-            free.allow_monid = allow_monid
-            free.browser_read = browser_read
             free.cache_hours = cache_hours
             free.recheck_cache = recheck
             if supplied is not None:

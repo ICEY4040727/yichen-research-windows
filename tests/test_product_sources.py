@@ -61,8 +61,8 @@ class ProductSourceTests(unittest.TestCase):
     def test_transcript_requires_a_text_source(self):
         self.assertEqual(supported("post"), set(ALL_SOCIAL_PLATFORMS))
         self.assertEqual(supported("transcript"), {
-            "bilibili", "weibo", "douyin", "xiaohongshu", "youtube", "tiktok", "linkedin", "facebook", "threads"
+            "bilibili", "weibo", "xiaohongshu", "youtube", "tiktok", "linkedin", "facebook", "threads"
         })
         self.assertEqual(supported("transcript", "official"), {"douyin"})
         self.assertEqual(supported("transcript", "local"), {"wechat_channels"})
-        self.assertIn("Whisper", source_info("douyin", "transcript")["note"])
+        self.assertEqual(source_info("douyin", "transcript")["free"], "unsupported")

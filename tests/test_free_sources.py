@@ -2,7 +2,6 @@
 from datetime import datetime, timedelta, timezone
 import io
 import json
-import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
@@ -12,7 +11,7 @@ from yichen_research.cli import main
 from yichen_research.core.access import setup_guide
 from yichen_research.providers.social_free import (
     bili_lists, chart_sources, china_sources, discussion, platforms_cn,
-    references, video_sources, visible, x_sources,
+    references, video_sources, x_sources,
 )
 from yichen_research.providers.social_free.adapter import SocialFreeProvider
 from yichen_research.providers.social_free.discovery import PublicSourceError
@@ -56,10 +55,6 @@ class ReadGuards(unittest.TestCase):
             self.rejects(code, platforms_cn.bilibili_comments, bv, transport=calls)
             self.assertEqual(calls.call_count, 1)
 
-    def test_browser_subprocess_timeout_is_safe(self):
-        self.rejects("browser_unavailable", visible.read, "zhihu", "https://zhuanlan.zhihu.com/p/123456",
-                     Mock(side_effect=subprocess.TimeoutExpired(["sensitive command"], 90)))
-
     def test_wikidata_recovery_after_exhaustion_respects_scope(self):
         for disabled in (False, True):
             transport = wire({"search": [{"label": "Ada Lovelace", "id": "Q1"}]},
@@ -75,14 +70,12 @@ class ReadGuards(unittest.TestCase):
                 self.assertEqual(env.items[0].extra["query_match"], "unverified")
                 self.assertEqual(env.items[0].extra["public_source"], "wikidata")
 
-    def test_force_source_and_browser_reject_other_tiers_and_modes_before_network(self):
+    def test_force_source_rejects_other_tiers_and_modes_before_network(self):
         for argv in (
             ["posts", "x:20", "--free-source", "fx"],
             ["--tier", "sba", "posts", "x:20", "--free-source", "fx"],
-            ["--tier", "official", "posts", "x:20", "--browser-read"],
             ["--tier", "free", "--provider", "social_sba", "posts", "x:20", "--free-source", "fx"],
             ["--tier", "free", "search", "--query", "x:demo", "--plan", "--free-source", "fx"],
-            ["--tier", "free", "posts", "x:20", "--free-source", "fx", "--browser-read"],
         ):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(main(argv), 2)
@@ -99,9 +92,7 @@ class ReadGuards(unittest.TestCase):
             ("post", "https://www.douyin.com/video/12345", "douyin-player"),
             ("post", "https://www.tiktok.com/@name/video/123456789?sec=1", "ytdlp"),
             ("profile", "douyin:username", "apizero"), ("profile", "bilibili:123", "fx"),
-            ("post", "https://www.rednote.com/zh/discovery/item/012345678901234567890123?xsec_token=x", "ego"),
             ("comments", "https://www.youtube.com/watch?v=abcdefghijk&v=12345678901", "ytdlp"),
-            ("hot", "bilibili", "ego"),
         ]:
             with self.subTest(target=target):
                 env = provider.fetch(command, [target], free_source=source)
@@ -215,22 +206,6 @@ class ReadGuards(unittest.TestCase):
                           ("facebook", "https://www.facebook.com/demo/videos/123456789")):
             self.assertEqual(video_sources.video_metadata(site, url, runner)[0][0].extra["content_scope"], "title")
             self.rejects("public_identity_mismatch", video_sources.video_metadata, site, url + "0", runner)
-
-    def test_browser_is_opt_in_and_requires_visible_content_and_closed_space(self):
-        url = "https://zhuanlan.zhihu.com/p/123456"
-        sample = {"path": "/p/123456", "origin": "https://zhuanlan.zhihu.com", "id": "123456",
-                  "blocked": False, "body": "A clearly visible text body."}
-        def run(closed=True, **updates):
-            return visible.read("zhihu", url, lambda *_: (0, json.dumps(
-                {"ok": True, "space_closed": closed, "data": dict(sample, **updates)}), ""))
-        self.assertEqual(run()[0][0].text, sample["body"])
-        self.rejects("browser_unavailable", run, closed=False)
-        self.rejects("browser_gate", run, blocked=True)
-        self.rejects("public_identity_mismatch", run, path="/p/567890")
-        self.rejects("empty_result", run, body="short")
-        self.assertFalse(routes("zhihu", "post", url, {}, Mock(), Mock(), ""))
-        self.assertFalse(visible.supported("zhihu", url + "?auth=value"))
-        self.assertFalse(visible.supported("xiaohongshu", url))
 
     def test_dedicated_charts_validate_type_timestamp_domain_and_deduplicate(self):
         good = {"title": "A", "url": "https://www.zhihu.com/question/123", "index": 2}
@@ -485,36 +460,6 @@ class ReadGuards(unittest.TestCase):
         self.rejects("public_access_required", fetch, attr=55)
         self.rejects("public_access_required", fetch, attr=None)
         self.rejects("public_identity_mismatch", fetch, id=235)
-
-    def test_zhihu_profile_visible_recovery_is_optional_bound_and_limited(self):
-        obj = {"id": "demo", "title": "Demo", "body": "Bio",
-               "page_kind": "profile", "title_matches": True, "blocked": False,
-               "origin": "https://www.zhihu.com", "path": "/people/demo"}
-        def provider(**updates):
-            runner = Mock(return_value=(0, json.dumps(
-                {"ok": True, "space_closed": True, "data": dict(obj, **updates)}), ""))
-            transport = wire(response("", 403))
-            return SocialFreeProvider(transport, runner), transport, runner
-        p, _, runner = provider()
-        env = p.fetch("profile", ["zhihu:demo"])
-        self.assertEqual(env.errors[0]["code"], "public_access_required")
-        runner.assert_not_called()
-        p, _, runner = provider()
-        result = p.fetch("profile", ["zhihu:demo"], browser_read=True, include_posts=False, explain=True)
-        self.assertEqual(result.status, "partial")
-        self.assertEqual(result.items[0].extra["content_scope"], "visible_profile")
-        self.assertEqual(result.items[0].author_handle, "demo")
-        self.assertIsNone(result.items[0].metrics.get("followers"))
-        self.assertEqual(result.coverage["attempts"][-1]["route"], "ego")
-        for updates in ({"title_matches": False}, {"id": "other"}, {"blocked": True}, {"path": "/people/else"},
-                        {"page_kind": "question"}):
-            p, _, _ = provider(**updates)
-            self.assertFalse(p.fetch("profile", ["zhihu:demo"], free_source="ego").items)
-        for target in ("zhihu:demo?key=aa", "zhihu:../other", "zhihu:member.name"):
-            p, transport, runner = provider()
-            self.assertFalse(p.fetch("profile", [target], free_source="ego").items)
-            runner.assert_not_called()
-            transport.assert_not_called()
 
     def test_zhihu_does_not_attribute_another_author_or_missing_totals(self):
         member = {"name": "Demo", "url_token": "other", "answer_count": 5}

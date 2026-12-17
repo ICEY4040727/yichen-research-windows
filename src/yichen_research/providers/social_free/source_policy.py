@@ -3,7 +3,7 @@ from contextvars import ContextVar
 from functools import wraps
 from urllib.parse import urlsplit
 
-from ...core.interface import utc_now_iso
+from ...core.interface import ResearchEnvelope, utc_now_iso
 from .discovery import PublicSourceError
 
 # host -> (public id, request fields, activation, use boundary)
@@ -32,7 +32,7 @@ _CURRENT = ContextVar("research_source_policy", default=None)
 def catalog():
     rows = [dict(host=h, source=n, sends=f, activation=a, use=u)
             for h, (n, f, a, u) in SOURCES.items()]
-    return dict(auxiliary_http=rows, optional_cli=["monid", "yt-dlp", "ego-flow", "ego-browser"],
+    return dict(auxiliary_http=rows, optional_cli=["yt-dlp"],
                 note="Free tier only. Endpoints inside external programs depend on their own configuration. "
                      "Use --tier free --platform-only for platform HTTP without these helpers. "
                      "Commercial permissions for the platform and content must be checked separately.")
@@ -125,7 +125,7 @@ class ReadScope:
             source = None
             for token, label in (("arctic", "arctic"), ("reddit_feed", "redlib"),
                                  ("pullpush", "pullpush"), ("redlib", "redlib"), ("carryfeed", "carryfeed"),
-                                 ("apizero", "apizero"), ("uapi", "uapi"), ("monid", "monid"),
+                                 ("apizero", "apizero"), ("uapi", "uapi"),
                                  ("fxtwitter", "fx"), ("nitter", "nitter"), ("tikwm", "tikwm"),
                                  ("federated", "fediverse"), ("ytdlp", "ytdlp"), ("curated_articles", "wechat-curated"),
                                  ("newsnow", "newsnow"), ("trends24", "trends24")):
@@ -155,8 +155,17 @@ def scoped(fn):
             scope.no_index = scope.no_index or parent.no_index
         token = _CURRENT.set(scope)
         try:
-            if scope.strict and (self.browser_read or self.allow_monid or scope.explicit in {"monid", "ytdlp", "ego"}
-                                 or options.get("browser_read")):
+            # Retired opt-ins must never silently become an automatic search.
+            if options.get("browser_read") or options.get("allow_monid"):
+                raise ValueError("This free read option is no longer available.")
+            if scope.explicit:
+                from .routes import SOURCES as route_names
+                if scope.explicit not in route_names:
+                    action = "search" if fn.__name__ == "search" else (args[0] if args else options.get("action"))
+                    return ResearchEnvelope(self.provider_id, self.domain, action, "failed",
+                                            billing={"charged_credits": 0, "charged_usd": 0.0},
+                                            errors=[{"code": "unsupported_filter", "message": "Unknown free source."}])
+            if scope.strict and scope.explicit == "ytdlp":
                 raise ValueError("External tools conflict with platform-only or commercial mode.")
             result = fn(self, *args, **options)
             if self.explain or options.get("explain"):

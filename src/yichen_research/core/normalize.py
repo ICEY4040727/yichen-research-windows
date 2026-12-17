@@ -395,7 +395,7 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         if item.extra.get("source_credit"):
             meta_bits.append(item.extra["source_credit"])
         for field, value in public.items():
-            if field not in {"frame_text", "frame_same_video", "reference_source", "reference_home", "usage_restricted"}:
+            if field not in {"reference_source", "reference_home", "usage_restricted"}:
                 meta_bits.append(f"{field}={value}")
         if item.extra.get("match_fields"):
             meta_bits.append("matched=" + ",".join(item.extra["match_fields"]))
@@ -414,11 +414,6 @@ def render_envelope_markdown(envelope: ResearchEnvelope, max_items: Optional[int
         if meta_bits:
             lines.append("- " + " | ".join(meta_bits))
 
-        if public.get("frame_text"):
-            lines.append("- 画面文字取样（本地 OCR，可能有误，非完整转写）")
-            for row in public["frame_text"]:
-                hits = row["reads"]
-                lines.append(f"  - {hits[0]['at']:.2f}–{hits[-1]['at']:.2f}s · {row['text']}")
         if item.extra.get("machine_translation_zh"):
             lines.append("- 中文机译　" + item.extra["machine_translation_zh"])
         metric_bits = [

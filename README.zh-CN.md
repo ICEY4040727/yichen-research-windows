@@ -2,7 +2,7 @@
 
 [English](README.md) · [skills.sh](https://www.skills.sh/mcncarl/yichen-research-skill/yichen-research) · [真实案例](https://socialbatchapi.com/zh/guides/tiktok-comment-report) · [SocialBatchAPI 使用指南](https://socialbatchapi.com/zh/docs/skill)
 
-**把社媒帖子和评论整理成一份能查到原文的报告。** 给 Claude Code 或 Codex 一个问题、一批公开链接，或一份 CSV。Yichen Research 支持小红书、抖音、公众号、TikTok、YouTube、Reddit 等 16 个平台。
+**把社媒帖子和评论整理成一份能查到原文的报告。** 给 Claude Code 或 Codex 一个问题、一批受支持社媒平台的公开链接，或一份 CSV。Yichen Research 支持小红书、抖音、公众号、TikTok、YouTube、Reddit 等 16 个平台。
 
 ## 安装 Skill
 
@@ -73,26 +73,9 @@ python3 -IB skills/yichen-research/scripts/run.py --version
 
 [Skill 使用指南](https://socialbatchapi.com/zh/docs/skill) · [CLI 快速入门](https://socialbatchapi.com/zh/docs/cli)
 
-## Monid 免费补查
-
-默认不调用 Monid。用户已授权向 Monid 分享公开搜索词时，使用本机已登录的 Monid CLI，在普通免费内容搜索中加 `--allow-monid`。只在返回条数不足时补查 Reddit、YouTube 和 TikTok，按编号和网址去重，保留原结果。遇到访问限制或来源冷却时跳过。不要把私密内容、登录链接或密钥放进命令。未安装、未登录或额度耗尽时继续使用原来源。不要因此自动转付费。
-
-明确指定 Monid 时使用 `--free-source monid`，仅查询该来源，不能和 `--allow-monid` 混用。两种模式都要求 `--tier free`。已有免费结果时只对缺项单独查询，不重跑整批。通过 `extra.public_source=monid-sft` 和 `--explain` 核对出处。当前只接受提供商 sft 标价为零的固定接口，每次先检查价格，价格缺失或不为零就停止。检查与执行分两步，服务端不锁价。各接口共享账号免费额度，实际额度以 Monid 为准。
-
-```sh
-yichen-research --tier free search --query "youtube:pour over coffee" --limit 25 --allow-monid --explain
-yichen-research --tier free search --query "tiktok:coffee" --limit 5 --free-source monid
-yichen-research --tier free collection reddit:r/coffee --limit 5 --free-source monid
-yichen-research --tier free comments reddit:1yi3h29 --limit 5 --free-source monid
-yichen-research --tier free profiles youtube:@YouTube --no-posts --free-source monid
-yichen-research --tier free posts youtube:M7lc1UVf-VE --include-transcript --free-source monid
-```
-
-Reddit 可搜历史帖子、读帖子、评论、社区列表及用户资料。YouTube 和 TikTok 可搜视频、读详情、评论、账号、近期作品及已有字幕。只看账号时加 `--no-posts`，否则近期作品另用一次额度。字幕只在明确要求时加 `--include-transcript`，另用一次额度，缺字幕保留详情。评论仅取首页，条数和排序以实际返回为准。搜索摘要不能当作全文。
-
 ## 免费结果与按需补查
 
-0.13.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
+0.14.0 的 Skill 自带 CLI，免费查询无需配置 SocialBatchAPI。Agent 先交付资料。在合适的任务结尾，说明按量付费服务和符合条件的新账号免费试用积分。可明确要求“只使用免费来源”来跳过提醒。
 
 ```sh
 yichen-research --tier free search --query "bilibili:科普" --query "zhihu:人工智能" --limit 3 --review-gaps
@@ -196,7 +179,6 @@ yichen-research --tier free collection reddit:r/python/rules --explain
 
 - `--free-source 来源名` 指定一条路径，便于确认究竟是哪条路径在工作。核对作者、评论或视频时可能访问多个服务。第三方可能收到公开链接、编号或关键词。
 - 仅在用户允许向 APIZero 提交干净的公众号文章短链接后使用 `--free-source apizero` 提取正文。已停用第三方归档。
-- `--browser-read` 和 `--free-source ego` 需要可用的 ego-flow，会使用浏览器上下文。只在允许的公开链接上启用。默认关闭。遇到登录提示或验证页立即停用该路径。
 - `extra.public_source` 说明补充来源。`title` 只有标题，`embed_link` 只验证嵌卡指向，`archive_only` 是历史样本提示。关键词核实要按条查看 `query_match` 与 `match_fields`。
 
 ### 哪些内容会自动补读
@@ -215,18 +197,9 @@ X 可限定到同名账号的媒体帖和可核回的原帖，排除只有链接
 
 ```sh
 yichen-research --tier free search --query 'douyin:科普' --read-limit 2 --explain
-yichen-research --tier free profiles zhihu:zhihu --no-posts --browser-read --explain
 ```
 
-后一条命令允许 ego-flow 自动补读可见主页。抖音作者链接也可加同一选项，在接口不可用时核对同一主页的名称和公开计数。抖音单条公开视频也可在 `posts` 中加 `--browser-read`。验证播放器、作品和标题后，返回可核实的时长、尺寸和发布时间。已装 Swift 工具的 macOS 还会在内存中取样可见画面，交本机 Vision 识别。`extra.frame_text` 单列跨帧重复文字和时间，可能错读或漏读，不能当作完整转写。不会存储图像、录音或调用付费识别。
-
-### 本地口播转写
-
-已获准用浏览器处理这条公开抖音视频时，可以运行 `yichen-research --tier free posts "https://www.douyin.com/video/作品编号" --browser-read --include-transcript --explain`。请先替换作品编号。`--browser-read` 和 `--include-transcript` 同时启用才会读取短视频音轨。`posts` 和 `preview` 按链接逐条处理，作品说明另存于 `text`。只支持 3 至 60 秒、能连续播放的中文视频。程序仅从当前播放器获取一条音轨，在内存中解码。登录、验证、换片、播放跳跃或识别质量不足时不生成机器稿。
-
-在 Apple 芯片 Mac 上准备好 ego-flow、ego-browser、ffmpeg，以及仅自己可写的 `~/.local/share/yichen-research/local-whisper/`。此目录可以指向外接盘。其下 `env/bin/python` 为装有 [mlx-whisper](https://pypi.org/project/mlx-whisper/) 的虚拟环境（实测 0.4.3）。把 [本机模型](https://huggingface.co/mlx-community/whisper-large-v3-turbo/tree/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb) 中的 `config.json` 与 `weights.safetensors` 放在同级的 `whisper-large-v3-turbo/` 下。只使用可信来源的本地环境。程序不会自动装包、下载模型或回退到云端识别。
-
-核对 `extra.content_scope=video_local_asr`、`extra.transcript_source=local_whisper` 和 `extra.speech` 的时长与段数。仅将 `transcript` 作为机器转写的口播线索，可能错听或漏掉片段，引用前请复听。此功能不提供作者身份、平台字幕或原帖正文。
+抖音公开播放器可核对作品编号、标题和播放器尺寸。需要文字稿时，可使用已授权的官方渠道，或单独询价并确认付费转写。免费读取不会自动下单。
 
 ## 搜索中断时怎样补查
 

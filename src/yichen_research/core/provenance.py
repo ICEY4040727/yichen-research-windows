@@ -23,9 +23,13 @@ def _reddit_record(row):
     return False
 
 
+# Historical receipts must keep their non-commercial restrictions on import.
+FREE_RECEIPT_LABELS = frozenset({"social_free", "monid", "monid_sft"})
+
+
 def _free_record(row):
     return (row.get("source_tier") == "free" or any(
-        str(row.get(key) or "").strip().lower().replace("-", "_") in ("social_free", "monid", "monid_sft")
+        str(row.get(key) or "").strip().lower().replace("-", "_") in FREE_RECEIPT_LABELS
         for key in ("source", "provider_id", "original_source", "public_source")
     ))
 

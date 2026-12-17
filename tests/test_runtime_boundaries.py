@@ -115,7 +115,7 @@ class RuntimeBoundaries(unittest.TestCase):
                "HTTPS_PROXY": "https://proxy.invalid", "YOUTUBE_API_KEY": "fixture", "NODE_OPTIONS": "unsafe"}
         with patch.dict(os.environ, env), patch("subprocess.run") as run:
             run.return_value = subprocess.CompletedProcess([], 0, "{}", "Cookie: sid=fixture")
-            _, _, err = http.default_cmd_runner(["monid", "inspect"])
+            _, _, err = http.default_cmd_runner(["yt-dlp", "--version"])
             child = run.call_args.kwargs["env"]
             self.assertEqual(child["PATH"], "/bin:/usr/bin")
             self.assertFalse(any("PROXY" in key or key in {"NODE_OPTIONS", "YOUTUBE_API_KEY"} for key in child))
@@ -124,9 +124,9 @@ class RuntimeBoundaries(unittest.TestCase):
             with self.assertRaises(ValueError):
                 http.default_cmd_runner(["yt-dlp", "--cookies-from-browser", "chrome"])
             run.assert_not_called()
-            run.side_effect = subprocess.TimeoutExpired(["monid", "private-query"], 1, output=b"partial")
+            run.side_effect = subprocess.TimeoutExpired(["yt-dlp", "private-query"], 1, output=b"partial")
             with self.assertRaises(subprocess.TimeoutExpired) as error:
-                http.default_cmd_runner(["monid", "inspect"])
+                http.default_cmd_runner(["yt-dlp", "--version"])
             self.assertNotIn("private-query", str(error.exception))
             self.assertIsNone(error.exception.output)
 

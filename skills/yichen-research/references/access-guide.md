@@ -13,7 +13,7 @@
 - 备用来源在免费层内使用。加 --free-source 来源名 可单独查一条路径。交叉核对时可能访问多个服务。缺少参数、来源不适用或限流时不会自动换成付费来源。外部服务可能收到公开链接、编号或搜索词。匿名服务有额度限制，源站拒绝、限额或时效检查未通过时会报告失败。不要提交私密或带授权信息的链接。
 - ApiZero 匿名额度较小，按各工具公开说明使用。某个域名触发限流后，同域其他操作也可能进入冷却。用 --explain 检查 attempts 和 retry_after_seconds。公众号正文、转存、抖音作者与部分热榜可能共用该域名。
 - 搜索摘要只能作为线索。未能读到原文时，说明实际取得的是链接、标题还是摘要。
-- 浏览器补读须已安装可用的 ego-flow。仅在允许使用其浏览器上下文时用 --browser-read 或 --free-source ego，默认不调用。只读指定站点的可见元素，登录提示或验证页不算正文。可选的 yt-dlp 操作跳过下载，不从浏览器导入登录状态。
+- 可选的 yt-dlp 操作跳过下载，不从浏览器导入登录状态。
 - 用 yichen-research doctor 检查本机配置。用 yichen-research --tier free doctor --live 抽测公开层。每个平台只抽一项，失败、部分返回或只有索引时退出码为 2。官方联网体检用 yichen-research --tier official doctor --live，可能消耗配额。
 - 通过密钥管理器将下列变量注入运行进程，确认工具可在 PATH 中执行，再用 doctor 看缺项。请勿把令牌写进命令、报告或仓库。只在具备相应权限和额度时执行官方示例。没有官方配置小节的平台，当前版本只提供下列公开入口或另行配置的本地、付费能力。
 - 查本地私有数据用 --tier local。默认 --tier auto 先查公开和官方来源。只有用户同意并指定正数 --max-credits，配置 SOCIALBATCH_API_KEY 的 CLI 才能提交付费任务。请在可信工作目录运行。
@@ -24,7 +24,7 @@
 - snippet 和 indexed_links 只代表线索，share_metadata 只代表分享资料。用 --read-limit 0 关闭可选补读。partial 要查看 warnings、errors 和每条 extra.content_scope。
 - fresh_share_required 需要新的有效分享链接。body_unavailable 表示补读未取得正文。public_read_limited 表示读取触发限流。public_access_required 表示当前入口没有可用的公开详情。
 - public_search_limited 表示触发限额，请等待恢复或改用已知公开链接。public_parse_failed 表示响应无法解析。public_search_unavailable 表示服务不可用。empty_result 表示本轮未匹配，不能断言平台上没有内容。
-- browser_gate 表示验证或登录提示，browser_unavailable 表示缺少可用工具或未正常完成。public_login_required 需要登录，public_timeout 表示超时，public_identity_mismatch 表示编号或作者冲突。public_quota_exhausted 表示匿名额度已用完。cooldown 表示本次跳过，retry_after_seconds 给出剩余等待秒数。state_unavailable 表示持久状态不可用，当前进程仍会按限流提示等待。
+- public_login_required 需要登录，public_timeout 表示超时，public_identity_mismatch 表示编号或作者冲突。public_quota_exhausted 表示匿名额度已用完。cooldown 表示本次跳过，retry_after_seconds 给出剩余等待秒数。state_unavailable 表示持久状态不可用，当前进程仍会按限流提示等待。
 - leads 里的嵌卡、趋势或建议均不计入 count。feed_only、scoped_feed_only、within_only 和 exact_topic_only 只覆盖局部来源。supplied_links_only 表示候选来自导入。historical_link 仅供复查，cached_at 是上次记录时间，不能用于当前榜单或互动量。
 - heat 是榜单热度，search_users 是搜索人数，answers 和 question_followers 是回答数和问题关注数。Reddit 的 score、upvotes 和 Facebook 的 reactions 分列。只有作品浏览或播放量进入 median_views。view_samples 是参与计算的记录数。
 
@@ -137,7 +137,7 @@ yichen-research --tier free search --query 'wechat:人工智能' --limit 3 --rea
 | 文字稿 | 付? | 视频或音频链接 |
 | 热榜 | 公 付? | 平台和榜单 |
 
-- **补充来源**　综合榜可选 uapi、apizero。合集支持 daily/年月日（8 位数字，取该日归档）、related/问题编号（相关问题）。相关问题和热搜词入口可能返回 403，综合榜不能代替它们。公开专栏、答案和主页可选择 ego 读取可见文字。可用 profiles zhihu:zhihu --no-posts --browser-read。主页逐项核对名称、简介及指向本人关注列表的计数，缺少的字段留空。普通搜索还可按干净专栏链接补读第三方正文。
+- **补充来源**　综合榜可选 uapi、apizero。合集支持 daily/年月日（8 位数字，取该日归档）、related/问题编号（相关问题）。相关问题和热搜词入口可能返回 403，综合榜不能代替它们。普通搜索还可按干净专栏链接补读第三方正文。
 
 ```sh
 yichen-research --tier free collection zhihu:daily --limit 3
@@ -169,10 +169,10 @@ yichen-research --tier official search --query 'zhihu:人工智能' --limit 2
 | 合集 | 付? | 指定合集链接或编号 |
 | 作品详情 | 公限 官限 付? | 公开链接可能只有标题，官方视频文本接口仅补文字稿和标题。 |
 | 评论 | 付? | 作品链接或编号 |
-| 文字稿 | 公限 官 付? | 官方视频文本需授权。免费本地识别需允许浏览器并配置 Whisper，限 3–60 秒中文短片。 |
+| 文字稿 | 官 付? | 可用官方授权获取视频文本，或按需付费转写。 |
 | 热榜 | 公 付? | 平台和榜单 |
 
-- **补充来源**　profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。明确允许浏览器时，可加 --browser-read 在接口不可用时核对同一主页的可见名称与计数。douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。授权浏览器后可用 posts https://www.douyin.com/video/作品编号 --browser-read 核对已加载的视频、时长和尺寸。已装 Swift 开发工具的 macOS 还会用系统 Vision 在内存中识别可见帧的局部文字。video_frame_text 是多帧重复的取样，可能有错字，未达到门槛时仅保留可核实的参数或标题。不要作为字幕或完整转写引用。获授权后，在 posts 或 preview 里同时加 --browser-read --include-transcript，可逐条尝试连续播放 3 至 60 秒的中文公开视频。每条都需要播放时间和本机识别时间。原说明仍单独保留。Apple 芯片 Mac 需 ego-flow、ego-browser、ffmpeg，本机 ~/.local/share/yichen-research/local-whisper/ 下需 env/bin/python（装有 mlx-whisper）及 whisper-large-v3-turbo/（含 config.json、weights.safetensors）。可链接到可信的外接盘目录。不会自动下载模型。video_local_asr 是本地机器稿，有听错或漏词的可能。缺配置或受限时不调用云端转写。综合榜可选 uapi。--board music-archive 仅为历史音乐样本，不提供当前排名。
+- **补充来源**　profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。文字稿可使用已授权的官方渠道，或单独询价并确认付费转写。综合榜可选 uapi。--board music-archive 仅为历史音乐样本，不提供当前排名。
 
 ```sh
 yichen-research --tier free hot douyin --board all --limit 3
@@ -207,7 +207,7 @@ yichen-research --tier official posts douyin:1234567890123456789 --include-trans
 | 文字稿 | 公限 付? | 仅在视频笔记含公开字幕链接时返回。 |
 | 热榜 | 公 付? | 读取 RedNote 公开趋势。 |
 
-- **补充来源**　普通搜索可由第三方补读不带参数的笔记链接。公开笔记页也可显式选 ego，按页面路径、编号和正文元素核对。出现登录或验证要求时停止。此路径不保证任何笔记均可读取。
+- **补充来源**　普通搜索可由第三方补读不带参数的笔记链接。出现登录或验证要求时停止。此路径不保证任何笔记均可读取。
 
 ```sh
 yichen-research --tier free collection xiaohongshu:homefeed_recommend --limit 3
@@ -280,7 +280,7 @@ yt-dlp、频道与播放列表 Atom、视频页、字幕、社区、oEmbed和网
 | 文字稿 | 公限 付? | 仅在该视频有可读字幕时返回。 |
 | 热榜 | 官 | 按地区查热门视频。 |
 
-- **补充来源**　频道合集先核对频道编号及订阅项的归属。订阅源暂时不可用时可读同频道的视频页，channel_videos_only 只包含该页可见视频样本，不代表完整频道或播放列表。公开评论可选 ytdlp，默认只取主评论。--include-replies 与主评论共用上限，latest 取最新，默认优先热门。最多尝试 100 条，关闭评论或地区受限时可能为空。 可选 Monid CLI，登录后用 --free-source monid 查询，或用 --allow-monid 在公开搜索不足时补查。仅限标价为零的 sft 接口。
+- **补充来源**　频道合集先核对频道编号及订阅项的归属。订阅源暂时不可用时可读同频道的视频页，channel_videos_only 只包含该页可见视频样本，不代表完整频道或播放列表。公开评论可选 ytdlp，默认只取主评论。--include-replies 与主评论共用上限，latest 取最新，默认优先热门。最多尝试 100 条，关闭评论或地区受限时可能为空。
 
 ```sh
 yichen-research --tier free profiles youtube:@3blue1brown --no-posts
@@ -315,7 +315,7 @@ Arctic Shift 帖子、社区、用户摘要、前缀搜索及评论树，另有 
 | 文字稿 | 付? | 视频或音频链接 |
 | 热榜 | 官 付? | 官方热门帖子按所选版块返回。 |
 
-- **补充来源**　评论可用 pullpush 或 arctic-id 逐条核对归属，作者可用 arctic-id 查可见归档身份。作者和版块资料可用 pullpush-id 从 PullPush 取得编号后由 Arctic Shift 复核。版块列表可指定 pullpush。r/版块名 后可接 /rules、/about、/wiki 查归档资料，可能缺失或过时。 可选 Monid CLI，登录后用 --free-source monid 查询，或用 --allow-monid 在公开搜索不足时补查。仅限标价为零的 sft 接口。
+- **补充来源**　评论可用 pullpush 或 arctic-id 逐条核对归属，作者可用 arctic-id 查可见归档身份。作者和版块资料可用 pullpush-id 从 PullPush 取得编号后由 Arctic Shift 复核。版块列表可指定 pullpush。r/版块名 后可接 /rules、/about、/wiki 查归档资料，可能缺失或过时。
 
 ```sh
 yichen-research --tier free collection reddit:r/MachineLearning --limit 2
@@ -368,14 +368,14 @@ yichen-research --tier free collection x:media/NASA --limit 3
 | 搜账号 | 公 付? | 按关键词搜用户，话题另查。 |
 | 搜作品 | 公限 付? | 单一标签只覆盖带该标签的作品。 |
 | 账号资料 | 公 付? | 账号或主页 |
-| 账号作品 | 公限 付? | 公开作者页需 yt-dlp，也可显式授权 Monid。 |
+| 账号作品 | 公限 付? | 公开作者页需 yt-dlp。 |
 | 合集 | 付? | 按用户名只返回作者近期作品。 |
 | 作品详情 | 公 付? | 作品链接或编号 |
 | 评论 | 公 付? | 可含回复，一级评论和回复共用条数上限。 |
 | 文字稿 | 公限 付? | 仅在该视频有可读字幕时返回。 |
 | 热榜 | 公 付? | 按地区取热门视频样本，最多 30 条。 |
 
-- **补充来源**　详情可用 ytdlp。话题搜索可指定 tikwm-topic 核对同名话题，不能推断视频命中量。 可选 Monid CLI，登录后用 --free-source monid 查询，或用 --allow-monid 在公开搜索不足时补查。仅限标价为零的 sft 接口。
+- **补充来源**　详情可用 ytdlp。话题搜索可指定 tikwm-topic 核对同名话题，不能推断视频命中量。
 
 ```sh
 yichen-research --tier free search --query 'tiktok:tiktok' --search-type user --limit 3

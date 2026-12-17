@@ -6,7 +6,7 @@ import re
 from typing import Callable, List
 from urllib.parse import unquote
 
-from . import bili_lists, china_sources as cn, discussion, references, video_sources, visible, x_sources
+from . import bili_lists, china_sources as cn, discussion, references, video_sources, x_sources
 from .discovery import PublicSourceError
 from .http_utils import CmdRunner, HttpTransport, PRIVATE_TEXT
 from .platforms_cn import bilibili_post
@@ -16,7 +16,7 @@ from .recovery import Result
 
 SOURCES = (
     "apizero", "arctic-id", "bili-basic", "bili-suggest", "carryfeed",
-    "douyin-player", "ego", "fediverse", "fx", "fx-zh", "linkedin-embed", "monid", "oembed", "pullpush", "pullpush-id",
+    "douyin-player", "fediverse", "fx", "fx-zh", "linkedin-embed", "oembed", "pullpush", "pullpush-id",
     "tikwm-topic", "uapi", "uapi-live", "wikidata", "ytdlp",
 )
 
@@ -122,16 +122,6 @@ def routes(platform: str, action: str, target: str, options: dict, transport: Ht
             paths.append(Route("pullpush", lambda: discussion.reddit_verified(target, limit, transport, pullpush=True)))
         elif platform == "threads" and re.fullmatch(discussion.THREAD_LINK, target):
             paths.append(Route("fediverse", lambda: discussion.federated(target, action, limit, transport)))
-    if source == "ego" or options.get("browser_read"):
-        if action == "post" and visible.supported(platform, target):
-            speech = bool(platform == "douyin" and options.get("browser_read") and options.get("include_transcript")
-                          and not source)
-            paths.append(Route("ego", lambda: visible.read(platform, target, runner, transcribe=speech),
-                               platform + "_visible"))
-        if action == "profile" and platform in {"zhihu", "douyin"}:
-            url = visible.profile_url(target, platform)
-            if url:
-                paths.append(Route("ego", lambda: visible.read(platform, url, runner, profile=True), platform + "_visible"))
     if source:
         paths = [r for r in paths if r.name == source]
         if not paths:

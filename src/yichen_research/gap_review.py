@@ -111,7 +111,7 @@ def _public_value(action, platform, value, search_type="content"):
 
 
 def _scope_issue(args):
-    if (getattr(args, "free_source", "") not in ("", None, "monid")
+    if (getattr(args, "free_source", "") not in ("", None)
             or getattr(args, "search_type", "content") not in ("content", "user", "accounts")
             or (args.command in LIST_ACTIONS and not filters_match(vars(args))) or getattr(args, "region", None)
             or (args.command == "search" and args.sort != "relevance")
@@ -120,7 +120,7 @@ def _scope_issue(args):
             or any(getattr(args, k, None) for k in (
                 "expand_thread", "include_media", "include_replies", "within",
                 "candidates", "no_index", "no_primary_index", "cache_hours",
-                "recheck_cache", "state_file", "browser_read", "plan"))):
+                "recheck_cache", "state_file", "plan"))):
         return "different_scope"
     return None
 

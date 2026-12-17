@@ -65,8 +65,7 @@ def _evidence(product: str, row: NormalizedItem, action: str) -> str:
     if product == "transcript":
         if kind != "post" or not _text(row.transcript):
             return "missing"
-        local_asr = scope == "video_local_asr" or extra.get("transcript_source") == "local_whisper"
-        if local_asr and not row.public_evidence().get("speech"):
+        if scope == "video_local_asr" or extra.get("transcript_source") == "local_whisper":
             return "limited"
         return "observed"
     if product == "comments":

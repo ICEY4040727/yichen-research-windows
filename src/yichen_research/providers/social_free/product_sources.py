@@ -65,7 +65,7 @@ _SOURCES = {
         "youtube": _cell("native", "按频道获取，视频页样本可能缺少其他类型的动态。", official="supported"),
         "reddit": _cell("limited", "按用户名查投稿，归档限非商业用途。", official="supported"),
         "x": _cell("native", "公开路径最多取 40 条近期动态，本地 xreach 最多 50 条。", local="supported"),
-        "tiktok": _cell("limited", "公开作者页需 yt-dlp，也可显式授权 Monid。"),
+        "tiktok": _cell("limited", "公开作者页需 yt-dlp。"),
         "linkedin": _cell("limited", "只返回主页内嵌的公开动态，需核对作者。"),
         "instagram": _cell(note="官方仅可查授权范围内的专业账号，最多 25 条。", official="limited"),
         "facebook": _cell(note="公开主页仅提供页面资料。"),
@@ -118,8 +118,7 @@ _SOURCES = {
     "transcript": {
         "bilibili": _cell("limited", "仅在该视频有可读字幕轨时返回。"),
         "weibo": _cell("limited", "用完整视频链接和 yt-dlp 读取已有字幕。"),
-        "douyin": _cell("limited", "官方视频文本需授权。免费本地识别需允许浏览器并配置 Whisper，限 3–60 秒中文短片。",
-                        official="supported"),
+        "douyin": _cell(note="可用官方授权获取视频文本，或按需付费转写。", official="supported"),
         "xiaohongshu": _cell("limited", "仅在视频笔记含公开字幕链接时返回。"),
         "wechat_channels": _cell(note="本地提取器需实际返回 transcript。", local="limited"),
         "youtube": _cell("limited", "仅在该视频有可读字幕时返回。"),

@@ -398,7 +398,7 @@ class TestFreeReview(unittest.TestCase):
         plan = free["follow_up"]["plan"]
         for value in ("2,2", "2,1", "3", "0", "1-2"):
             self.assertNotIn("confirmation", self.run_cli([*argv, "--quote-gaps", plan, "--inputs", value]))
-        quote = self.run_cli([*argv, "--quote-gaps", plan, "--inputs", "2", "--free-source", "monid"])
+        quote = self.run_cli([*argv, "--quote-gaps", plan, "--inputs", "2"])
         paid = self.run_cli([*argv, "--fill-gaps", quote["confirmation"], "--max-credits", "4"])
         self.assertEqual(merge_gaps(free, paid)["supplement_inputs"], [2])
 

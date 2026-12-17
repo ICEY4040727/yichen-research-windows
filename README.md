@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [skills.sh](https://www.skills.sh/mcncarl/yichen-research-skill/yichen-research) · [Sample report](https://socialbatchapi.com/guides/tiktok-comment-report) · [SocialBatchAPI](https://socialbatchapi.com/docs/skill)
 
-**Turn social posts and comments into a report with links to the originals.** Give Claude Code or Codex a question, a set of public links, or a CSV. Yichen Research covers 16 platforms, including TikTok, YouTube, Reddit, Xiaohongshu, and WeChat.
+**Turn social posts and comments into a report with links to the originals.** Give Claude Code or Codex a question, public links from supported social platforms, or a CSV. Yichen Research covers 16 platforms, including TikTok, YouTube, Reddit, Xiaohongshu, and WeChat.
 
 ## Install the Skill
 
@@ -74,21 +74,9 @@ Replace `yichen-research` in the examples below with `python3 -IB skills/yichen-
 
 [Skill guide](https://socialbatchapi.com/docs/skill) · [CLI quickstart](https://socialbatchapi.com/docs/cli)
 
-## Optional Monid free sources
-
-Use your own signed-in Monid CLI. With permission to share public terms, add `--allow-monid` to a free content search on Reddit, TikTok or YouTube to supplement short results. Use `--free-source monid` instead for a direct read. Neither mode is on by default. Only allowlisted SFT routes with a verified zero price are requested. Pricing can change between inspection and execution. Quotas are shared. Missing credentials or failed supplements never trigger paid requests.
-
-```sh
-yichen-research --tier free search --query "youtube:pour over coffee" --limit 25 --allow-monid --explain
-yichen-research --tier free collection reddit:r/coffee --limit 5 --free-source monid
-yichen-research --tier free profiles tiktok:@nasa --no-posts --free-source monid
-```
-
-All three support search, posts, first-page comments and profiles. Reddit also supports subreddit listings. YouTube and TikTok can fetch recent videos and available transcripts. These extra reads each consume another call. See [examples](README.zh-CN.md).
-
 ## Free results and optional supplements
 
-The 0.13.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
+The 0.14.0 Skill bundles a CLI. Public reads work without a SocialBatchAPI account. Agents deliver the results first and can mention the metered service and eligible new-account trial once per task. Ask for free sources only to skip the offer.
 
 ```sh
 yichen-research --tier free search --query "youtube:science" --query "reddit:science" --limit 3 --review-gaps
@@ -188,7 +176,7 @@ yichen-research --tier free collection bilibili:tags/BV1GJ411x7h7 --limit 3
 yichen-research --tier free collection reddit:r/python/rules --explain
 ```
 
-Use `--free-source NAME` to test one route. A route can require multiple calls to verify an identity. Third parties may receive public identifiers, links or search terms. Article extraction via APIZero requires `--free-source apizero` and a clean public WeChat short link. Archival is disabled. `--browser-read` and `--free-source ego` opt into a separate browser context for supported public pages. Anonymous reads do not open it by default. Stop on a challenge or login prompt.
+Use `--free-source NAME` to test one route. A route can require multiple calls to verify an identity. Third parties may receive public identifiers, links or search terms. Article extraction via APIZero requires `--free-source apizero` and a clean public WeChat short link. Archival is disabled. Stop on a challenge or login prompt.
 
 ### What automatic recovery can return
 
@@ -204,13 +192,7 @@ For client work add `--commercial`. Free reads use platform HTTP and skip Reddit
 
 Instagram can search recent posts from a public account matching the query. This yields samples only. YouTube collection reads verify the channel and item ownership. A temporary feed failure can yield public videos from the same channel's Videos tab, labeled `channel_videos_only`.
 
-When authorized, add `--browser-read` to read visible Zhihu or Douyin profile data or verify a public Douyin player. On macOS with Swift developer tools, local Vision may sample part of the visible video in memory. Repeated on-screen text and timestamps appear in `extra.frame_text` and may contain OCR errors or omissions. No images or audio are saved. Do not cite samples as a transcript.
-
-### Optional local speech
-
-For an authorized public Douyin video, use `yichen-research --tier free posts "https://www.douyin.com/video/VIDEO_ID" --browser-read --include-transcript --explain`. Replace VIDEO_ID first. Both options are required. Each eligible video supplied to posts or preview can start a local recognition pass. The post description, when verified separately, stays in the text field. A public player with one uninterrupted 3–60 second Mandarin audio track can yield a machine transcript. Check the original for gaps and errors. The transcript does not establish authorship or the contents of any platform captions.
-
-On Apple silicon, install ego-flow, ego-browser and ffmpeg. Provision a trusted, owner-controlled `~/.local/share/yichen-research/local-whisper/` directory or a link to it. It must contain `env/bin/python` with [mlx-whisper](https://pypi.org/project/mlx-whisper/) (tested with 0.4.3) and a sibling `whisper-large-v3-turbo/` with the local [configuration and weights](https://huggingface.co/mlx-community/whisper-large-v3-turbo/tree/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb). Recognition uses memory buffers and local weights. No model download or cloud recognition is attempted. A changed player, access check, interruption or weak speech evidence stops the transcript path.
+Douyin video titles and player dimensions do not establish a transcript. Use the authorized official route or request a quote for transcription. Free reads never switch to a paid order automatically.
 
 ## Recover from a public source outage
 

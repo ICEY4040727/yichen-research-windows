@@ -1,5 +1,6 @@
-# Yichen Research 0.13.0
+# Yichen Research 0.14.0
 
+- 仅发布社媒 Skill 和内置 CLI。免费层不启动浏览器，不提供本地视频帧识别或语音转写。抖音文字稿走已授权的官方来源或经用户确认的付费补查。
 - [中文使用说明](README.zh-CN.md)和[英文说明](README.md)提供安装方法、查询示例和费用边界。
 - 免费层辅助服务、发送字段与授权方式可运行 `sources` 检查。`--tier free --platform-only` 限定平台直连，客户交付加 `--commercial` 并单独核实使用权。
 - 证据导出和补查合并保留用途限制。新增来源时核对目标主机、重定向和贡献归因，运行 `python3 -IB scripts/test_offline.py`。

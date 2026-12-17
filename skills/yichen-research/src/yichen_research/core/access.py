@@ -126,20 +126,15 @@ _SUPPLEMENT = {
     "wechat": ("只在用户同意向 APIZero 分享公开短链接后，使用 --free-source apizero 提取正文。拒绝带参数的链接，不提供第三方转存。", ""),
     "zhihu": ("综合榜可选 uapi、apizero。合集支持 daily/年月日（8 位数字，取该日归档）、"
               "related/问题编号（相关问题）。相关问题和热搜词入口可能返回 403，综合榜不能代替它们。"
-              "公开专栏、答案和主页可选择 ego 读取可见文字。可用 profiles zhihu:zhihu --no-posts --browser-read。"
-              "主页逐项核对名称、简介及指向本人关注列表的计数，缺少的字段留空。普通搜索还可按干净专栏链接补读第三方正文。",
+              "普通搜索还可按干净专栏链接补读第三方正文。",
               "collection zhihu:daily/20261212 --limit 3"),
     "douyin": ("profiles 支持公开用户链接或完整 sec_uid，apizero 返回作者资料，不含作品列表。"
-               "明确允许浏览器时，可加 --browser-read 在接口不可用时核对同一主页的可见名称与计数。"
                "douyin-player 核对作品编号后返回标题和可用的播放器尺寸。指定视频只核对原作品。"
-               "授权浏览器后可用 posts https://www.douyin.com/video/作品编号 --browser-read 核对已加载的视频、时长和尺寸。"
-               "已装 Swift 开发工具的 macOS 还会用系统 Vision 在内存中识别可见帧的局部文字。"
-               "video_frame_text 是多帧重复的取样，可能有错字，未达到门槛时仅保留可核实的参数或标题。不要作为字幕或完整转写引用。"
-               "获授权后，在 posts 或 preview 里同时加 --browser-read --include-transcript，可逐条尝试连续播放 3 至 60 秒的中文公开视频。每条都需要播放时间和本机识别时间。原说明仍单独保留。Apple 芯片 Mac 需 ego-flow、ego-browser、ffmpeg，本机 ~/.local/share/yichen-research/local-whisper/ 下需 env/bin/python（装有 mlx-whisper）及 whisper-large-v3-turbo/（含 config.json、weights.safetensors）。可链接到可信的外接盘目录。不会自动下载模型。video_local_asr 是本地机器稿，有听错或漏词的可能。缺配置或受限时不调用云端转写。"
+               "文字稿可使用已授权的官方渠道，或单独询价并确认付费转写。"
                "综合榜可选 uapi。"
                "--board music-archive 仅为历史音乐样本，不提供当前排名。",
                "hot douyin --free-source uapi --limit 3"),
-    "xiaohongshu": ("普通搜索可由第三方补读不带参数的笔记链接。公开笔记页也可显式选 ego，按页面路径、编号和正文元素核对。"
+    "xiaohongshu": ("普通搜索可由第三方补读不带参数的笔记链接。"
                     "出现登录或验证要求时停止。此路径不保证任何笔记均可读取。", ""),
     "wechat_channels": ("公开分享预览和文章中的嵌卡均不能替代已失效的原分享。没有合规、免登录的任意用户全站检索保证。", ""),
     "kuaishou": ("综合榜的 uapi 备用结果按短视频链接去重，仅代表该源的榜单。", "hot kuaishou --free-source uapi --limit 3"),
@@ -245,9 +240,7 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
             "native": PLATFORM_FUNCTION_MATRIX[p]["native"],
             "limited": PLATFORM_FUNCTION_MATRIX[p]["limited"],
             "example": "yichen-research --tier free " + example,
-            "supplement": _SUPPLEMENT[p][0] + (
-                " 可选 Monid CLI，登录后用 --free-source monid 查询，或用 --allow-monid 在公开搜索不足时补查。仅限标价为零的 sft 接口。"
-                if p in {"youtube", "tiktok", "reddit"} else ""),
+            "supplement": _SUPPLEMENT[p][0],
             "supplement_example": "yichen-research --tier free " + _SUPPLEMENT[p][1] if _SUPPLEMENT[p][1] else "",
             "official": _OFFICIAL.get(p, []),
         }
@@ -274,8 +267,6 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
             "ApiZero 匿名额度较小，按各工具公开说明使用。某个域名触发限流后，同域其他操作也可能进入冷却。"
             "用 --explain 检查 attempts 和 retry_after_seconds。公众号正文、转存、抖音作者与部分热榜可能共用该域名。",
             "搜索摘要只能作为线索。未能读到原文时，说明实际取得的是链接、标题还是摘要。",
-            "浏览器补读须已安装可用的 ego-flow。仅在允许使用其浏览器上下文时用 --browser-read 或 --free-source ego，"
-            "默认不调用。只读指定站点的可见元素，登录提示或验证页不算正文。"
             "可选的 yt-dlp 操作跳过下载，不从浏览器导入登录状态。",
             "用 yichen-research doctor 检查本机配置。用 yichen-research --tier free doctor --live 抽测公开层。"
             "每个平台只抽一项，失败、部分返回或只有索引时退出码为 2。官方联网体检用 yichen-research --tier official doctor --live，可能消耗配额。",
@@ -294,7 +285,7 @@ def setup_guide(name: str = "all") -> Dict[str, Any]:
             "public_read_limited 表示读取触发限流。public_access_required 表示当前入口没有可用的公开详情。",
             "public_search_limited 表示触发限额，请等待恢复或改用已知公开链接。public_parse_failed 表示响应无法解析。"
             "public_search_unavailable 表示服务不可用。empty_result 表示本轮未匹配，不能断言平台上没有内容。",
-            "browser_gate 表示验证或登录提示，browser_unavailable 表示缺少可用工具或未正常完成。public_login_required 需要登录，public_timeout 表示超时，public_identity_mismatch 表示编号或作者冲突。"
+            "public_login_required 需要登录，public_timeout 表示超时，public_identity_mismatch 表示编号或作者冲突。"
             "public_quota_exhausted 表示匿名额度已用完。cooldown 表示本次跳过，retry_after_seconds 给出剩余等待秒数。"
             "state_unavailable 表示持久状态不可用，当前进程仍会按限流提示等待。",
             "leads 里的嵌卡、趋势或建议均不计入 count。feed_only、scoped_feed_only、within_only 和 exact_topic_only 只覆盖局部来源。"

@@ -47,7 +47,7 @@ yichen-research search --query "bilibili:科普" --query "zhihu:人工智能" --
 
 ### 异步回读
 
-- 询价、执行时移除免费来源参数。遗留的 `--allow-monid` 或 `--free-source monid` 不触发第三方调用。YouTube 公开作品和评论支持平台前缀加 11 位视频 ID。
+- 询价、执行时移除免费来源参数。YouTube 公开作品和评论支持平台前缀加 11 位视频 ID。
 - `--no-wait` 或等待中断后，用同一账号、同一工作目录或同一 `YICHEN_RESEARCH_STATE_DIR` 运行 `yichen-research batch "$BATCH_ID" --wait`，保存完整 JSON。不要用分页片段合并。批次绑定按账号密钥散列隔离，本地保留批次号、摘要和编号。重复使用同一确认码会回读旧批。同一请求的另一份确认码，只要签发时那一批还没交付，也只回读该批，不再下单。回读的结果带 `batch_lookup`，本次新增花费为 0，不能据此声称取得了最新资料。确需刷新时单独征得新预算，使用普通独立订单。同一份确认码无论在哪个目录重跑都用同一个幂等键，服务端只建一单。提示 `reconcile_required` 时，先用 `batch "$BATCH_ID" --wait` 读完提示里列出的旧批次，再重新询价。提示 `quote_expired` 时重新询价。
 - 如果报 `submission_unconfirmed`，先到控制台核对。明确原批次号后在原提交命令加 `--recover-batch "$BATCH_ID"`，只读取、核对和关联，不下单。原报价过期也能核对。不能确定对应批次时停下，禁止清空记录重试。
 - 旧版回读缺少计划时使用 `yichen-research merge-gaps free.json readback.json --original-supplement original.json`，只接受对应的原始提交回执。保留未编辑的 JSON。
@@ -141,14 +141,10 @@ For client work add `--commercial`. Free reads use platform HTTP and skip Reddit
 | Scope or flag | Interpretation |
 | --- | --- |
 | `title`, `video_description`, `profile_metadata`, `live_room` | Public metadata. An offline room or replay does not establish a live stream. |
-| `visible_text`, `visible_profile`, `browser_context` | Visible page text from an explicitly allowed ego-flow read. Stop on a challenge. Do not imply an anonymous API delivered this. |
 | `extracted_text`, `third_party_text` | A third party supplied a separate page read. Preserve the source of saved excerpts. A saved Douyin note can have `work_type=note` and its own ID. Never attribute it to a video. |
 | `post_author`, `corroborating_posts` | A partial X author profile after two missing profile responses. Distinct public media posts agree on the account ID, URL, handle and name. Only consistent bio and count fields survive. The count of supporting posts gives no measure of account activity. |
 | `author_media`, `author_media_only`, `matching_author` | Bounded X results on one account. Check the post text, canonical author and ID. The query may identify other accounts too. |
 | `verified_profile`, `profile_identity` | On LinkedIn, the Person URL and the read profile agree. Resolve namesakes independently. On Zhihu, require the requested handle. Treat displayed counts separately from post history. |
-| `video_metadata`, `frame_loaded` | A visible, loaded Douyin player has matching page, ID and title. Player embed dimensions alone do not prove playback. Keep the displayed publication time in its original form. |
-| `video_frame_text`, `frame_text_sample` | Local OCR samples, separate from body and transcript. Each line has text and readings with second offset, frame digest prefix and confidence. Quote only after checking the original video. |
-| `video_local_asr`, `machine_transcript` | Opt-in Douyin speech on short public videos. `transcript_source=local_whisper` and `speech` report audio start, end and seconds, first and last detected speech offsets, segment count and a consistency checksum. Speech offsets are relative to the captured track. When a matching yt-dlp record includes a separate description, `text` retains it and `description_source` is `douyin_ytdlp`. The checksum detects accidental changes on import, and cannot prove provenance. Treat this text as partial machine recognition. |
 | `public_comment_count_only` | The same post reports a positive total but exposes no bodies. Inspect `reported_total` in `--explain` and retain the empty result. Do not convert counts to comments. |
 | `public_comments_empty` | The requested Facebook story exposed an empty public comment connection with count zero. This is an empty result. Never infer a platform-wide count or fill it from recommendations. |
 | `target_comments`, `top_level`, `reply`, `federated_reply` | Bounded samples. Inspect the parent and root IDs where present. YouTube, Bilibili and TikTok share the result budget with replies. |
@@ -159,7 +155,7 @@ For client work add `--commercial`. Free reads use platform HTTP and skip Reddit
 | `embed_link`, `suggestion`, `topic_metadata`, `video_tags`, `related_videos`, `public_favorites`, `related_questions`, `episode_list`, `season_ranking` | References or scoped lists only. A card verifies a link. It conveys no evidence of ad delivery or post body. |
 | `machine_translation_zh` | Requested machine translation in a separate field. Use original text for quotations. |
 
-Use `--free-source apizero` for explicitly authorised extraction of a public WeChat short link. No third-party archival. A browser read must be opted into with `--browser-read` or `--free-source ego`. Use the browser only where permitted. Neither option is needed by the default free layer.
+Use `--free-source apizero` for explicitly authorised extraction of a public WeChat short link. No third-party archival.
 
 #### Import public search results
 
@@ -179,7 +175,6 @@ Use the host's independent public search or a permitted existing export. `option
 
 - `instagram-profile` reads recent posts from a public username matching the search term. A mention, an author name or a URL alone cannot qualify the body. The scope is `recent_posts_sample`.
 - A temporary YouTube channel feed outage may yield `youtube-videos` and `channel_videos_only`. Treat these `recent_posts_sample` rows as a subset with a verified channel ID. Keep playlists and filtered feeds separate.
-- With an authorized browser, Douyin can check a profile name and visible counters on the requested user page when the public API is unavailable. The scope is `visible_profile`. Report approximate counts with their qualifiers.
 
 #### Link history and cooldowns
 

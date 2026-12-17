@@ -434,14 +434,12 @@ def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str
                 or any(os.path.lexists(os.path.join(d, argv[0])) for d in _tool_dirs())):
             raise ValueError("Untrusted local tool.")
         binary = argv[0]
-    for index, arg in enumerate(argv[1:], 1):
-        if arg == "--no-cookies" or (Path(binary).name == "ego-flow" and argv[index - 1] == "--expr"):
+    for arg in argv[1:]:
+        if arg == "--no-cookies":
             continue
         if sensitive_argument(arg):
             raise ValueError("Refusing private command arguments.")
     allowed = ("HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP")
-    if Path(binary).name in {"monid", "monid.exe"}:
-        allowed += ("XDG_CONFIG_HOME", "APPDATA")
     env = {k: os.environ[k] for k in allowed if k in os.environ}
     env["PATH"] = os.pathsep.join(_tool_dirs()) or os.defpath
     try:

@@ -281,71 +281,23 @@ class NoteRecoveryTests(unittest.TestCase):
             self.assertEqual(wire.call_count, count)
 
 
-class VisibleFieldsTests(unittest.TestCase):
-    def show(self, platform, url, data):
-        from yichen_research.providers.social_free.visible import read
-        runner = Mock(return_value=(0, json.dumps({"ok": True, "space_closed": True, "data": data}), ""))
-        return read(platform, url, runner, profile=platform == "zhihu")[0][0]
-
-    def test_browser_gate_stops_the_source_for_this_batch_only(self):
-        runner = Mock(return_value=(0, json.dumps({"ok": True, "space_closed": True, "data": {"blocked": True}}), ""))
-        p = SocialFreeProvider(Mock(return_value=HttpResponse(403, "", {}, b"")), runner)
-        p.fetch("profile", ["zhihu:one", "zhihu:two"], browser_read=True)
-        self.assertEqual(runner.call_count, 1)
-        p.fetch("profile", ["zhihu:three"], browser_read=True)
-        self.assertEqual(runner.call_count, 2)
-
-    def test_profile_only_uses_matching_visible_board_links(self):
-        u = "https://www.zhihu.com/people/demo"
-        data = dict(page_kind="profile", origin="https://www.zhihu.com", path="/people/demo", id="demo",
-                    title="Demo", title_matches=True, blocked=False, counts=[
-                        {"path": "/people/demo/followers", "value": "2.1万"},
-                        {"path": "/people/other/following", "value": "99"}])
-        item = self.show("zhihu", u, data)
-        self.assertEqual(item.metrics["followers"], 21000)
-        self.assertTrue(item.approx_metrics["followers"])
-        self.assertIsNone(item.metrics["following"])
-        data["counts"].append({"path": "/people/demo/followers", "value": "0"})
-        self.assertIsNone(self.show("zhihu", u, data).metrics.get("followers"))
-
-    def test_video_metadata_cannot_fabricate_body_or_media_url(self):
-        u = "https://www.douyin.com/video/12345678909876543"
-        data = dict(origin="https://www.douyin.com", path=u[22:], id=u.split("/")[-1], title="Video title",
-                    blocked=False, media={"width": 720, "height": 1280, "duration": 31.2, "ready": 4,
-                                          "time": "2026-06-05 10:11", "seconds": 31})
-        item = self.show("douyin", u, data)
-        self.assertEqual(item.extra["content_scope"], "video_metadata")
-        self.assertEqual(item.extra["duration"], 31.2)
-        self.assertIsNone(item.text)
-        self.assertNotIn("video_url", item.extra)
-        for mismatch in ({"duration": float("nan")}, {"width": 0}, {"seconds": 44}, {"ready": 1}):
-            bad = dict(data, media=dict(data["media"], **mismatch))
-            self.assertEqual(self.show("douyin", u, bad).extra["content_scope"], "title")
-
-
-    def test_optional_media_details_can_follow_a_player_title_without_overwriting_conflicts(self):
+class PlayerTests(unittest.TestCase):
+    def test_public_player_keeps_title_and_size_without_opening_a_browser(self):
         vid = "12345678909876543"
         url = "https://www.douyin.com/video/" + vid
         card = {"err_no": 0, "data": {"video_title": "Video title", "video_width": 720, "video_height": 1280,
                 "iframe_code": '<iframe src="https://open.douyin.com/player/video?vid=' + vid + '"></iframe>'}}
-        data = dict(origin="https://www.douyin.com", path="/video/" + vid, id=vid, title="Video title",
-                    blocked=False, media={"width": 720, "height": 1280, "duration": 31.2, "ready": 4,
-                                          "time": "2026-06-05 10:11", "seconds": 31})
-        for opt, change, scope in ((False, {}, "title"), (True, {}, "video_metadata"),
-                                   (True, {"blocked": True}, "title"), (True, {"id": "other"}, "title"),
-                                   (True, {"title": "Other title"}, "title")):
-            runner = Mock(return_value=(0, json.dumps({"ok": True, "space_closed": True,
-                                                       "data": dict(data, **change)}), ""))
-            p = SocialFreeProvider(Mock(return_value=HttpResponse(200, "", {}, json.dumps(card).encode())), runner)
-            with patch.object(p, "_primary_fetch", side_effect=d.PublicSourceError("empty_result", "empty")):
-                res = p.fetch("post", [url], browser_read=opt)
-            self.assertEqual(res.items[0].extra["content_scope"], scope)
-            self.assertEqual(res.items[0].item_id, vid)
-            self.assertEqual(runner.call_count, int(opt))
-            if scope == "title":
-                self.assertNotIn("frame_loaded", res.items[0].extra)
-                self.assertEqual(res.items[0].extra["player_width"], 720)
-                self.assertEqual(res.items[0].extra["player_url"], "https://open.douyin.com/player/video?vid=" + vid)
+        runner = Mock(side_effect=AssertionError)
+        p = SocialFreeProvider(Mock(return_value=HttpResponse(200, "", {}, json.dumps(card).encode())), runner)
+        with patch.object(p, "_primary_fetch", side_effect=d.PublicSourceError("empty_result", "empty")):
+            res = p.fetch("post", [url], include_transcript=True)
+        self.assertEqual(res.items[0].extra["content_scope"], "title")
+        self.assertEqual(res.items[0].item_id, vid)
+        runner.assert_not_called()
+        self.assertIsNone(res.items[0].transcript)
+        self.assertNotIn("frame_loaded", res.items[0].extra)
+        self.assertEqual(res.items[0].extra["player_width"], 720)
+        self.assertEqual(res.items[0].extra["player_url"], "https://open.douyin.com/player/video?vid=" + vid)
 
 
 class PublicFieldsTests(unittest.TestCase):
@@ -365,8 +317,10 @@ class PublicFieldsTests(unittest.TestCase):
         env = ResearchEnvelope("social_free", "social", "search", "partial", [person, video])
         for output in (json.dumps(env.to_public_dict()), json.dumps(aggregate_for_agent(env.items)),
                        render_envelope_markdown(env)):
-            for key in ("profile_identity", "video_height", "frame_loaded", "player_url", "publication_time_displayed"):
+            for key in ("profile_identity", "player_width", "player_url"):
                 self.assertIn(key, output)
+            for key in ("video_height", "frame_loaded", "publication_time_displayed"):
+                self.assertNotIn(key, output)
         for it, key in ((person, "profile_identity"), (video, "player_url")):
             it.extra[key] += "?secret=private"
             self.assertNotIn("private", str(it.to_public_dict()))
@@ -408,97 +362,52 @@ class PublicAuthorRecovery(unittest.TestCase):
     key = "MS4" + "A" * 38
     url = "https://www.douyin.com/user/" + key
 
-    def probe(self, **changes):
-        page = dict(origin="https://www.douyin.com", path="/user/" + self.key, id=self.key, blocked=False,
-                    page_kind="profile", title="Example", title_matches=True, counts=[
-                        {"label": "关注", "value": "0"}, {"label": "粉丝", "value": "8.6万"}, {"label": "获赞", "value": "132"}])
-        page.update(changes)
-        cli = Mock(return_value=(0, json.dumps(dict(data=page, space_closed=True, ok=True)), ""))
+    def probe(self):
+        cli = Mock(side_effect=AssertionError)
         api = Mock(return_value=HttpResponse(429, "", {"Retry-After": "966"}, b""))
         return SocialFreeProvider(api, cmd_runner=cli), cli, api
 
-    def test_standalone_visible_profile_validates_all_author_references(self):
-        p, cli, api = self.probe()
-        result = p.fetch("profile", [self.url], free_source="ego", include_posts=False)
-        self.assertEqual([i.author_id for i in result.items], [self.key])
-        item = result.items[0]
-        self.assertEqual(item.metrics["following"], 0)
-        self.assertEqual(item.metrics["followers"], 86000)
-        self.assertEqual(item.metrics["likes"], 132)
-        self.assertEqual(item.extra["content_scope"], "visible_profile")
-        self.assertEqual(cli.call_args.args[0][3], self.url)
-        self.assertNotIn("drawImage", str(cli.call_args))
-        api.assert_not_called()
-        for bad in (dict(path="/user/other"), dict(origin="https://example.com"), dict(id="not-user"),
-                    dict(title_matches=False), dict(blocked=True), dict(counts=[]),
-                    dict(counts=[{"label":"粉丝","value":"4"}, {"label":"粉丝","value":"5"}])):
-            p, cli, api = self.probe(**bad)
-            result = p.fetch("profile", [self.url], free_source="ego", include_posts=False)
-            self.assertFalse(result.items, bad)
-            api.assert_not_called()
-
-    def test_limit_does_not_allow_browser_unless_enabled_or_repeat_third_party(self):
+    def test_limit_stops_without_repeating_third_party(self):
         p, cli, api = self.probe()
         r = p.fetch("profile", [self.url], include_posts=False, explain=True)
         self.assertFalse(r.items)
         self.assertIn("public_read_limited", r.coverage["warnings"])
         self.assertGreaterEqual(p.discovery_pool.remaining("apizero"), 965)
         cli.assert_not_called()
-        r = p.fetch("profile", [self.url], include_posts=False, browser_read=True, explain=True)
-        self.assertEqual(r.status, "partial")
-        self.assertEqual(r.items[0].canonical_url, self.url)
-        self.assertEqual([a["outcome"] for a in r.coverage["attempts"]], ["cooldown", "ok"])
+        again = p.fetch("profile", [self.url], include_posts=False, explain=True)
+        self.assertFalse(again.items)
+        self.assertEqual([a["outcome"] for a in again.coverage["attempts"]], ["cooldown"])
         api.assert_called_once()
-        cli.assert_called_once()
+        cli.assert_not_called()
 
     def test_restricted_target_and_mismatch_do_not_get_sent_to_browser(self):
         for url in (self.url + "?token=secret", self.url + "#part", "douyin:bad_user"):
             p, cli, api = self.probe()
-            self.assertFalse(p.fetch("profile", [url], browser_read=True).items)
+            self.assertFalse(p.fetch("profile", [url]).items)
             cli.assert_not_called()
             api.assert_not_called()
         p, cli, api = self.probe()
         with patch("yichen_research.providers.social_free.china_sources.douyin_author",
                    side_effect=d.PublicSourceError("public_identity_mismatch", "Wrong profile")):
-            self.assertFalse(p.fetch("profile", [self.url], browser_read=True).items)
+            self.assertFalse(p.fetch("profile", [self.url]).items)
             cli.assert_not_called()
 
-class GroupedVisibleNumbers(unittest.TestCase):
-    def test_comma_groups_before_suffix_are_not_decimal_fractions(self):
-        from yichen_research.providers.social_free.visible import _counts
-        for label, value in [("1,234+", 1234), ("1,234万", 12340000), ("1,234.5K", 1234500)]:
-            self.assertEqual(_counts({"counts":[{"label":"粉丝","value":label}]}, "/user/test")[0]["followers"], value)
-        self.assertIsNone(_counts({"counts":[{"label":"粉丝","value":"12,34万"}]}, "/user/test")[0].get("followers"))
 
 class SavedEvidence(unittest.TestCase):
     def test_public_items_round_trip_without_trusting_provider_labels(self):
-        import copy
         from yichen_research.cli import _item_from_dict
         from yichen_research.core.state import aggregate_for_agent
         def restored(raw):
             return aggregate_for_agent([_item_from_dict(raw)])["top_items"][0]
-        def line(index, text):
-            return dict(text=text, reads=[dict(sha=str(index+offset)*16, at=index+.3*offset,
-                                              confidence=.98) for offset in (1,2)])
         key = "1234567890123456789"
         url = "https://www.douyin.com/video/"+key
-        player = "https://open.douyin.com/player/video?vid="+key
-        rows = [line(1, "我在这里记录第一幕"),line(3,"这是接下来的第二幕")]
-        video = dict(platform="douyin", item_type="post", item_id=key, title="试验",
-                     canonical_url=url, extra=dict(content_scope="video_frame_text", public_source="ego",
-                     frame_text=rows, frame_loaded=True, frame_same_video=True, player_url=player,
-                     video_width=720, video_height=1280, duration=40, publication_time_displayed="2026-07-21 06:19"))
-        self.assertEqual(restored(video).get("frame_text"),rows)
-        self.assertNotIn("text",restored(video))
-        for key2, val in [("player_url", player+"0"), ("public_source", "archive"), ("video_width", True),
-                          ("publication_time_displayed", "2026-15-83 34:88"), ("frame_text", [rows[0]]*2),
-                          ("frame_text", [rows[0], line(2, "请登录后再继续浏览")])]:
-            bad = copy.deepcopy(video)
-            bad["provider_id"] = "social_free"
-            bad["extra"][key2] = val
-            self.assertNotIn("frame_text", restored(bad))
-        for key2,val in [("canonical_url",url+"4"),("item_id",[key]),("item_id",int(key)),("title",rows[0]["text"])]:
-            self.assertNotIn("frame_text",restored({**video,key2:val}))
+        video = dict(platform="douyin", item_type="post", item_id=key, title="试验", canonical_url=url,
+                     transcript="old speech", extra=dict(content_scope="video_frame_text", public_source="ego",
+                     frame_text=["old text"], frame_loaded=True, frame_same_video=True))
+        self.assertNotIn("frame_text", restored(video))
+        self.assertIsNone(_item_from_dict(video).transcript)
+        video["extra"].update(content_scope="video_local_asr", transcript_source="local_whisper")
+        self.assertIsNone(_item_from_dict(video).transcript)
         link = "https://www.linkedin.com/in/demo"
         person = dict(platform="linkedin", item_type="profile", canonical_url=link, author_name="Example",
                       extra=dict(content_scope="verified_profile", profile_identity=link, identity_property="Person"))
@@ -517,7 +426,7 @@ class SavedEvidence(unittest.TestCase):
         item = dict(platform="zhihu", item_type="profile", title="星图", author_name="星图", author_handle="demo",
                     canonical_url="https://www.zhihu.com/people/demo", item_id="demo", metrics={"followers":15},
                     extra={"public_source":"ego","content_scope":"visible_profile"})
-        self.assertEqual(_item_from_dict(item).metrics["followers"],15)
+        self.assertFalse(_item_from_dict(item).metrics)
         for bad in (dict(item_id="other"), dict(title="changed"), dict(provider_id="social_sba"),
                     dict(canonical_url=item["canonical_url"]+"a"), dict(metrics={"followers":True})):
             row = _item_from_dict({**item, **bad})
@@ -539,18 +448,6 @@ class LinkBoundaries(unittest.TestCase):
         self.assertEqual(item.extra["query_match"], "unverified")
         label_query_match(item, "后续")
         self.assertEqual(item.extra["match_fields"], ["text"])
-
-    def test_visible_body_rejects_headline_and_link_only(self):
-        from yichen_research.providers.social_free.visible import read
-        from yichen_research.providers.social_free.discovery import PublicSourceError
-        url = "https://zhuanlan.zhihu.com/p/123456"
-        title = "这是一篇测试文章的标题用于检验回声"
-        for body in [title, title+title, "https://example.org/Keyword", "参考资料 https://example.org/"+title]:
-            data = dict(blocked=False,origin="https://zhuanlan.zhihu.com",path="/p/123456",id="123456",
-                        title=title,body=body)
-            runner = Mock(return_value=(0,json.dumps(dict(ok=True,space_closed=True,data=data)),""))
-            with self.assertRaises(PublicSourceError):
-                read("zhihu",url,runner)
 
 
 class DouyinDescriptionCoverage(unittest.TestCase):

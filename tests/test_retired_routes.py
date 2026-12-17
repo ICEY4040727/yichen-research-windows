@@ -20,6 +20,51 @@ def hosts(wire):
     return [urlsplit(call.args[1]).hostname for call in wire.call_args_list]
 
 
+class RetiredTools(unittest.TestCase):
+    def test_removed_options_fail_during_parsing(self):
+        import io
+        from contextlib import redirect_stderr
+        from yichen_research.cli import build_parser
+        from yichen_research.providers.social_free.source_policy import catalog
+        parser = build_parser()
+        self.assertEqual(catalog()["optional_cli"], ["yt-dlp"])
+        for option in (["--browser-read"], ["--allow-monid"], ["--free-source", "ego"],
+                       ["--free-source", "monid"]):
+            with self.subTest(option=option), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                parser.parse_args(["--tier", "free", "search", "--query", "youtube:example", *option])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_removed_sources_cannot_trigger_fallback(self):
+        transport, runner = Mock(side_effect=AssertionError), Mock(side_effect=AssertionError)
+        provider = SocialFreeProvider(transport, runner)
+        for source in ("ego", "monid"):
+            for result in (provider.search(["youtube:example"], free_source=source),
+                           provider.fetch("hot", ["bilibili"], free_source=source)):
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.errors[0]["code"], "unsupported_filter")
+                self.assertEqual(result.billing["charged_credits"], 0)
+        for options in (dict(allow_monid=True), dict(browser_read=True)):
+            with self.subTest(options=options):
+                with self.assertRaises(ValueError):
+                    provider.search(["youtube:example"], **options)
+                with self.assertRaises(ValueError):
+                    provider.fetch("hot", ["bilibili"], **options)
+        transport.assert_not_called()
+        runner.assert_not_called()
+
+    def test_saved_reddit_receipts_keep_restrictions(self):
+        from yichen_research.core.provenance import restrictions
+        for source in ("monid", "monid-sft", "social_free"):
+            self.assertTrue(restrictions(dict(platform="reddit", public_source=source))["non_commercial_only"])
+
+    def test_access_challenges_still_distinct_from_discussion(self):
+        from yichen_research.core.interface import access_prompt
+        for text in ("今天给大家讲一讲机场的安全检查流程", "今天讲解密码学中身份验证的几种常用方式"):
+            self.assertFalse(access_prompt(text))
+        for gate in ("请完成安全验证", "請通過身 份 驗 證", "请验证身份后继续观看", "请先进行安全检查"):
+            self.assertTrue(access_prompt("普通评论。" * 240 + gate))
+
+
 class PostRoutes(unittest.TestCase):
     def test_watch_page_uses_only_native_counts(self):
         for likes, expected in [(None, None), (0, 0), ("1.2K", 1200)]:

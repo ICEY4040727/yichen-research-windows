@@ -13,7 +13,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-import hashlib
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional
@@ -24,7 +23,6 @@ CHARGE_FIELDS = ("idempotent_replayed", "batch_lookup", "new_charged_credits", "
                  "search_type", "search_receipts")
 
 
-# Keep a compact, shared subset usable by both Python and the visible page reader.
 # Scan imperative messages even below long comment threads. Mentions of an airport
 # check or authentication in a tutorial are insufficient on their own.
 _CHECK = r"(?:安全(?:检查|檢查)|身份(?:验证|驗證))"
@@ -42,106 +40,6 @@ def access_prompt(value: str) -> bool:
     if re.search(ACCESS_PROMPT, compact):
         return True
     return any(re.fullmatch(_CHECK, re.sub(r"[\W_]", "", line)) for line in value.splitlines())
-
-
-def _frame_line(row: dict, duration: float) -> bool:
-    """Whitelist observations only. Never carry images or tool output into agent formats."""
-    if not (isinstance(row, dict) and set(row) == {"text", "reads"} and isinstance(row["text"], str)
-            and re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9，。、？！：；“”《》‘’?!,.:·\-]{4,32}", row["text"])
-            and isinstance(row["reads"], list) and 2 <= len(row["reads"]) <= 30):
-        return False
-    last, peak, seen = -1, 0, set()
-    for reading in row["reads"]:
-        if not (isinstance(reading, dict) and set(reading) == {"sha", "at", "confidence"}
-                and type(reading["at"]) in (float, int) and 0 <= reading["at"] <= min(duration, 18)
-                and reading["at"] - last >= .15
-                and type(reading["confidence"]) in (float, int) and .5 <= reading["confidence"] <= 1
-                and isinstance(reading["sha"], str) and re.fullmatch(r"[0-9a-f]{16}", reading["sha"])
-                and reading["sha"] not in seen):
-            return False
-        last = reading["at"]
-        peak = max(peak, reading["confidence"])
-        seen.add(reading["sha"])
-    return peak >= .9
-
-
-def _observations(rows: Any, duration: float, title: str) -> bool:
-    if not (isinstance(rows, list) and 2 <= len(rows) <= 8 and isinstance(title, str) and title.strip()):
-        return False
-
-    def key(line: str) -> str:
-        return "".join(c for c in unicodedata.normalize("NFKC", line).casefold() if c.isalnum())
-
-    texts, frames, times = set(), {}, {}
-    for row in rows:
-        if not _frame_line(row, duration):
-            return False
-        line = row["text"]
-        norm = key(line)
-        if (len(re.findall(r"[\u3400-\u9fff]", line)) < 4 or norm in texts or norm in key(title)
-                or access_prompt(line) or re.search(r"登录|验证码|请先|打开抖音|访问受限|扫码|验证身份|下载应用|验证后继续|"
-                             r"人机验证|相关推荐|更多作品|\d{7,}", line)):
-            return False
-        texts.add(norm)
-        for sample in row["reads"]:
-            stamp, digest = sample["at"], sample["sha"]
-            if times.setdefault(stamp, digest) != digest or frames.setdefault(digest, stamp) != stamp:
-                return False
-    order = sorted(times)
-    return (len(times) <= 30 and sum(map(len, texts)) >= 16
-            and all(b - a >= .15 for a, b in zip(order, order[1:])))
-
-
-def valid_speech_lines(title: str, transcript: str, seconds: float) -> bool:
-    """Use identical text thresholds on live output and saved result re-imports."""
-    lines = transcript.splitlines()
-    if not 2 <= len(lines) <= 140 or any(not line.strip() or len(line) > 300 for line in lines):
-        return False
-    if re.search(r"https?://|www\.|\d{9,}|字幕由|字幕提供|amara\.org|subtitles by|[\x00-\x09\x0b-\x1f]",
-                 transcript, re.I):
-        return False
-    words = re.sub(r"\W", "", unicodedata.normalize("NFKC", transcript)).casefold()
-    heading = re.sub(r"\W", "", unicodedata.normalize("NFKC", title)).casefold()
-    compact = [re.sub(r"[\W_]", "", unicodedata.normalize("NFKC", line)).casefold() for line in lines]
-    if (not 12 <= len(words) <= min(1800, 15*seconds) or len(set(words)) < 8
-            or access_prompt(transcript) or len(set(compact)) <= len(lines)*.55
-            or re.search(r"https?://|www\.", re.sub(r"\s+", "", unicodedata.normalize("NFKC", transcript)), re.I)
-            or not any(v and v not in heading for v in compact)
-            or re.search(r"请(?:先)?登录|登录(?:后|即|以|抖音)|请验证本人|验证后继续|访问验证|验证码|"
-                         r"请完成验证|拖动滑块|滑动验证|完成验证|人机验证|访问受限|扫码登录|打开抖音|"
-                         r"signintocontinue|captcha|logintocontinue", "".join(compact))
-            or words in heading
-            or len(re.findall(r"[\u3400-\u9fff]", words)) < 8 or re.search(r"(.{2,24})\1{3,}", words)):
-        return False
-    return True
-
-
-def speech_digest(key: str, title: str, duration: float, transcript: str, proof: dict,
-                  description: Optional[str] = None) -> str:
-    """Consistency checksum for saved results, not a signature of their origin."""
-    values = [str(key), str(title), f"{duration:.3f}", transcript]
-    values.extend(f"{proof[k]:.3f}" for k in ("start", "end", "seconds", "first", "last", "segments"))
-    if description is not None:
-        values.extend(("douyin_ytdlp", description))
-    return hashlib.sha256("\0".join(values).encode()).hexdigest()
-
-
-def _speech_valid(row, key, title, duration, transcript, description, source) -> bool:
-    if (not isinstance(row, dict) or set(row) != {"start", "end", "seconds", "first", "last", "segments", "digest"}
-            or not isinstance(title, str) or not title.strip() or not isinstance(transcript, str)
-            or not ((description is None and source is None) or
-                    (isinstance(description, str) and description.strip() and source == "douyin_ytdlp"))
-            or not 12 <= len(transcript) <= 2600 or not 3 <= duration <= 60
-            or type(row["segments"]) is not int or not 2 <= row["segments"] <= 140
-            or row["segments"] != len(transcript.splitlines())
-            or not all(type(row[k]) in (int, float) and 0 <= row[k] <= 61
-                       for k in ("start", "end", "seconds", "first", "last"))):
-        return False
-    return (row["start"] <= .45 and duration-.35 <= row["end"] <= duration+.01
-            and abs(row["seconds"]-(row["end"]-row["start"])) <= .45 and abs(duration-row["seconds"]) <= .85
-            and row["first"] < row["last"] <= row["seconds"]+.45
-            and row["last"] - row["first"] >= 1.79 and valid_speech_lines(title, transcript, row["seconds"])
-            and row["digest"] == speech_digest(key, title, duration, transcript, row, description))
 
 
 def _saved_note(title: Any, text: Any) -> bool:
@@ -373,34 +271,6 @@ class NormalizedItem:
                 for k in ("player_width", "player_height"):
                     if type(self.extra.get(k)) is int and 0 < self.extra[k] < 20000:
                         proof[k] = self.extra[k]
-            if (scope in ("video_metadata", "video_frame_text", "video_local_asr") and self.extra.get("frame_loaded") is True
-                    and (not imported or source == "ego")):
-                stamp = self.extra.get("publication_time_displayed")
-                duration = self.extra.get("duration")
-                width, height = self.extra.get("video_width"), self.extra.get("video_height")
-                if not (isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", stamp)
-                        and type(duration) in (float, int) and 0 < duration <= 86400
-                        and all(type(x) is int and 0 < x < 20000 for x in (width, height))):
-                    return proof
-                try:
-                    datetime.fromisoformat(stamp)
-                except ValueError:
-                    return proof
-                proof.update(frame_loaded=True, video_width=width, video_height=height, duration=duration,
-                             publication_time_displayed=stamp)
-                speech = self.extra.get("speech")
-                if (scope == "video_local_asr" and source == "ego" and self.item_type == "post"
-                        and self.extra.get("transcript_source") == "local_whisper"
-                        and _speech_valid(speech, self.item_id, self.title, duration, self.transcript, self.text,
-                                          self.extra.get("description_source"))):
-                    proof.update(speech=speech)
-                    if self.text:
-                        proof.update(description_source="douyin_ytdlp")
-                rows = self.extra.get("frame_text")
-                if (scope == "video_frame_text" and self.extra.get("frame_same_video") is True
-                        and width >= 280 and height >= 200 and source == "ego"
-                        and _observations(rows, duration, self.title)):
-                    proof.update(frame_same_video=True, frame_text=rows)
         return proof
 
     def to_public_dict(self) -> Dict[str, Any]:
@@ -546,7 +416,7 @@ class ResearchEnvelope:
             b_out = {
                 k: v
                 for k, v in self.billing.items()
-                if k in ("charged_credits", "charged_usd", "monid_alert", *CHARGE_FIELDS) and v is not None
+                if k in ("charged_credits", "charged_usd", *CHARGE_FIELDS) and v is not None
             }
             if settlement_unknown:
                 b_out["charged_credits"] = None

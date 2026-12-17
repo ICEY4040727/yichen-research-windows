@@ -13,7 +13,6 @@ from ...core.interface import (
     ProviderCapabilities,
     ResearchEnvelope,
     ResearchProvider,
-    speech_digest,
 )
 from ...core.normalize import compute_hygiene_stats
 from ...core.provenance import restrictions
@@ -34,7 +33,7 @@ from .quality import linkedin_profile_url
 from .recovery import Result, reddit_feed, reddit_user_feed, scoped_posts, subreddit_query, tiktok_tag_posts
 from .hot import HOT_SUPPORTED_PLATFORMS, fetch_hot
 from .routes import Route, archive_author, routes
-from . import source_policy, monid, bili_lists, discussion, meta_posts, references, x_sources
+from . import source_policy, bili_lists, discussion, meta_posts, references, x_sources
 from .http_utils import CmdRunner, HttpTransport, default_cmd_runner, default_http_transport, redact_secrets
 from .platforms_cn import (
     bilibili_collection,
@@ -92,7 +91,7 @@ from .platforms_global import (
 
 
 _FX_STOP = frozenset({"public_read_limited", "public_search_limited", "public_access_required",
-                      "public_login_required", "public_identity_mismatch", "cooldown", "browser_gate"})
+                      "public_login_required", "public_identity_mismatch", "cooldown"})
 
 
 def _failure_code(exc, fallback):
@@ -124,8 +123,6 @@ class SocialFreeProvider(ResearchProvider):
         self.no_primary_index = False
         self.explain = False
         self.free_source = ""
-        self.allow_monid = False
-        self.browser_read = False
         self.cache_hours = 0
         self.recheck_cache = False
         self.candidates: Optional[List[dict]] = None
@@ -185,7 +182,6 @@ class SocialFreeProvider(ResearchProvider):
 
     @source_policy.scoped
     def search(self, queries: List[Any], **options: Any) -> ResearchEnvelope:
-        options["_monid"] = {}
         default_platform = normalize_platform(options.get("platform"))
         limit = int(options.get("limit", 20))
         search_type = str(options.get("search_type", "content")).lower()
@@ -198,7 +194,6 @@ class SocialFreeProvider(ResearchProvider):
         traces: List[dict] = []
         platform_warnings = {}
         leads: List[NormalizedItem] = []
-        options["_browser_stops"] = {}
         for index, raw_q in enumerate(queries):
             attempts: List[dict] = []
             options.update(_attempts=attempts, _leads=leads, _attempted_x_posts=set())
@@ -315,9 +310,6 @@ class SocialFreeProvider(ResearchProvider):
                 )
 
             finally:
-                if self.allow_monid:
-                    monid.supplement(self.cmd_runner, plat, qtext, limit, options,
-                                     all_items, errors, warnings, first_item, first_error)
                 source_policy.current().finish(all_items[first_item:], _meta, errors[first_error:], warnings)
                 self.record_input(plat, qtext, all_items[first_item:], warnings[first_warning:])
                 if self.gap_review is not None:
@@ -338,12 +330,9 @@ class SocialFreeProvider(ResearchProvider):
                                "supplied_links_only", "rechecked_public_links",
                                "original_post_only", "title_only", "third_party_text", "identity_candidates_only",
                                "public_feed_sample", "federated_sample", "metadata_only", "topic_only",
-                               "browser_context", "browser_gate", "browser_unavailable", "suggestions_only"}
+                               "suggestions_only"}
                          for w in warnings)
         status = "completed" if all_items and not errors and not incomplete else ("partial" if all_items else "failed")
-        billing = monid.settlement(options, errors)
-        if billing.get("monid_alert"):
-            status = "failed"
         return ResearchEnvelope(
             provider_id=self.provider_id,
             domain=self.domain,
@@ -357,7 +346,7 @@ class SocialFreeProvider(ResearchProvider):
                 "platform_warnings": platform_warnings,
                 "returned_items": len(all_items),
             },
-            billing=billing,
+            billing={"charged_credits": 0, "charged_usd": 0.0},
             hygiene=compute_hygiene_stats(raw_blobs, all_items),
             errors=errors,
         )
@@ -451,8 +440,6 @@ class SocialFreeProvider(ResearchProvider):
     def _read_public_bodies(self, plat: str, items: List[NormalizedItem], read_limit: int,
                             attempts: Optional[List[dict]] = None, options: Optional[dict] = None) -> List[str]:
         opts = options or {}
-        use_browser = bool(self.browser_read or opts.get("browser_read"))
-        stops = opts.setdefault("_browser_stops", {})
         video = plat in {"bilibili", "youtube"}
         if not video and plat not in {"wechat", "wechat_channels", "zhihu", "xiaohongshu", "linkedin",
                         "weibo", "reddit", "tiktok", "douyin", "kuaishou", "threads", "instagram", "facebook", "x"}:
@@ -484,7 +471,7 @@ class SocialFreeProvider(ResearchProvider):
             return ["public_read_limited"]
         for idx, hit in candidates:
             url = hit.canonical_url or ""
-            if (plat == "xiaohongshu" and (not use_browser or plat in stops) and
+            if (plat == "xiaohongshu" and
                     "xsec_token" not in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)):
                 warnings.append("fresh_share_required")
                 record(attempts, "body", "fresh_share_required")
@@ -508,10 +495,9 @@ class SocialFreeProvider(ResearchProvider):
                     body[0].extra["public_source"] = "fx"
                 else:
                     body, payload, detail = self._fetch_one(
-                        "post", plat, url, options={"limit": 1, "_attempts": attempts if attempts is not None else [],
-                                                   "browser_read": use_browser, "_browser_stops": stops})
+                        "post", plat, url, options={"limit": 1, "_attempts": attempts if attempts is not None else []})
                 if (body and body[0].platform == plat and body[0].extra.get("content_scope") in {
-                        "title", "video_metadata", "video_frame_text"}
+                        "title", "video_metadata"}
                         and body[0].title and body[0].item_id and (not hit.item_id or hit.item_id == body[0].item_id)):
                     hit.title, hit.text, hit.item_id = body[0].title, None, body[0].item_id
                     hit.author_name, hit.author_handle, hit.author_id = body[0].author_name, body[0].author_handle, body[0].author_id
@@ -576,9 +562,8 @@ class SocialFreeProvider(ResearchProvider):
                         self.discovery_pool.mark_limited("linkedin_public", exc.delay)
                     warnings.append(exc.code)
                     break
-                if (failure.code in {"browser_gate", "browser_unavailable"}
-                        or (hit.extra.get("_pending_read") and failure.code in {
-                            "public_access_required", "public_login_required", "public_search_limited"})):
+                if hit.extra.get("_pending_read") and failure.code in {
+                        "public_access_required", "public_login_required", "public_search_limited"}:
                     warnings.append(failure.code)
                     break
                 warnings.append("body_unavailable")
@@ -586,7 +571,6 @@ class SocialFreeProvider(ResearchProvider):
 
     @source_policy.scoped
     def fetch(self, action: str, targets: List[str], **options: Any) -> ResearchEnvelope:
-        options["_monid"] = {}
         act = _canonical_action(action)
         if act == "hot":
             if not targets:
@@ -618,7 +602,6 @@ class SocialFreeProvider(ResearchProvider):
 
         traces: List[dict] = []
         platform_warnings = {}
-        options["_browser_stops"] = {}
         for index, target in enumerate(targets):
             attempts: List[dict] = []
             first_item, first_error, first_warning = len(all_items), len(errors), len(warnings)
@@ -735,9 +718,6 @@ class SocialFreeProvider(ResearchProvider):
         status = "partial" if all_items else "failed"
         if all_items and not errors and not warnings:
             status = "preview" if action == "preview" else "completed"
-        billing = monid.settlement(options, errors)
-        if billing.get("monid_alert"):
-            status = "failed"
         return ResearchEnvelope(
             provider_id=self.provider_id,
             domain=self.domain,
@@ -752,7 +732,7 @@ class SocialFreeProvider(ResearchProvider):
                 "failed_targets": len(errors),
                 "returned_items": len(all_items),
             },
-            billing=billing,
+            billing={"charged_credits": 0, "charged_usd": 0.0},
             hygiene=compute_hygiene_stats(raw_blobs, all_items),
             errors=errors,
         )
@@ -844,7 +824,7 @@ class SocialFreeProvider(ResearchProvider):
             return [], []
         if platform == "x" and any(s["route"] in {"fx", "fx-media"} and s["outcome"] in _FX_STOP for s in steps):
             return [], []
-        stop = {"public_login_required", "public_access_required", "browser_gate", "public_read_limited"}
+        stop = {"public_login_required", "public_access_required", "public_read_limited"}
         if any(s["outcome"] in stop or (s["route"] in reads and s["outcome"] in {"cooldown", "public_search_limited"})
                for s in steps):
             return [], []
@@ -1069,8 +1049,6 @@ class SocialFreeProvider(ResearchProvider):
         mode = "user" if user else search_type
         steps = options["_attempts"]
         source = options.get("free_source") or self.free_source
-        if source == "monid":
-            return monid.read(self.cmd_runner, platform, "search", query, limit, options)
         def supplemental(name: str) -> Result:
             if name == "bili-suggest" and platform == "bilibili" and mode == "content":
                 return self._route(Route(name, lambda: bili_lists.suggest(query, limit, self.transport)), steps)
@@ -1213,27 +1191,16 @@ class SocialFreeProvider(ResearchProvider):
     def _fetch_one(self, action: str, platform: str, value: str, *, options: dict) -> Result:
         source = options.get("free_source") or self.free_source
         steps = options.setdefault("_attempts", [])
-        stops = options.setdefault("_browser_stops", {})
-        if source == "ego" and platform in stops:
-            raise PublicSourceError(stops[platform], "Browser reads stopped for this batch.")
         if platform == "x" and action in {"post", "comments"} and self.discovery_pool.limited("fx"):
             delay = self.discovery_pool.remaining("fx")
             record(steps, "fx", "cooldown", wait=delay)
             raise PublicSourceError("public_read_limited", "Previous X read limit has not expired.", delay=delay)
-        options = dict(options, browser_read=bool(self.browser_read or options.get("browser_read")) and platform not in stops)
         try:
-            if source == "monid":
-                return monid.read(self.cmd_runner, platform, action, value, int(options.get("limit", 20)), options)
             result = self._recover_fetch(action, platform, value, options, source, steps)
         except PublicSourceError as exc:
             if platform == "x" and action in {"post", "comments"} and exc.code == "public_read_limited":
                 self.discovery_pool.mark_limited("fx", exc.delay)
-            if exc.code in {"browser_gate", "browser_unavailable", "public_read_limited", "public_login_required"}:
-                stops[platform] = exc.code
             raise
-        for warning in result[2].get("warnings", []):
-            if warning in {"browser_gate", "browser_unavailable", "public_read_limited", "public_login_required"}:
-                stops[platform] = warning
         return result
 
     def _recover_fetch(self, action: str, platform: str, value: str, options: dict, source: str, steps: list) -> Result:
@@ -1268,23 +1235,6 @@ class SocialFreeProvider(ResearchProvider):
                     raise
                 return self._route(Route("pullpush-id", lambda: discussion.community(
                     value, int(options.get("limit", 20)), self.transport, via_posts=True), "pullpush"), steps)
-        if (not source and (platform, action) == ("douyin", "profile")
-                and [r.name for r in alternatives] == ["apizero", "ego"]):
-            try:
-                return self._route(alternatives[0], steps)
-            except PublicSourceError as primary:
-                if primary.code not in {"public_read_limited", "public_search_limited", "public_quota_exhausted",
-                                        "empty_result", "public_search_unavailable", "public_timeout", "public_parse_failed"}:
-                    raise
-                # An authorized page read is independent of the third party's cooldown.
-                try:
-                    visible = self._route(alternatives[1], steps)
-                    visible[2].setdefault("warnings", []).append("fallback_ego")
-                    return visible
-                except PublicSourceError as browser_error:
-                    if browser_error.code in {"browser_gate", "browser_unavailable", "public_identity_mismatch"}:
-                        raise
-                    raise primary from None
         if source or (alternatives and (alternatives[0].name in direct or
                 (platform, action) in {("youtube", "comments"), ("douyin", "profile")})):
             return self._route(alternatives[0], steps)
@@ -1296,20 +1246,8 @@ class SocialFreeProvider(ResearchProvider):
         try:
             original = self._primary_fetch(action, platform, value, options=options)
             if original[0]:
-                first = original[0][0]
-                title_only = first.extra.get("content_scope") == "title"
-                needs_voice = (options.get("include_transcript") and options.get("browser_read")
-                               and original[2].get("backend") == "douyin_ytdlp"
-                               and first.title and first.text and not first.transcript)
-                if not (platform == "douyin" and action == "post" and (title_only or needs_voice)
-                        and any(r.name == "ego" for r in alternatives)):
-                    return original
-                # Retain an independently verified description even if the additional read fails.
-                alternatives = [r for r in alternatives if r.name == "ego"]
-                failure = PublicSourceError("title_only" if title_only else "description_only",
-                                            "No transcript accompanied the video metadata.")
-            else:
-                failure = PublicSourceError("empty_result", "No verified public records.")
+                return original
+            failure = PublicSourceError("empty_result", "No verified public records.")
         except OPTIONAL_ERRORS as exc:
             primary_error = exc
             failure = classify(exc)
@@ -1319,53 +1257,21 @@ class SocialFreeProvider(ResearchProvider):
                                 "public_login_required", "public_quota_exhausted"}:
                 raise
         record(steps, "direct", failure.code, wait=failure.delay or 0)
-        card = original if original and original[0] else None
         for route in alternatives:
             # Never immediately return to a site that just limited the request.
             if (failure.code in {"public_read_limited", "public_search_limited"}
-                    and route.name in {"bili-basic", "linkedin-embed", "ytdlp", "douyin-player", "ego", "fx"}):
+                    and route.name in {"bili-basic", "linkedin-embed", "ytdlp", "douyin-player", "fx"}):
                 continue
             try:
                 result = self._route(route, steps)
                 if result[0]:
                     result[2].setdefault("warnings", []).append("fallback_" + route.name)
-                    if route.name == "douyin-player" and any(r.name == "ego" for r in alternatives):
-                        card = result
-                        continue
-                    if card and route.name == "ego":
-                        known, page = card[0][0], result[0][0]
-                        if (known.item_id != page.item_id or " ".join((known.title or "").split())
-                                != " ".join((page.title or "").split())):
-                            card[2]["warnings"].append("public_identity_mismatch")
-                            break
-                        if page.extra.get("content_scope") not in {"video_metadata", "video_frame_text", "video_local_asr"}:
-                            break
-                        page.extra.update({k: v for k, v in known.extra.items() if k.startswith("player_")})
-                        if card[2].get("backend") == "douyin_ytdlp":
-                            if known.text:
-                                if not page.transcript or "speech" not in page.public_evidence():
-                                    card[2]["warnings"].extend(result[2].get("warnings", []))
-                                    break
-                                page.text = known.text
-                                page.extra["description_source"] = "douyin_ytdlp"
-                                proof = page.extra["speech"]
-                                proof["digest"] = speech_digest(page.item_id, page.title, page.extra["duration"],
-                                                                page.transcript, proof, page.text)
-                            page.author_name, page.author_id = known.author_name, known.author_id
-                            page.published_at = known.published_at
-                            page.metrics, page.approx_metrics = known.metrics, known.approx_metrics
-                            page.missing_fields = known.missing_fields
                     return result
             except PublicSourceError as exc:
-                if card:
-                    card[2]["warnings"].append(exc.code)
-                    break
-                if (exc.code in {"public_identity_mismatch", "browser_gate", "browser_unavailable"}
+                if (exc.code == "public_identity_mismatch"
                         or (route.name == "douyin-player" and exc.code in
                             {"public_read_limited", "public_search_limited", "public_login_required"})):
                     raise
-        if card:
-            return card
         if original is not None:
             return original
         # Preserve the primary error contract for tiered callers.
