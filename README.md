@@ -1,4 +1,4 @@
-# 社媒调研工具（Yichen Research Windows 本地化分支）
+# Yichen Research（Windows 本地化分支）
 
 [简体中文（原版说明）](README.zh-CN.md) · [上游仓库](https://github.com/mcncarl/yichen-research-skill) · [skills.sh](https://www.skills.sh/mcncarl/yichen-research-skill/yichen-research) · [Sample report](https://socialbatchapi.com/guides/tiktok-comment-report)
 

@@ -1,4 +1,4 @@
-# 社媒调研工具（Yichen Research Windows 本地化分支）
+# Yichen Research（Windows 本地化分支）
 
 [English](README.md) · [上游原文](https://github.com/mcncarl/yichen-research-skill) · [真实案例](https://socialbatchapi.com/zh/guides/tiktok-comment-report)
 
@@ -15,8 +15,8 @@
 要求 Python 3.9+。`yt-dlp`（YouTube 文字稿等）与 `zhihu-cli`（知乎官方通道）按需安装；核心功能和免费层只依赖 Python 标准库。
 
 ```sh
-git clone https://github.com/ICEY4040727/shemei-diaoyan.git H:\社媒调研工具
-cd H:\社媒调研工具
+git clone https://github.com/ICEY4040727/yichen-research-windows.git H:\yichen-research-windows
+cd H:\yichen-research-windows
 
 # 离线自检
 python -IB skills/yichen-research/scripts/run.py --version
@@ -27,7 +27,7 @@ python -IB skills/yichen-research/scripts/run.py --tier free search --query "bil
 python -IB skills/yichen-research/scripts/run.py --tier free hot --platform bilibili --limit 5 --format json
 
 # 安装为 Claude Code 全局 Skill（Windows 目录 Junction）
-New-Item -ItemType Junction -Path "$HOME\.claude\skills\yichen-research" -Target "H:\社媒调研工具\skills\yichen-research"
+New-Item -ItemType Junction -Path "$HOME\.claude\skills\yichen-research" -Target "H:\yichen-research-windows\skills\yichen-research"
 ```
 
 知乎官方通道需要先让 `zhihu-cli` 登录（在已登录知乎的浏览器中导出 Cookie 后用 `zhihu-cli auth import` 导入），然后运行：

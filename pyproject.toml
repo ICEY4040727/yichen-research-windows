@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "yichen-research-skill"
 version = "0.16.0"
-description = "社媒调研工具：Yichen Research 的 Windows 本地化分支，跨 16 平台取数 CLI，含知乎 zhihu-cli 官方通道兼容补丁。"
+description = "Yichen Research 的 Windows 本地化独立分支（跨 16 平台社媒取数 CLI，含 Windows 工具发现与知乎 zhihu-cli 官方通道兼容补丁）。"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
@@ -16,7 +16,7 @@ keywords = ["ai-agent", "research-skill", "claude-code", "codex", "social-media-
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/ICEY4040727/shemei-diaoyan"
+Homepage = "https://github.com/ICEY4040727/yichen-research-windows"
 SocialProvider = "https://socialbatchapi.com"
 Pricing = "https://socialbatchapi.com/pricing"
 

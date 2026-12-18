@@ -27,4 +27,4 @@ These results predate 0.16.0. Follow the [request for a fresh audit](https://git
 
 ## Reporting problems
 
-For sensitive issues use [GitHub private reporting](https://github.com/ICEY4040727/shemei-diaoyan/security/advisories/new) if available. Otherwise request a private channel from the maintainer without publishing sensitive details. Include the affected version and a minimal redacted reproduction.
+For sensitive issues use [GitHub private reporting](https://github.com/ICEY4040727/yichen-research-windows/security/advisories/new) if available. Otherwise request a private channel from the maintainer without publishing sensitive details. Include the affected version and a minimal redacted reproduction.
