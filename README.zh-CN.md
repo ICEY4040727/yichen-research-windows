@@ -19,12 +19,12 @@ git clone https://github.com/ICEY4040727/shemei-diaoyan.git H:\社媒调研工�
 cd H:\社媒调研工具
 
 # 离线自检
-python -IB scripts/run.py --version
-python -IB scripts/run.py doctor --format markdown
+python -IB skills/yichen-research/scripts/run.py --version
+python -IB skills/yichen-research/scripts/run.py doctor --format markdown
 
 # 免费层示例
-python -IB scripts/run.py --tier free search --query "bilibili:开源项目" --limit 5 --format json
-python -IB scripts/run.py --tier free hot --platform bilibili --limit 5 --format json
+python -IB skills/yichen-research/scripts/run.py --tier free search --query "bilibili:开源项目" --limit 5 --format json
+python -IB skills/yichen-research/scripts/run.py --tier free hot --platform bilibili --limit 5 --format json
 
 # 安装为 Claude Code 全局 Skill（Windows 目录 Junction）
 New-Item -ItemType Junction -Path "$HOME\.claude\skills\yichen-research" -Target "H:\社媒调研工具\skills\yichen-research"
@@ -33,7 +33,7 @@ New-Item -ItemType Junction -Path "$HOME\.claude\skills\yichen-research" -Target
 知乎官方通道需要先让 `zhihu-cli` 登录（在已登录知乎的浏览器中导出 Cookie 后用 `zhihu-cli auth import` 导入），然后运行：
 
 ```sh
-python -IB scripts/run.py --tier official search --query "zhihu:人工智能" --limit 2 --format json
+python -IB skills/yichen-research/scripts/run.py --tier official search --query "zhihu:人工智能" --limit 2 --format json
 ```
 
 `zhihu-cli` 若通过 npm 全局安装，需要把 `zhihu-cli.cmd` 包装脚本和 `node.exe` 的 `node.cmd` 包装放进 `~/bin`（或通过 `ZHIHU_CLI` 指定脚本路径），因为 Skill 的受限子进程 `PATH` 只包含 `~/bin` 等目录而不会继承完整用户 PATH。下文原文档中的 `npx skills add mcncarl/yichen-research-skill` 指向上游仓库；从本分支安装请使用上面的克隆 + Junction 方式。

@@ -7,8 +7,8 @@
 > **本仓库是由 `mcncarl/yichen-research-skill` 复制而来的独立 Windows 本地化分支，不跟踪上游仓库。** 主要改动：Windows 工具发现与 `.cmd`/`.bat` 包装支持、子进程 UTF-8 输出解码与 `USERPROFILE` 环境传递、对 NNNNzs/zhihu-cli 知乎官方通道的调用参数和返回格式兼容。完整说明、Windows 安装（克隆 + 目录 Junction）与使用示例见 [README.zh-CN.md](README.zh-CN.md) 顶部，或直接运行：
 >
 > ```sh
-> python -IB scripts/run.py doctor --format markdown
-> python -IB scripts/run.py --tier free search --query "bilibili:开源项目" --limit 5 --format json
+> python -IB skills/yichen-research/scripts/run.py doctor --format markdown
+> python -IB skills/yichen-research/scripts/run.py --tier free search --query "bilibili:开源项目" --limit 5 --format json
 > ```
 
 ---
