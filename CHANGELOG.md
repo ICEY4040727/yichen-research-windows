@@ -1,3 +1,14 @@
+# 社媒调研工具（Windows 本地化分支）
+
+## 分支补丁（2026-12-18，基于上游 0.16.0）
+
+- 独立复制自 `mcncarl/yichen-research-skill` 0.16.0（`e50619e`），不再跟踪上游远程。
+- Windows：`trusted_tool_path` 跳过 POSIX 权限位检查；`resolve_binary` / `configured_tool` 支持 npm 生成的 `.cmd` / `.bat` 包装；`default_cmd_runner` 使用 UTF-8 解码输出并传递 `USERPROFILE` / `HOMEDRIVE` / `HOMEPATH`。
+- 知乎官方通道：兼容 NNNNzs/zhihu-cli 的 `search -q <query> --limit N` 与 `{"ok": true, "data": [...]}` 返回格式，过滤模块卡、去除 `<em>` 并保留原契约回退。
+- 新增 `tests/test_local_patches.py`。
+
+---
+
 # Yichen Research 0.16.0
 
 ## What changed

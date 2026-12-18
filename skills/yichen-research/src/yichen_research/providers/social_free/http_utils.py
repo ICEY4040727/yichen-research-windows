@@ -364,14 +364,16 @@ def trusted_tool_path(path: Path, *, directory: bool = False) -> bool:
             return False
         if not (resolved.is_dir() if directory else resolved.is_file()):
             return False
-        for entry in {path, *path.parents, resolved, *resolved.parents}:
-            info = entry.stat()
-            # macOS installs app bundles and their helpers as admin (gid 80) writable.
-            app_admin = (sys.platform == "darwin" and info.st_gid == 80
-                         and entry.resolve().is_relative_to("/Applications"))
-            if ((hasattr(os, "geteuid") and info.st_uid not in {0, os.geteuid()})
-                    or info.st_mode & stat.S_IWOTH or (info.st_mode & stat.S_IWGRP and not app_admin)):
-                return False
+        if sys.platform != "win32":
+            # Windows synthesizes 0o777 modes / reports no uid; POSIX ownership checks do not apply.
+            for entry in {path, *path.parents, resolved, *resolved.parents}:
+                info = entry.stat()
+                # macOS installs app bundles and their helpers as admin (gid 80) writable.
+                app_admin = (sys.platform == "darwin" and info.st_gid == 80
+                             and entry.resolve().is_relative_to("/Applications"))
+                if ((hasattr(os, "geteuid") and info.st_uid not in {0, os.geteuid()})
+                        or info.st_mode & stat.S_IWOTH or (info.st_mode & stat.S_IWGRP and not app_admin)):
+                    return False
         return True
     except (OSError, RuntimeError, ValueError):
         return False
@@ -398,8 +400,14 @@ def resolve_binary(name: str) -> str:
         candidates = [binary]
     elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name):
         home = Path.home()
-        candidates = [Path(d) / name for d in _tool_dirs()]
-        candidates.extend(d / name for d in (home / ".local/bin", home / ".npm-global/bin", Path("/opt/homebrew/bin")))
+        dirs = [Path(d) for d in _tool_dirs()]
+        dirs.extend(d for d in (home / ".local/bin", home / ".npm-global/bin", Path("/opt/homebrew/bin")))
+        candidates = []
+        for d in dirs:
+            candidates.append(d / name)
+            if sys.platform == "win32" and "." not in name:
+                # npm installs a .cmd shim, not an extensionless launcher.
+                candidates.extend(d / (name + ext) for ext in (".cmd", ".bat"))
     else:
         return ""
     for candidate in candidates:
@@ -415,7 +423,8 @@ def configured_tool(value: str, name: str, runner: CmdRunner) -> str:
     if (sensitive_argument(value) or (value != Path(value).name and not Path(value).is_absolute()
                                       and not value.startswith("~/"))):
         return ""
-    if Path(value).name not in {name, name + ".exe"}:
+    win_shim = sys.platform == "win32" and Path(value).name in {name + ".cmd", name + ".bat"}
+    if Path(value).name not in {name, name + ".exe"} and not win_shim:
         # Adapter tests and remote runners can supply an opaque tool identifier.
         return value if runner is not default_cmd_runner and re.fullmatch(r"[\w.-]+", value) else ""
     if runner is not default_cmd_runner:
@@ -440,12 +449,15 @@ def default_cmd_runner(argv: List[str], timeout: float = 25.0) -> Tuple[int, str
         if sensitive_argument(arg):
             raise ValueError("Refusing private command arguments.")
     allowed = ("HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "TEMP", "TMP")
+    if sys.platform == "win32":
+        # Node CLIs (os.homedir) need USERPROFILE to locate their config.
+        allowed += ("USERPROFILE", "HOMEDRIVE", "HOMEPATH")
     env = {k: os.environ[k] for k in allowed if k in os.environ}
     env["PATH"] = os.pathsep.join(_tool_dirs()) or os.defpath
     try:
         proc = subprocess.run(
             [binary, *argv[1:]], env=env, stdin=subprocess.DEVNULL, capture_output=True,
-            text=True, timeout=timeout, check=False,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
         )
     except subprocess.TimeoutExpired:
         raise subprocess.TimeoutExpired("local tool", timeout) from None

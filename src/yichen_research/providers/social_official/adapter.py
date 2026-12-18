@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import suppress
+import html
 import json
 import os
 import re
@@ -49,10 +50,38 @@ class _MetaAccessError(RuntimeError):
         self.code = code
 
 
+def _plain_zhihu_text(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return clean_text(html.unescape(re.sub(r"<[^>]+>", "", value)))
+
+
 def _zhihu_rows(payload: Any) -> List[Any]:
     # REST uses Data.Items. Some CLI versions unwrap the list or use lower case.
     if isinstance(payload, dict) and payload.get("Code", payload.get("code", 0)) not in (0, "0"):
         raise RuntimeError("Zhihu search returned a service error")
+    if isinstance(payload, dict) and payload.get("ok") is True and isinstance(payload.get("data"), list):
+        # NNNNzs/zhihu-cli web-session CLI returns {"ok": true, "data": [...]} with module cards mixed in.
+        rows = []
+        for raw in payload["data"]:
+            if not isinstance(raw, dict) or raw.get("type") not in {"question", "article", "answer", "video", "zvideo"}:
+                continue
+            title = _plain_zhihu_text(raw.get("title"))
+            text = _plain_zhihu_text(raw.get("excerpt") or raw.get("content"))
+            if not title and not text:
+                continue
+            author = raw.get("author")
+            rows.append({
+                "ContentID": raw.get("id"),
+                "Url": raw.get("url") or "",
+                "Title": title,
+                "ContentText": text,
+                "AuthorName": author.get("name") if isinstance(author, dict) else author,
+                "VoteUpCount": raw.get("voteUpCount", raw.get("voteupCount", raw.get("upvoteCount"))),
+                "CommentCount": raw.get("commentCount"),
+                "CreateTime": raw.get("createdTime", raw.get("created_time")),
+            })
+        return rows
     data = payload.get("Data", payload.get("data", payload)) if isinstance(payload, dict) else payload
     rows = data.get("Items", data.get("items")) if isinstance(data, dict) else data
     if not isinstance(rows, list):
@@ -885,7 +914,12 @@ class SocialOfficialProvider(ResearchProvider):
             if query.strip().startswith("-"):
                 raise ValueError("Invalid search query starting with '-'.")
             binary = configured_tool(self._zhihu_bin, "zhihu-cli", self.cmd_runner)
-            rc, stdout, _stderr = self.cmd_runner([binary, "search", "zhihu", query, "--limit", str(min(limit, 10)), "--json"], 20.0)
+            count = str(min(limit, 10))
+            # NNNNzs/zhihu-cli takes `search -q <text>`; the original contract used `search zhihu <text> --json`.
+            # It also mixes module cards (major, hot_timing, relevant_query) into results, so over-fetch.
+            rc, stdout, _stderr = self.cmd_runner([binary, "search", "-q", query, "--limit", str(min(max(limit * 3, 10), 30))], 20.0)
+            if rc != 0 or not stdout.strip():
+                rc, stdout, _stderr = self.cmd_runner([binary, "search", "zhihu", query, "--limit", count, "--json"], 20.0)
             if rc != 0 or not stdout.strip():
                 raise RuntimeError("zhihu-cli search returned non-zero status")
             payload = json.loads(stdout)

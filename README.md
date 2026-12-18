@@ -1,6 +1,19 @@
-# Yichen Research
+# 社媒调研工具（Yichen Research Windows 本地化分支）
 
-[简体中文](README.zh-CN.md) · [skills.sh](https://www.skills.sh/mcncarl/yichen-research-skill/yichen-research) · [Sample report](https://socialbatchapi.com/guides/tiktok-comment-report) · [SocialBatchAPI](https://socialbatchapi.com/docs/skill)
+[简体中文（原版说明）](README.zh-CN.md) · [上游仓库](https://github.com/mcncarl/yichen-research-skill) · [skills.sh](https://www.skills.sh/mcncarl/yichen-research-skill/yichen-research) · [Sample report](https://socialbatchapi.com/guides/tiktok-comment-report)
+
+> **Independent fork of [`mcncarl/yichen-research-skill`](https://github.com/mcncarl/yichen-research-skill) 0.16.0 (commit `e50619e`), localized for Windows. This repository does not track the upstream remote.**
+>
+> **本仓库是由 `mcncarl/yichen-research-skill` 复制而来的独立 Windows 本地化分支，不跟踪上游仓库。** 主要改动：Windows 工具发现与 `.cmd`/`.bat` 包装支持、子进程 UTF-8 输出解码与 `USERPROFILE` 环境传递、对 NNNNzs/zhihu-cli 知乎官方通道的调用参数和返回格式兼容。完整说明、Windows 安装（克隆 + 目录 Junction）与使用示例见 [README.zh-CN.md](README.zh-CN.md) 顶部，或直接运行：
+>
+> ```sh
+> python -IB scripts/run.py doctor --format markdown
+> python -IB scripts/run.py --tier free search --query "bilibili:开源项目" --limit 5 --format json
+> ```
+
+---
+
+# Yichen Research (upstream documentation)
 
 **Turn social posts and comments into a report with links to the originals.** Give Claude Code or Codex a question, public links from supported social platforms, or a CSV. Yichen Research covers 16 platforms, including TikTok, YouTube, Reddit, Xiaohongshu, and WeChat.
 

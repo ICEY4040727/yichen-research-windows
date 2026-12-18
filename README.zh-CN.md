@@ -1,6 +1,46 @@
-# Yichen Research
+# 社媒调研工具（Yichen Research Windows 本地化分支）
 
-[English](README.md) · [skills.sh](https://www.skills.sh/mcncarl/yichen-research-skill/yichen-research) · [真实案例](https://socialbatchapi.com/zh/guides/tiktok-comment-report) · [SocialBatchAPI 使用指南](https://socialbatchapi.com/zh/docs/skill)
+[English](README.md) · [上游原文](https://github.com/mcncarl/yichen-research-skill) · [真实案例](https://socialbatchapi.com/zh/guides/tiktok-comment-report)
+
+> **本仓库是由 `mcncarl/yichen-research-skill` 0.16.0（commit `e50619e`）复制而来的独立分支，不跟踪上游仓库。** 上游作者署名、MIT 许可与原有文档保持不变。
+
+## 本分支改了什么
+
+- **Windows 工具发现**：`trusted_tool_path` 在 Windows 上跳过不生效的 POSIX 属主/权限位检查；`resolve_binary` 在 Windows 上为无扩展名工具追加 `.cmd` / `.bat` 候选；`configured_tool` 接受 npm 生成的 `.cmd` / `.bat` 包装脚本。
+- **子进程编码与环境**：`default_cmd_runner` 以 UTF-8（`errors="replace"`）解码外部工具输出；Windows 上额外传入 `USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`，让 Node CLI 能定位 `~/.zhihu-cli/config.json`。
+- **知乎官方通道兼容**：优先调用 `zhihu-cli search -q <query> --limit N`（兼容 NNNNzs/zhihu-cli），解析其 `{"ok": true, "data": [...]}` 输出，过滤 `major` / `hot_timing` / `relevant_query` 模块卡并去除 `<em>` 高亮；失败时回退到原来的 `search zhihu <query> --limit N --json` 契约。
+
+## Windows 使用方式
+
+要求 Python 3.9+。`yt-dlp`（YouTube 文字稿等）与 `zhihu-cli`（知乎官方通道）按需安装；核心功能和免费层只依赖 Python 标准库。
+
+```sh
+git clone https://github.com/ICEY4040727/shemei-diaoyan.git H:\社媒调研工具
+cd H:\社媒调研工具
+
+# 离线自检
+python -IB scripts/run.py --version
+python -IB scripts/run.py doctor --format markdown
+
+# 免费层示例
+python -IB scripts/run.py --tier free search --query "bilibili:开源项目" --limit 5 --format json
+python -IB scripts/run.py --tier free hot --platform bilibili --limit 5 --format json
+
+# 安装为 Claude Code 全局 Skill（Windows 目录 Junction）
+New-Item -ItemType Junction -Path "$HOME\.claude\skills\yichen-research" -Target "H:\社媒调研工具\skills\yichen-research"
+```
+
+知乎官方通道需要先让 `zhihu-cli` 登录（在已登录知乎的浏览器中导出 Cookie 后用 `zhihu-cli auth import` 导入），然后运行：
+
+```sh
+python -IB scripts/run.py --tier official search --query "zhihu:人工智能" --limit 2 --format json
+```
+
+`zhihu-cli` 若通过 npm 全局安装，需要把 `zhihu-cli.cmd` 包装脚本和 `node.exe` 的 `node.cmd` 包装放进 `~/bin`（或通过 `ZHIHU_CLI` 指定脚本路径），因为 Skill 的受限子进程 `PATH` 只包含 `~/bin` 等目录而不会继承完整用户 PATH。下文原文档中的 `npx skills add mcncarl/yichen-research-skill` 指向上游仓库；从本分支安装请使用上面的克隆 + Junction 方式。
+
+---
+
+[skills.sh](https://www.skills.sh/mcncarl/yichen-research-skill/yichen-research) · [SocialBatchAPI 使用指南](https://socialbatchapi.com/zh/docs/skill)
 
 **把社媒帖子和评论整理成一份能查到原文的报告。** 给 Claude Code 或 Codex 一个问题、一批受支持社媒平台的公开链接，或一份 CSV。Yichen Research 支持小红书、抖音、公众号、TikTok、YouTube、Reddit 等 16 个平台。
 
